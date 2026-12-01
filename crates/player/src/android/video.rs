@@ -3068,7 +3068,11 @@ fn extract_csd(mime: &str, extradata: &[u8]) -> (Vec<u8>, Vec<u8>, usize, bool) 
     let mut packets_annex_b = false;
 
     if mime == "video/avc" {
-        if !extradata.is_empty() {
+        if extradata.is_empty() {
+            // Streams without out-of-band avcC extradata (e.g. MPEG-TS / HLS)
+            // deliver Annex-B start-code framing with inline SPS/PPS.
+            packets_annex_b = true;
+        } else {
             packets_annex_b = is_annex_b(extradata);
             if let Some((s0, s1, nls)) = parse_avcc_to_annex_b(extradata) {
                 csd0 = s0;
@@ -3077,7 +3081,11 @@ fn extract_csd(mime: &str, extradata: &[u8]) -> (Vec<u8>, Vec<u8>, usize, bool) 
             }
         }
     } else if mime == "video/hevc" {
-        if !extradata.is_empty() {
+        if extradata.is_empty() {
+            // Streams without out-of-band hvcC extradata (e.g. MPEG-TS / HLS)
+            // deliver Annex-B start-code framing with inline VPS/SPS/PPS.
+            packets_annex_b = true;
+        } else {
             packets_annex_b = is_annex_b(extradata);
             if let Some((s0, nls)) = parse_hvcc_to_annex_b(extradata) {
                 csd0 = s0;
