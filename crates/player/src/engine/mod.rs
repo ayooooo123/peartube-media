@@ -501,6 +501,9 @@ struct SharedState {
     pub(crate) active_seek: Mutex<Option<Seek>>,
     /// Video wake latch for bounded non-blocking waits.
     pub(crate) video_wake: AtomicBool,
+    /// When true, the video pipeline drains video packets paced against the
+    /// master clock without requiring a video surface or holding the clock.
+    background_audio: AtomicBool,
     /// Selection written by `select_audio` / `select_subtitle`; the demux
     /// loop applies it (flush + respawn the pipeline) and mirrors `state`.
     wanted_audio: Mutex<AudioChoice>,
@@ -629,6 +632,7 @@ impl Player {
             seek_target: Mutex::new(None),
             active_seek: Mutex::new(None),
             video_wake: AtomicBool::new(false),
+            background_audio: AtomicBool::new(false),
             wanted_audio: Mutex::new(options.audio.map_or(AudioChoice::Default, |stream| AudioChoice::Chosen(Some(stream)))),
             wanted_video: Mutex::new(options.video),
             wanted_subtitle: Mutex::new(options.subtitle),
@@ -716,6 +720,22 @@ impl Player {
         }
         self.shared.backend.resume();
         self.play();
+    }
+
+    /// Enables or disables background audio-only mode. When enabled, the video
+    /// pipeline stops feeding its decoder/sink and drains video packets paced
+    /// against the playback clock without stalling or buffering audio, allowing
+    /// audio to continue uninterrupted while no video output surface is bound
+    /// (for example when a mobile screen is locked). When disabled and a video
+    /// output is available again, video resumes at the next keyframe without a
+    /// recovery seek.
+    pub fn set_background_audio(&self, enabled: bool) {
+        let prev = self.shared.background_audio.swap(enabled, Ordering::SeqCst);
+        if prev != enabled {
+            self.shared.video_wake.store(true, Ordering::SeqCst);
+            self.shared.wake_clock_waiters();
+            self.shared.wake_lanes();
+        }
     }
 
     pub fn state(&self) -> State {
@@ -3519,6 +3539,55 @@ impl VideoSession {
         self.rebuild_request(target, self.effective_deadline());
     }
 
+    fn new_producer_for_background_resume(
+        &mut self,
+        output_revision: u64,
+        shared: &SharedState,
+    ) {
+        self.output_revision = output_revision;
+        self.producer = next_producer_id();
+        self.control.set_active_producer(self.producer);
+        self.mode = None;
+        let (obs, ready) = self.make_ready_callback();
+        self.first_picture_observed = obs;
+        // Keep transport unblocked while the decoder catches up to the next
+        // keyframe so foreground unlock produces zero audio interruption.
+        self.first_picture_reported = true;
+        self.recovery_deadline = None;
+        self.deadline = self.control.active_now() + READY_TIMEOUT;
+        self.retained_frame = None;
+        self.pending_format_change = None;
+        self.output_watch.reset();
+        let now = shared.master.now().unwrap_or(self.last_end);
+        self.presenting = now;
+        self.presenting_for = Some(self.seek_generation);
+        self.entered = Some(self.seek_generation);
+        self.recovering = None;
+        self.need_keyframe = true;
+        self.refused_packets = 0;
+        self.phase = VideoPhase::Feeding;
+        self.decoder_flushed = false;
+        self.sink_finish_sealed = false;
+        self.sink_running = None;
+        shared.pipe_primed(Pipe::Video, self.seek_generation);
+        shared.video_caught_up(self.seek_generation);
+
+        let target = if self.target_compressed {
+            VideoTarget::Compressed {
+                params: Arc::clone(&self.params),
+                ready,
+                present_from: self.presenting,
+            }
+        } else {
+            VideoTarget::Frames {
+                params: Arc::clone(&self.params),
+                ready,
+                reset: true,
+            }
+        };
+        self.rebuild_request(target, self.effective_deadline());
+    }
+
     fn map_control_error(shared: &SharedState, what: &str, e: VideoError) -> PresentOutcome {
         match e {
             VideoError::Superseded | VideoError::Sink(SinkError::Unavailable) => PresentOutcome::NeedsPump,
@@ -3934,9 +4003,150 @@ fn run_video_thread(
             || retired.load(Ordering::SeqCst)
     };
     let mut starved = false;
+    let mut was_background = false;
+    const BG_VIDEO_DRAIN_AHEAD: Duration = Duration::from_millis(500);
 
     'pump: while !quit() {
         shared.video_wake.store(false, Ordering::SeqCst);
+
+        // --- background audio-only video drain (no surface required, 0 ms audio interruption) ---
+        let bg_requested = shared.background_audio.load(Ordering::SeqCst);
+        if bg_requested || was_background {
+            let bg_output = sink.output();
+            if bg_requested || !bg_output.available {
+                if !was_background {
+                    was_background = true;
+                    session.control.invalidate_producer();
+                    session.mode = None;
+                    session.sink_running = None;
+                    session.retained_frame = None;
+                    session.pending_format_change = None;
+                    session.recovery_deadline = None;
+                    session.first_picture_reported = true;
+                    shared.pipe_primed(Pipe::Video, session.seek_generation);
+                    shared.video_caught_up(session.seek_generation);
+                }
+
+                let gen_now = shared.seek_gen.load(Ordering::SeqCst);
+                if gen_now != session.seek_generation {
+                    session.seek_generation = gen_now;
+                    session.retained_packet = None;
+                    session.retained_frame = None;
+                    session.pending_format_change = None;
+                    session.last_end = Duration::ZERO;
+                    session.phase = VideoPhase::Feeding;
+                    session.decoder_flushed = false;
+                    session.sink_finish_sealed = false;
+                    session.first_picture_reported = true;
+                    session.recovery_deadline = None;
+                    shared.pipe_primed(Pipe::Video, gen_now);
+                    shared.video_caught_up(gen_now);
+                    continue;
+                }
+
+                if !realtime {
+                    shared.video_wait_while_paused(&retired);
+                    if quit() {
+                        break;
+                    }
+                    if shared.seek_gen.load(Ordering::SeqCst) != session.seek_generation
+                        || shared.video_wake.load(Ordering::SeqCst)
+                    {
+                        continue;
+                    }
+                }
+
+                let QueuedPacket { packet, metadata } =
+                    if let Some(queued) = session.retained_packet.take() {
+                        queued
+                    } else {
+                        let seen_seek = session.seek_generation;
+                        let woken = || {
+                            quit()
+                                || shared.video_wake.load(Ordering::SeqCst)
+                                || shared.seek_gen.load(Ordering::SeqCst) != seen_seek
+                                || (bg_requested && !shared.background_audio.load(Ordering::SeqCst))
+                        };
+                        let report = |dry| shared.pipe_starved(Pipe::Video, dry);
+                        match lane.pop(seen_seek, &demux_cv, woken, &mut starved, report) {
+                            Pop::Packet(p) => p,
+                            Pop::Wake => continue,
+                            Pop::Eof => {
+                                if realtime && session.last_end > Duration::ZERO {
+                                    match shared.preroll_video(
+                                        session.last_end,
+                                        Some(shared.running()),
+                                        Some(Duration::ZERO),
+                                        session.seek_generation,
+                                        &retired,
+                                    ) {
+                                        Preroll::Resync => continue,
+                                        Preroll::Go | Preroll::Abort => break 'pump,
+                                    }
+                                }
+                                break 'pump;
+                            }
+                        }
+                    };
+
+                let pts = packet
+                    .pts
+                    .or(packet.dts)
+                    .filter(|_| stream.time_base.is_valid())
+                    .map(|ticks| Duration::from_secs_f64(stream.time_base.seconds_of(ticks.max(0)).max(0.0)))
+                    .unwrap_or(session.last_end);
+
+                if realtime {
+                    match shared.preroll_video(
+                        pts,
+                        Some(shared.running()),
+                        Some(BG_VIDEO_DRAIN_AHEAD),
+                        session.seek_generation,
+                        &retired,
+                    ) {
+                        Preroll::Go => {}
+                        Preroll::Resync => {
+                            session.retained_packet = Some(QueuedPacket { packet, metadata });
+                            continue;
+                        }
+                        Preroll::Abort => return,
+                    }
+                }
+
+                if let Some(end) = packet_end_secs(&packet) {
+                    session.last_end = session.last_end.max(Duration::from_secs_f64(end.max(0.0)));
+                }
+                continue;
+            }
+
+            was_background = false;
+            if shared.seek_gen.load(Ordering::SeqCst) != session.seek_generation {
+                session.output_revision = bg_output.revision;
+                continue;
+            }
+            session.new_producer_for_background_resume(bg_output.revision, &shared);
+            if session.sw_decoder.is_some() {
+                if session.fel_composer.is_some() {
+                    if let Ok((bl_dec, fel)) = open_fel_software_pair(&shared.ctx, &stream.params) {
+                        session.sw_decoder = Some(bl_dec);
+                        session.fel_composer = Some(fel);
+                    }
+                } else {
+                    match make_decoder(&shared.ctx, &stream.params) {
+                        Ok(d) => session.sw_decoder = Some(d),
+                        Err(e) => {
+                            let mut st = shared.state.lock();
+                            let _ = st.error.get_or_insert_with(|| format!("video decoder failed to restart: {e}"));
+                            st.video = None;
+                            drop(st);
+                            notify_changed(&shared);
+                            return;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
 
         // --- control plane: seek / output / format / transition / ready / deadline ---
 
