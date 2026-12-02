@@ -39,4 +39,94 @@ mod tests {
     fn drained_resume_uses_consumed_frames_without_inventing_a_time_anchor() {
         assert_eq!(observe(20701.232, 48000, 24000, 2_000_000_000, 3_000_000_000, None, 24000.0), (24000.0, None));
     }
+
+    #[test]
+    fn resume_seeds_soft_anchor_for_monotonic_ns_at_continuity() {
+        use std::time::Duration;
+        let mut tracker = super::position::ClockTracker::new();
+        tracker.rate = 48_000;
+        tracker.base = Some(Duration::ZERO);
+        tracker.written = 96_000; // 2.0 s written
+
+        // Initial startup: never paused, so no resume anchor is fabricated.
+        tracker.on_play(1_000_000_000, 0.0);
+        assert_eq!(
+            tracker.monotonic_ns_at(Duration::from_millis(100), 1_050_000_000, None, 0.0),
+            None,
+            "initial startup must still wait for a hardware timestamp"
+        );
+
+        // Hardware timestamp arrives and advances playback to 1.0 s (48_000 frames).
+        let (frames, anc, _) = tracker.observe_at(
+            2_000_000_000,
+            Some((48_000.0, 2_000_000_000)),
+            48_000.0,
+        );
+        assert_eq!(frames, 48_000.0);
+        assert!(anc.is_some());
+
+        // User pauses for 3 seconds, then resumes at t = 5.0 s.
+        tracker.on_pause();
+        assert_eq!(
+            tracker.monotonic_ns_at(Duration::from_millis(1040), 4_000_000_000, None, 48_000.0),
+            None
+        );
+        tracker.on_play(5_000_000_000, 48_000.0);
+
+        // Immediately after resume (no fresh hardware timestamp yet, frames_read
+        // still stuck at 48_000): monotonic_ns_at must return a smooth target!
+        let stale_ts = Some((48_000.0, 2_000_000_000));
+        let target_1040 = tracker
+            .monotonic_ns_at(Duration::from_millis(1040), 5_020_000_000, stale_ts, 48_000.0)
+            .expect("resume must immediately provide a smooth soft anchor");
+        assert_eq!(target_1040, 5_040_000_000);
+        assert!((tracker.held_frames - 48_960.0).abs() < 1.0);
+
+        // At t = 5.100 s, frames_read advances on a legacy/HDMI path without getTimestamp:
+        // handoff to read_anchor must be monotonic and smooth (no jump backwards).
+        let prev_held = tracker.held_frames;
+        let (f_read, anc_read, fb) = tracker.observe_at(5_100_000_000, None, 52_500.0);
+        assert!(f_read >= prev_held, "frames moved backwards on read_anchor handoff");
+        assert!(anc_read.is_some());
+        assert_eq!(fb, Some(super::position::FallbackKind::Read));
+        assert!(tracker.resume_anchor.is_none());
+
+        // Later a fresh hardware timestamp arrives: takes over cleanly without going backwards.
+        let prev_held2 = tracker.held_frames;
+        let fresh_ts = Some((54_000.0, 5_150_000_000));
+        let (f_hw, anc_hw, fb_hw) = tracker.observe_at(5_160_000_000, fresh_ts, 54_000.0);
+        assert!(f_hw >= prev_held2, "frames moved backwards on hardware timestamp takeover");
+        assert_eq!(anc_hw, fresh_ts);
+        assert_eq!(fb_hw, None);
+    }
+
+    #[test]
+    fn resume_anchor_expires_if_hardware_stalls() {
+        use std::time::Duration;
+        let mut tracker = super::position::ClockTracker::new();
+        tracker.rate = 48_000;
+        tracker.base = Some(Duration::ZERO);
+        tracker.written = 96_000;
+        tracker.held_frames = 24_000.0;
+        tracker.on_pause();
+        tracker.on_play(5_000_000_000, 24_000.0);
+
+        // Within RESUME_ANCHOR_MAX_NS (500 ms), soft anchor is active.
+        assert!(tracker
+            .monotonic_ns_at(Duration::from_millis(600), 5_100_000_000, None, 24_000.0)
+            .is_some());
+
+        // Past RESUME_ANCHOR_MAX_NS with no fresh timestamp or frames_read progress,
+        // soft anchor expires rather than extrapolating indefinitely.
+        assert_eq!(
+            tracker.monotonic_ns_at(
+                Duration::from_millis(1200),
+                5_000_000_000 + super::position::RESUME_ANCHOR_MAX_NS + 1,
+                None,
+                24_000.0,
+            ),
+            None
+        );
+        assert!(tracker.resume_anchor.is_none());
+    }
 }

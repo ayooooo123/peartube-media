@@ -7,6 +7,13 @@ use parking_lot::{Condvar, Mutex, MutexGuard};
 
 pub const RING_CAPACITY: usize = 64 * 1024 * 1024; // 64 MiB
 const CHUNK_SIZE: usize = 512 * 1024; // 512 KiB per read (matches Hyperblobs block quantum)
+/// Refill hysteresis once the forward read-ahead window (`capacity - keep`) is
+/// full: resume reading as soon as the consumer advances by 1 MiB instead of
+/// idling until `keep + CHUNK_SIZE` (8.5 MiB, ~34 s at 2 Mbps) is consumed.
+const REFILL_HYSTERESIS: usize = 1024 * 1024; // 1 MiB (2 chunks)
+/// TCP/TLS connect timeout for HTTP sources so dead hosts fail fast instead of
+/// blocking `open_source` or reconnects indefinitely.
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub trait ReadSeekSend: Read + Seek + Send + 'static {}
 impl<T: Read + Seek + Send + 'static> ReadSeekSend for T {}
@@ -210,13 +217,15 @@ impl Read for ReadAheadSource {
                     buf[first_chunk..to_read].copy_from_slice(&state.buffer[..second_chunk]);
                 }
                 state.cur_pos += to_read as u64;
-                // Wake the read-ahead worker only when a full chunk can be
-                // written or evicted; waking on every tiny EBML header read
-                // ping-pongs the ring mutex with the demuxer thread.
+                // Wake the read-ahead worker once the forward window drops by
+                // `REFILL_HYSTERESIS` (1 MiB) so we neither ping-pong the ring
+                // mutex on tiny header reads nor sit idle for 8.5 MiB (~34 s)
+                // waiting for `keep` behind `cur_pos` to fill first.
                 let keep = (state.capacity / 8) as u64;
-                let buffered = (state.head_pos - state.tail_pos) as usize;
-                let reclaimable = state.cur_pos.saturating_sub(state.tail_pos.saturating_add(keep)) as usize;
-                if state.capacity.saturating_sub(buffered) + reclaimable >= CHUNK_SIZE {
+                let max_ahead = (state.capacity as u64).saturating_sub(keep);
+                let refill = (REFILL_HYSTERESIS as u64).min(max_ahead);
+                let ahead = state.head_pos.saturating_sub(state.cur_pos);
+                if max_ahead.saturating_sub(ahead) >= refill {
                     self.shared.worker_cv.notify_one();
                 }
                 break Ok(to_read);
@@ -297,6 +306,7 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
     let mut failure_start: Option<std::time::Instant> = None;
     let mut backoff = Duration::from_millis(50);
     let mut temp_buf = vec![0u8; CHUNK_SIZE];
+    let mut refilling = true;
 
     let mut state = shared.state.lock();
     loop {
@@ -323,6 +333,7 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
                     state.fatal_error = None;
                     failure_start = None;
                     backoff = Duration::from_millis(50);
+                    refilling = true;
                     state.seek_res = Some(Ok(new_pos));
                 }
                 Err(e) => {
@@ -346,19 +357,36 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
         }
 
         // Keep 1/8 of the ring (~8 MiB) warm behind the consumer's tongue so
-        // Cluster CRC probes and MP4 chunk interleaves never fall off the tail.
+        // Cluster CRC probes and MP4 chunk interleaves never fall off the tail,
+        // and reserve that 1/8 ahead-cap (`max_ahead = capacity - keep`) so the
+        // worker resumes reading after only `REFILL_HYSTERESIS` (1 MiB) of
+        // consumer advance instead of sitting idle for 8.5 MiB (~34 s).
         let keep = (state.capacity / 8) as u64;
-        if (state.head_pos - state.tail_pos) as usize >= state.capacity && state.cur_pos > state.tail_pos + keep {
+        let max_ahead = (state.capacity as u64).saturating_sub(keep);
+        let refill = (REFILL_HYSTERESIS as u64).min(max_ahead);
+        let ahead = state.head_pos.saturating_sub(state.cur_pos);
+        if ahead >= max_ahead {
+            refilling = false;
+        } else if !refilling && max_ahead.saturating_sub(ahead) >= refill {
+            refilling = true;
+        }
+        if !refilling {
+            shared.worker_cv.wait_for(&mut state, Duration::from_millis(100));
+            continue;
+        }
+        if state.cur_pos > state.tail_pos.saturating_add(keep) {
             let evict = (state.cur_pos - state.tail_pos - keep) as usize;
             state.tail_pos += evict as u64;
             state.ring_start = (state.ring_start + evict) % state.capacity;
         }
-        if (state.head_pos - state.tail_pos) as usize >= state.capacity {
+        let buffered = (state.head_pos - state.tail_pos) as usize;
+        if buffered >= state.capacity {
             shared.worker_cv.wait_for(&mut state, Duration::from_millis(100));
             continue;
         }
 
-        let write_room = state.capacity - ((state.head_pos - state.tail_pos) as usize);
+        let ahead_room = (max_ahead - ahead) as usize;
+        let write_room = (state.capacity - buffered).min(ahead_room);
         let read_amount = temp_buf.len().min(write_room);
         let ring_write_offset = ((state.ring_start as u64 + (state.head_pos - state.tail_pos))
             % state.capacity as u64) as usize;
@@ -451,8 +479,15 @@ pub fn vobsub_stream_url(url: &str) -> Option<String> {
 /// read-ahead ring buffering.
 pub fn open_source(url: &str) -> std::io::Result<ReadAheadSource> {
     if url.starts_with("http://") || url.starts_with("https://") {
+        // NOTE: `oxideav_http::HttpConfig` currently exposes `timeout_connect`
+        // and `timeout_global` (end-to-end whole-request timeout in ureq), with
+        // no per-read / `timeout_recv_body` knob. Setting `timeout_global` would
+        // abort long-lived open-ended `Range: bytes=N-` streams mid-playback
+        // (and `HttpSource::read` does not drop its expired body on `TimedOut`),
+        // so only `timeout_connect` is configured here.
         let cfg = oxideav_http::HttpConfig::builder()
             .range_probe(true)
+            .timeout_connect(Some(HTTP_CONNECT_TIMEOUT))
             .build();
         let http = oxideav_http::HttpSource::open_with_config(url, &cfg)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
@@ -585,5 +620,59 @@ mod tests {
         let mut next = [0; 2];
         source.read_exact(&mut next).unwrap();
         assert_eq!(next, [1, 2]);
+    }
+
+    #[test]
+    fn ring_resumes_reading_after_refill_hysteresis_while_preserving_tail_keep() {
+        let keep = RING_CAPACITY / 8;
+        let max_ahead = RING_CAPACITY - keep;
+        let total = RING_CAPACITY + 4 * 1024 * 1024;
+        let bytes: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let mut source = ReadAheadSource::new(Box::new(Cursor::new(bytes)));
+        let shared = Arc::clone(&source.shared);
+
+        // Wait for initial fill to reach max_ahead (56 MiB, reserving 8 MiB for tail keep).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = shared.state.lock();
+            if state.head_pos >= max_ahead as u64 {
+                assert_eq!(state.head_pos, max_ahead as u64);
+                assert_eq!(state.tail_pos, 0);
+                break;
+            }
+            assert!(Instant::now() < deadline, "initial fill timed out at {}", state.head_pos);
+            drop(state);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Advance consumer by REFILL_HYSTERESIS (1 MiB) — far less than keep (8 MiB):
+        // the worker must immediately resume reading instead of idling for 8.5 MiB!
+        let mut sink = vec![0u8; 64 * 1024];
+        let mut read_total = 0usize;
+        while read_total < REFILL_HYSTERESIS {
+            let n = source.read(&mut sink).unwrap();
+            assert!(n > 0);
+            read_total += n;
+        }
+        let expected_head = (max_ahead + REFILL_HYSTERESIS) as u64;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = shared.state.lock();
+            if state.head_pos >= expected_head {
+                // Tail history behind cur_pos is still completely intact for backward seeks!
+                assert_eq!(state.tail_pos, 0);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "worker did not refill after 1 MiB advance (head_pos={})",
+                state.head_pos
+            );
+            drop(state);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Backward seek to 0 is still an instant in-buffer hit.
+        assert_eq!(source.seek(SeekFrom::Start(0)).unwrap(), 0);
     }
 }

@@ -136,6 +136,10 @@ pub struct AndroidAudioSink {
     iec_carrier_rate: u32,
     iec_carrier_channels: u16,
     suspended: bool,
+    /// Set when `request_start()` fails with `Disconnected` / `InvalidState` so
+    /// the next write triggers an immediate reopen instead of blocking or
+    /// silently stalling.
+    needs_reopen: bool,
 }
 
 impl AndroidAudioSink {
@@ -160,6 +164,7 @@ impl AndroidAudioSink {
                 iec_carrier_rate: 0,
                 iec_carrier_channels: 0,
                 suspended: false,
+                needs_reopen: false,
             },
             clock_dyn,
         )
@@ -168,15 +173,14 @@ impl AndroidAudioSink {
     pub fn suspend(&mut self) {
         let old = {
             let mut state = self.clock.inner.lock();
-            if state.playing {
+            if state.tracker.playing {
                 state.observe();
             }
-            state.playing = false;
-            state.read_anchor = None;
-            state.write_anchor = None;
+            state.tracker.clear_anchors();
             state.stream.take()
         };
         self.suspended = true;
+        self.needs_reopen = false;
         if let Some(stream) = old {
             let _ = stream.0.request_stop();
         }
@@ -184,6 +188,7 @@ impl AndroidAudioSink {
 
     pub fn resume(&mut self) -> Result<(), SinkError> {
         self.suspended = false;
+        self.needs_reopen = false;
         if let Some(pktzr) = &self.iec {
             let codec = pktzr.codec();
             self.open_iec_stream(codec, self.sample_rate)?;
@@ -201,9 +206,7 @@ impl AndroidAudioSink {
         let old = {
             let mut state = self.clock.inner.lock();
             let old = state.stream.take();
-            state.playing = false;
-            state.read_anchor = None;
-            state.write_anchor = None;
+            state.tracker.clear_anchors();
             old
         };
         if let Some(stream) = old {
@@ -244,9 +247,9 @@ impl AndroidAudioSink {
         if ok {
             let mut state = self.clock.inner.lock();
             let keep_stream = state.stream.take();
-            let keep_rate = state.rate;
+            let keep_rate = state.tracker.rate;
             *state = AudioClockState::new();
-            state.rate = keep_rate;
+            state.tracker.rate = keep_rate;
             state.stream = keep_stream;
             route_log(&format!("iec flush in-place ok (prev_state={st:?})"));
         } else {
@@ -260,7 +263,7 @@ impl AndroidAudioSink {
             let mut state = self.clock.inner.lock();
             let old = state.stream.take();
             *state = AudioClockState::new();
-            state.rate = clock_rate;
+            state.tracker.rate = clock_rate;
             state.stream = Some(Arc::new(SendAudioStream(stream)));
             old
         };
@@ -401,9 +404,13 @@ impl AndroidAudioSink {
         if self.iec_buf.is_empty() {
             return Ok(true);
         }
+        if self.needs_reopen {
+            self.needs_reopen = false;
+            return Err(SinkError::Fatal("AAudio IEC61937 stream disconnected on start".into()));
+        }
         let (stream, playing) = {
             let state = self.clock.inner.lock();
-            (state.stream.clone().ok_or(SinkError::Unavailable)?, state.playing)
+            (state.stream.clone().ok_or(SinkError::Unavailable)?, state.tracker.playing)
         };
         let frame_bytes = usize::from(self.iec_carrier_channels.max(1)) * 2;
         let frames = self.iec_buf.len() / frame_bytes;
@@ -428,20 +435,20 @@ impl AndroidAudioSink {
         self.iec_buf.drain(..written * frame_bytes);
         let mut state = self.clock.inner.lock();
         let now_ns = current_monotonic_ns();
-        if state.base.is_none() {
-            state.base = Some(pts);
+        if state.tracker.base.is_none() {
+            state.tracker.base = Some(pts);
             state.base_frame = before;
             state.base_read_frame = stream.0.frames_read();
-            state.started_ns = now_ns;
+            state.tracker.started_ns = now_ns;
         }
-        state.written += written as u64;
-        if state.playing
-            && state.written > state.resume_written
-            && now_ns - state.started_ns >= 100_000_000
+        state.tracker.written += written as u64;
+        if state.tracker.playing
+            && state.tracker.written > state.tracker.resume_written
+            && now_ns - state.tracker.started_ns >= 100_000_000
         {
             let buf_frames = stream.0.buffer_size_in_frames().max(0) as f64;
-            let est = (state.written as f64 - buf_frames).max(state.held_frames);
-            state.write_anchor = Some((est, now_ns));
+            let est = (state.tracker.written as f64 - buf_frames).max(state.tracker.held_frames);
+            state.tracker.write_anchor = Some((est, now_ns));
         }
         Ok(self.iec_buf.is_empty())
     }
@@ -474,6 +481,7 @@ impl AudioSink for AndroidAudioSink {
         }
         self.iec = None;
         self.iec_buf.clear();
+        self.needs_reopen = false;
         self.sample_rate = sample_rate;
         self.channels = channels;
         self.layout = layout;
@@ -505,9 +513,13 @@ impl AudioSink for AndroidAudioSink {
         if self.suspended {
             return Err(SinkError::Unavailable);
         }
+        if self.needs_reopen {
+            self.needs_reopen = false;
+            return Err(SinkError::Fatal("AAudio stream disconnected on start".into()));
+        }
         let (stream, playing) = {
             let state = self.clock.inner.lock();
-            (state.stream.clone().ok_or(SinkError::Unavailable)?, state.playing)
+            (state.stream.clone().ok_or(SinkError::Unavailable)?, state.tracker.playing)
         };
         let total_frames = pcm.frames();
         if total_frames == 0 {
@@ -553,33 +565,33 @@ impl AudioSink for AndroidAudioSink {
         };
         let mut state = self.clock.inner.lock();
         let now_ns = current_monotonic_ns();
-        if written > 0 && state.base.is_none() {
-            state.base = Some(pts);
+        if written > 0 && state.tracker.base.is_none() {
+            state.tracker.base = Some(pts);
             state.base_frame = before;
             state.base_read_frame = stream.0.frames_read();
-            state.started_ns = now_ns;
+            state.tracker.started_ns = now_ns;
         }
-        state.written += written as u64;
+        state.tracker.written += written as u64;
         if written > 0
-            && state.playing
-            && state.written > state.resume_written
-            && now_ns - state.started_ns >= 100_000_000
+            && state.tracker.playing
+            && state.tracker.written > state.tracker.resume_written
+            && now_ns - state.tracker.started_ns >= 100_000_000
         {
             let buf_frames = stream.0.buffer_size_in_frames().max(0) as f64;
-            let est = (state.written as f64 - buf_frames).max(state.held_frames);
-            state.write_anchor = Some((est, now_ns));
+            let est = (state.tracker.written as f64 - buf_frames).max(state.tracker.held_frames);
+            state.tracker.write_anchor = Some((est, now_ns));
         }
         #[cfg(debug_assertions)]
         if super::clock::tracing() {
             if let Ok(ts) = stream.0.timestamp(ndk::audio::Clockid::Monotonic) {
                 eprintln!(
                     "ENGINE_SYNC audio base_pts_ns={} base_frame={} written={} frame={} mono_ns={} rate={}",
-                    state.base.unwrap_or_default().as_nanos(),
+                    state.tracker.base.unwrap_or_default().as_nanos(),
                     state.base_frame,
-                    state.written,
+                    state.tracker.written,
                     ts.frame_position,
                     ts.time_nanoseconds,
-                    state.rate
+                    state.tracker.rate
                 );
             }
         }
@@ -629,12 +641,17 @@ impl AudioSink for AndroidAudioSink {
         self.sample_rate = source_rate;
         self.iec = Some(Iec61937Packetizer::new(codec));
         self.iec_buf.clear();
+        self.needs_reopen = false;
         Ok(true)
     }
 
     fn write_packet(&mut self, packet: &[u8], pts: Duration, _frames: u32) -> Result<bool, SinkError> {
         if self.suspended {
             return Err(SinkError::Unavailable);
+        }
+        if self.needs_reopen {
+            self.needs_reopen = false;
+            return Err(SinkError::Fatal("AAudio IEC61937 stream disconnected on start".into()));
         }
         if !self.iec_buf.is_empty() && !self.flush_iec_bytes(pts)? {
             return Ok(false);
@@ -666,44 +683,77 @@ impl AudioSink for AndroidAudioSink {
         // state under it, make the platform call after releasing it.
         let stream = {
             let mut state = self.clock.inner.lock();
-            if state.playing { return; }
-            state.started_ns = current_monotonic_ns();
-            state.read_anchor = None;
-            state.write_anchor = None;
-            let cur_read = state.stream.as_ref().map_or(state.held_frames, |s| {
+            if state.tracker.playing { return; }
+            let cur_read = state.stream.as_ref().map_or(state.tracker.held_frames, |s| {
                 (s.0.frames_read() - state.base_read_frame) as f64
             });
-            state.resume_read_frames = cur_read;
-            state.last_read_frames = cur_read;
-            state.resume_written = state.written;
-            state.playing = true;
+            state.tracker.on_play(current_monotonic_ns(), cur_read);
             state.stream.clone()
         };
-        if let Some(stream) = stream { let _ = stream.0.request_start(); }
+        if let Some(stream) = stream {
+            let mut res = stream.0.request_start();
+            if matches!(res, Err(ndk::audio::AudioError::InvalidState))
+                && stream.0.state() == AudioStreamState::Pausing
+            {
+                let _ = stream.0.wait_for_state_change(AudioStreamState::Pausing, 50_000_000);
+                res = stream.0.request_start();
+            }
+            if let Err(e) = res {
+                let st = stream.0.state();
+                let already_started = matches!(
+                    st,
+                    AudioStreamState::Starting | AudioStreamState::Started
+                );
+                if !already_started {
+                    route_log(&format!("play request_start failed: {e:?} (state={st:?})"));
+                    let mut state = self.clock.inner.lock();
+                    state.tracker.playing = false;
+                    state.tracker.resume_anchor = None;
+                    self.needs_reopen = true;
+                }
+            }
+        }
     }
 
     fn pause(&mut self) {
         let stream = {
             let mut state = self.clock.inner.lock();
-            if !state.playing { return; }
+            if !state.tracker.playing { return; }
             state.observe();
-            state.playing = false;
-            state.read_anchor = None;
-            state.write_anchor = None;
             state.stream.clone()
         };
-        if let Some(stream) = stream { let _ = stream.0.request_pause(); }
+        // Wait briefly for AAudio's async Pausing -> Paused transition so the
+        // hardware drain finishes before we snapshot `held_frames`.
+        if let Some(stream) = &stream {
+            let _ = stream.0.request_pause();
+            if stream.0.state() == AudioStreamState::Pausing {
+                let _ = stream.0.wait_for_state_change(AudioStreamState::Pausing, 50_000_000);
+            }
+        }
+        let mut state = self.clock.inner.lock();
+        if !state.tracker.playing { return; }
+        state.observe();
+        if state.tracker.base.is_some() {
+            if let Some(stream) = &state.stream {
+                let drained = (stream.0.frames_read() - state.base_read_frame) as f64;
+                if drained > state.tracker.held_frames {
+                    state.tracker.held_frames = drained.min(state.tracker.written as f64);
+                }
+            }
+        }
+        state.tracker.on_pause();
     }
 
     fn flush(&mut self) {
         self.iec_buf.clear();
+        self.needs_reopen = false;
         if let Some(pktzr) = &mut self.iec {
             pktzr.reset();
         }
         // Recreating makes seek atomic with respect to AAudio's async state
         // transitions; an old timestamp can never anchor the new samples.
         if self.sample_rate != 0 && !self.suspended {
-            let playing = self.clock.inner.lock().playing;
+            let playing = self.clock.inner.lock().tracker.playing;
             // Keep direct HDMI IEC61937 streams open across seeks by flushing in place:
             // closing `[hdmi_raw]` on MediaTek Android TV triggers Dolby MS12 to seize
             // `card 0, device 0` with `[hdmi_raw_tunnel]` before the replacement starts.

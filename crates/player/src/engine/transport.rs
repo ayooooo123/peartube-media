@@ -652,12 +652,13 @@ impl SharedState {
                 }
                 return Preroll::Go;
             }
-            if pts <= now + PREROLL {
+            if !t.paused && pts <= now + PREROLL {
                 return Preroll::Go;
             }
-            // Audio whose first sample after start or seek lies past `PREROLL`
-            // has nothing to play yet: mark the lane primed so the free clock
-            // can advance up to `pts`, then wait for it.
+            // Audio whose first sample after start or seek lies past `PREROLL`,
+            // or that arrived while user-paused (so we do not write into a
+            // pausing/paused sink): mark the lane primed so buffering clears or
+            // the free clock can advance up to `pts`, then wait.
             if t.seek_gen == seen_seek && t.pipe(Pipe::Audio).primed != Some(seen_seek) {
                 drop(t);
                 self.pipe_primed(Pipe::Audio, seen_seek);
@@ -829,6 +830,62 @@ impl SharedState {
     /// thread, or a newer seek arrived.
     fn superseded(&self, seen_seek: u64, retired: &AtomicBool) -> bool {
         self.terminal(retired) || self.seek_changed(seen_seek)
+    }
+}
+
+#[cfg(test)]
+mod preroll_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn preroll_does_not_return_go_when_paused() {
+        let shared = super::super::smoothness_tests::test_shared();
+        let _audio_live = Live::new(&shared, Pipe::Audio);
+        shared.pipelines_started();
+        let retired = AtomicBool::new(false);
+
+        // During unpaused startup buffering, audio within PREROLL may prime.
+        assert!(matches!(
+            shared.preroll(Duration::from_millis(20), Some(false), None, 0, &retired),
+            Preroll::Go
+        ));
+
+        // Once user-paused, preroll must NOT return Go even for pts <= now + PREROLL.
+        shared.set_paused(true);
+        let shared_thread = Arc::clone(&shared);
+        let retired_thread = Arc::new(AtomicBool::new(false));
+        let retired_flag = Arc::clone(&retired_thread);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = shared_thread.preroll(
+                Duration::from_millis(20),
+                Some(false),
+                None,
+                0,
+                &retired_flag,
+            );
+            let _ = done_tx.send(matches!(res, Preroll::Go));
+        });
+
+        // Spurious wakes while paused must keep preroll parked, never returning Go.
+        std::thread::sleep(Duration::from_millis(30));
+        shared.wake_clock_waiters();
+        assert!(
+            matches!(
+                done_rx.recv_timeout(Duration::from_millis(100)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "preroll returned while paused"
+        );
+
+        // Unpausing releases preroll (Go because buffering still holds and !paused).
+        shared.set_paused(false);
+        let got_go = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("preroll did not wake on unpause");
+        handle.join().unwrap();
+        assert!(got_go, "unpaused buffering preroll should return Go");
     }
 }
 
@@ -1020,10 +1077,11 @@ mod callback_tests {
         });
         let owner = Arc::new(parking_lot::Mutex::new(None::<std::sync::Weak<Player>>));
         let callback_owner = owner.clone();
+        let callback_probe = probe.clone();
         let player = Arc::new(Player::open(path.to_str().unwrap(), backend,
             Arc::new(codecs::context()), PlayerOptions::default(), move |_| {
                 if std::thread::current().name() == Some("peartube-audio")
-                    && !probe.enabled.swap(true, Ordering::SeqCst)
+                    && !callback_probe.enabled.swap(true, Ordering::SeqCst)
                 {
                     // Pause from the real audio-priming callback, before a
                     // second write can fill the simulated device.
@@ -1042,11 +1100,16 @@ mod callback_tests {
             assert!(transport.demux_eof);
         }
         release.send(()).unwrap();
-        retries.recv_timeout(Duration::from_secs(5)).expect("paused output never filled");
-        // A spurious wake must not retry device I/O while it cannot drain.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !probe.enabled.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(probe.enabled.load(Ordering::SeqCst), "audio priming callback did not pause player");
+        // While user-paused, preroll must not write into the paused sink at all,
+        // even after a spurious wake.
         player.shared.wake_clock_waiters();
         assert!(matches!(retries.recv_timeout(Duration::from_millis(250)),
-            Err(mpsc::RecvTimeoutError::Timeout)), "paused output was polled again");
+            Err(mpsc::RecvTimeoutError::Timeout)), "paused output was written while paused");
         player.play();
         let deadline = Instant::now() + Duration::from_secs(5);
         {

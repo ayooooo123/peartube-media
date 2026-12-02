@@ -1741,21 +1741,41 @@ fn run_demux_loop(run: &mut Run<'_>) {
 }
 
 fn lanes_full(run: &Run<'_>) -> bool {
-    let priming = run.shared.video_priming();
-    let full = |lane: &Lane, tb: TimeBase, max_bytes: usize, pace: bool| {
-        let (secs, bytes) = lane.queued(tb);
+    lanes_full_queues(
+        run.shared.video_priming(),
+        run.video_thread.is_some(),
+        run.video_lane.queued(run.video_tb),
+        run.audio_thread.is_some(),
+        run.audio_lane.queued(run.audio_tb),
+        run.sub_lane.queued(run.sub_tb),
+    )
+}
+
+fn lanes_full_queues(
+    priming: bool,
+    has_video: bool,
+    video: (f64, usize),
+    has_audio: bool,
+    audio: (f64, usize),
+    sub: (f64, usize),
+) -> bool {
+    let full = |(secs, bytes): (f64, usize), max_bytes: usize, pace: bool| {
         bytes >= max_bytes || (pace && secs >= QUEUE_MAX_SECS)
     };
     // Video that decodes slower than real time piles up in its lane while the
     // audio lane drains. Pacing video at QUEUE_MAX_SECS then parks the demuxer
     // before it reaches the next audio: the audio clock stops, the video
     // consumer waits on it, and playback freezes (2856x2160 AV1 on a Pixel 5a
-    // stopped at 16.5 s with video 5.0 s queued, audio 0). While audio starves,
-    // video is held by its byte bound alone.
-    let audio_starved = run.audio_thread.is_some() && run.audio_lane.queued(run.audio_tb).1 == 0;
-    full(run.video_lane, run.video_tb, VIDEO_MAX_BYTES, !audio_starved)
-        || full(run.audio_lane, run.audio_tb, AUDIO_MAX_BYTES, !priming)
-        || full(run.sub_lane, run.sub_tb, SUB_MAX_BYTES, !priming)
+    // stopped at 16.5 s with video 5.0 s queued, audio 0). Conversely, long
+    // audio-heavy clusters (e.g. 10 s YouTube Opus clusters) can fill the audio
+    // lane past QUEUE_MAX_SECS before the next video packet arrives, starving
+    // video to 0 packets. While either A/V lane starves, the other lanes are
+    // held by their byte bounds alone.
+    let audio_starved = has_audio && audio.1 == 0;
+    let video_starved = has_video && video.1 == 0;
+    full(video, VIDEO_MAX_BYTES, !audio_starved)
+        || full(audio, AUDIO_MAX_BYTES, !(priming || video_starved))
+        || full(sub, SUB_MAX_BYTES, !(priming || audio_starved || video_starved))
 }
 
 fn do_seek(run: &mut Run<'_>, pending: SeekTarget, generation: u64, eof: &mut bool) {
@@ -2969,6 +2989,7 @@ fn write_pcm(
     let chunk = (rate as usize / 50).max(1);
     let frames = pcm.frames();
     let mut done = 0;
+    let mut retried_after_reopen = false;
     while done < frames {
         let at = pts + Duration::from_secs_f64(done as f64 / f64::from(rate));
         sync_audio_sink(sink, shared, &mut written.running);
@@ -3011,10 +3032,15 @@ fn write_pcm(
                 }
             }
             Err(_) => {
-                // Sink refused (device lost): keep the engine alive and
-                // reopen it for the next samples.
+                // Sink refused (device lost / AudioFlinger standby): reopen
+                // and retry the remaining slice once so resume has no audible
+                // gap; give up on this chunk if reopen or the retry also fails.
                 written.reopen(shared);
-                let _ = sink.open_pcm(rate, layout, pcm.format, shared.audio_mode);
+                let reopened = sink.open_pcm(rate, layout, pcm.format, shared.audio_mode).is_ok();
+                if reopened && !retried_after_reopen {
+                    retried_after_reopen = true;
+                    continue;
+                }
                 return true;
             }
         }
@@ -5238,4 +5264,225 @@ fn describe_pcm_output(
         _ => "Lossless",
     };
     format!("{prefix} · {fmt_str} {khz:.1} kHz · {ch_str}")
+}
+
+#[cfg(test)]
+mod smoothness_tests {
+    use super::*;
+    use crate::backend::{AudioOutputMode, AudioSink, Clock, PcmFormat, PcmSlice, SinkError};
+    use crate::clock::FreeRunningClock;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn lanes_full_allows_audio_past_time_cap_when_video_starved() {
+        // Video starved (0 bytes queued) while audio holds a 10 s Opus cluster
+        // well below AUDIO_MAX_BYTES: demuxer must NOT park.
+        assert!(!lanes_full_queues(
+            false,
+            true,
+            (0.0, 0),
+            true,
+            (10.0, 160_000),
+            (0.0, 0),
+        ));
+        // Subtitle lane past QUEUE_MAX_SECS also does not park while video or audio starves.
+        assert!(!lanes_full_queues(
+            false,
+            true,
+            (0.0, 0),
+            true,
+            (10.0, 160_000),
+            (12.0, 4_096),
+        ));
+        // Hard memory cap AUDIO_MAX_BYTES still applies even when video is starved.
+        assert!(lanes_full_queues(
+            false,
+            true,
+            (0.0, 0),
+            true,
+            (10.0, AUDIO_MAX_BYTES),
+            (0.0, 0),
+        ));
+        // When video is NOT starved, audio is paced at QUEUE_MAX_SECS.
+        assert!(lanes_full_queues(
+            false,
+            true,
+            (1.0, 50_000),
+            true,
+            (QUEUE_MAX_SECS, 160_000),
+            (0.0, 0),
+        ));
+        // Audio-only playback (no video thread) still paces audio at QUEUE_MAX_SECS.
+        assert!(lanes_full_queues(
+            false,
+            false,
+            (0.0, 0),
+            true,
+            (QUEUE_MAX_SECS, 160_000),
+            (0.0, 0),
+        ));
+    }
+
+    struct ReopenOnceSink {
+        clock: Arc<FreeRunningClock>,
+        fail_remaining: usize,
+        reopen_fails: bool,
+        opens: usize,
+        plays: usize,
+        received_frames: AtomicUsize,
+    }
+
+    impl AudioSink for ReopenOnceSink {
+        fn open(&mut self, _: u32, _: ChannelLayout) -> Result<(), SinkError> {
+            self.opens += 1;
+            if self.reopen_fails { Err(SinkError::Fatal("reopen failed".into())) } else { Ok(()) }
+        }
+        fn open_pcm(
+            &mut self,
+            _: u32,
+            _: ChannelLayout,
+            _: PcmFormat,
+            _: AudioOutputMode,
+        ) -> Result<(), SinkError> {
+            self.opens += 1;
+            if self.reopen_fails { Err(SinkError::Fatal("reopen failed".into())) } else { Ok(()) }
+        }
+        fn write(&mut self, pcm: &[f32], _: Duration) -> Result<usize, SinkError> {
+            self.received_frames.fetch_add(pcm.len() / 2, Ordering::SeqCst);
+            Ok(pcm.len() / 2)
+        }
+        fn write_pcm(&mut self, pcm: PcmSlice<'_>, _: Duration) -> Result<usize, SinkError> {
+            if self.fail_remaining > 0 {
+                self.fail_remaining -= 1;
+                return Err(SinkError::Fatal("AAudio write: Disconnected".into()));
+            }
+            let frames = pcm.frames();
+            self.received_frames.fetch_add(frames, Ordering::SeqCst);
+            Ok(frames)
+        }
+        fn play(&mut self) {
+            self.plays += 1;
+            self.clock.play();
+        }
+        fn pause(&mut self) {
+            self.clock.pause();
+        }
+        fn flush(&mut self) {}
+        fn clock(&self) -> Arc<dyn Clock> {
+            Arc::clone(&self.clock) as Arc<dyn Clock>
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_shared() -> Arc<SharedState> {
+        Arc::new(SharedState {
+            state: Mutex::new(State {
+                playing: true,
+                buffering: true,
+                ..State::default()
+            }),
+            stopped: Arc::new(AtomicBool::new(false)),
+            failed: AtomicBool::new(false),
+            condvar: Condvar::new(),
+            on_event: Arc::new(|_| {}),
+            last_changed: Mutex::new(Instant::now() - Duration::from_secs(1)),
+            source: Mutex::new(None),
+            seek_gen: AtomicU64::new(0),
+            seek_target: Mutex::new(None),
+            active_seek: Mutex::new(None),
+            video_wake: AtomicBool::new(false),
+            background_audio: AtomicBool::new(false),
+            wanted_audio: Mutex::new(AudioChoice::Default),
+            wanted_video: Mutex::new(None),
+            wanted_subtitle: Mutex::new(None),
+            select_gen: AtomicU64::new(1),
+            beside_media: AtomicBool::new(false),
+            backend: crate::Headless::new(),
+            master: Arc::new(MasterClock::new()),
+            audio_sink: Mutex::new(None),
+            transport: Mutex::new(Transport::new()),
+            transport_cv: Condvar::new(),
+            running: AtomicBool::new(false),
+            lanes: Mutex::new(Vec::new()),
+            ctx: Arc::new(RuntimeContext::new()),
+            soundfont: None,
+            audio_mode: AudioOutputMode::Auto,
+            frame_rate_mode: FrameRateMode::default(),
+            prefer_fel_12bit: false,
+            steep_dsd_filter: false,
+        })
+    }
+
+    fn test_shared_running() -> Arc<SharedState> {
+        let shared = test_shared();
+        shared.running.store(true, Ordering::SeqCst);
+        shared.master.set_running(true);
+        shared
+    }
+
+    #[test]
+    fn write_pcm_retries_slice_once_after_reopen_without_dropping_audio() {
+        let shared = test_shared_running();
+        let retired = AtomicBool::new(false);
+        let rate = 48_000u32;
+        let frames = 960usize; // 20 ms stereo S16
+        let data = vec![0u8; frames * 2 * 2];
+        let slice = PcmSlice {
+            format: PcmFormat::S16,
+            channels: 2,
+            data: &data,
+        };
+        let mut sink = ReopenOnceSink {
+            clock: Arc::new(FreeRunningClock::new()),
+            fail_remaining: 1,
+            reopen_fails: false,
+            opens: 0,
+            plays: 0,
+            received_frames: AtomicUsize::new(0),
+        };
+        let mut written = Written::default();
+        assert!(write_pcm(
+            &mut sink,
+            &shared,
+            slice,
+            ChannelLayout::Stereo,
+            rate,
+            Duration::ZERO,
+            0,
+            false,
+            &mut written,
+            &retired,
+        ));
+        assert_eq!(sink.opens, 1, "should reopen once after disconnect");
+        assert_eq!(
+            sink.received_frames.load(Ordering::SeqCst),
+            frames,
+            "remaining PCM chunk must be written after reopen with zero gap"
+        );
+
+        // If the retry also fails, write_pcm must stop retrying (bounded to once) and not hang.
+        let mut always_fail = ReopenOnceSink {
+            clock: Arc::new(FreeRunningClock::new()),
+            fail_remaining: 10,
+            reopen_fails: false,
+            opens: 0,
+            plays: 0,
+            received_frames: AtomicUsize::new(0),
+        };
+        let mut written2 = Written::default();
+        assert!(write_pcm(
+            &mut always_fail,
+            &shared,
+            slice,
+            ChannelLayout::Stereo,
+            rate,
+            Duration::ZERO,
+            0,
+            false,
+            &mut written2,
+            &retired,
+        ));
+        assert_eq!(always_fail.opens, 2, "must bound retry to once per chunk");
+        assert_eq!(always_fail.received_frames.load(Ordering::SeqCst), 0);
+    }
 }
