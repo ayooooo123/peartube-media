@@ -10,7 +10,6 @@ publish.workspace = true
 [dependencies]
 oxideav-core.workspace = true
 oxideav-mp2.workspace = true
-mpegaudiodsp = { path = "../mpegaudiodsp" }
 
 [dev-dependencies]
 refcheck.workspace = true
