@@ -14,6 +14,12 @@ const REFILL_HYSTERESIS: usize = 1024 * 1024; // 1 MiB (2 chunks)
 /// TCP/TLS connect timeout for HTTP sources so dead hosts fail fast instead of
 /// blocking `open_source` or reconnects indefinitely.
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Per-read idle timeout for open-ended HTTP range reads (restarts on every
+/// received chunk) so half-open/stalled CDN sockets reconnect transparently
+/// instead of wedging the read-ahead worker indefinitely.
+const HTTP_PER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Timeout for sending HTTP request headers and receiving response headers.
+const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub trait ReadSeekSend: Read + Seek + Send + 'static {}
 impl<T: Read + Seek + Send + 'static> ReadSeekSend for T {}
@@ -479,15 +485,12 @@ pub fn vobsub_stream_url(url: &str) -> Option<String> {
 /// read-ahead ring buffering.
 pub fn open_source(url: &str) -> std::io::Result<ReadAheadSource> {
     if url.starts_with("http://") || url.starts_with("https://") {
-        // NOTE: `oxideav_http::HttpConfig` currently exposes `timeout_connect`
-        // and `timeout_global` (end-to-end whole-request timeout in ureq), with
-        // no per-read / `timeout_recv_body` knob. Setting `timeout_global` would
-        // abort long-lived open-ended `Range: bytes=N-` streams mid-playback
-        // (and `HttpSource::read` does not drop its expired body on `TimedOut`),
-        // so only `timeout_connect` is configured here.
         let cfg = oxideav_http::HttpConfig::builder()
             .range_probe(true)
             .timeout_connect(Some(HTTP_CONNECT_TIMEOUT))
+            .timeout_send_request(Some(HTTP_HEADER_TIMEOUT))
+            .timeout_recv_response(Some(HTTP_HEADER_TIMEOUT))
+            .timeout_per_read(Some(HTTP_PER_READ_TIMEOUT))
             .build();
         let http = oxideav_http::HttpSource::open_with_config(url, &cfg)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
@@ -674,5 +677,77 @@ mod tests {
 
         // Backward seek to 0 is still an instant in-buffer hit.
         assert_eq!(source.seek(SeekFrom::Start(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn read_ahead_recovers_across_stalled_http_socket() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let server = std::thread::spawn(move || {
+            let mut stalled_sockets = Vec::new();
+            for step in 0..3 {
+                let (mut sock, _) = listener.accept().expect("accept");
+                let mut req_buf = [0u8; 4096];
+                let _ = sock.read(&mut req_buf);
+                match step {
+                    0 => {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 200 OK\r\n\
+                              Content-Length: 16\r\n\
+                              Accept-Ranges: bytes\r\n\
+                              Connection: close\r\n\
+                              \r\n",
+                        );
+                    }
+                    1 => {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 206 Partial Content\r\n\
+                              Content-Range: bytes 0-15/16\r\n\
+                              Content-Length: 16\r\n\
+                              Connection: close\r\n\
+                              \r\n\
+                              ABCDEFGH",
+                        );
+                        let _ = sock.flush();
+                        stalled_sockets.push(sock);
+                    }
+                    _ => {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 206 Partial Content\r\n\
+                              Content-Range: bytes 8-15/16\r\n\
+                              Content-Length: 8\r\n\
+                              Connection: close\r\n\
+                              \r\n\
+                              IJKLMNOP",
+                        );
+                        let _ = sock.flush();
+                    }
+                }
+            }
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            drop(stalled_sockets);
+        });
+
+        let url = format!("http://{addr}/movie.mkv");
+        let cfg = oxideav_http::HttpConfig::builder()
+            .range_probe(true)
+            .timeout_connect(Some(Duration::from_secs(2)))
+            .timeout_send_request(Some(Duration::from_secs(2)))
+            .timeout_recv_response(Some(Duration::from_secs(2)))
+            .timeout_per_read(Some(Duration::from_millis(200)))
+            .build();
+        let http = oxideav_http::HttpSource::open_with_config(&url, &cfg).expect("open");
+        let mut source = ReadAheadSource::new(Box::new(http));
+        let mut out = [0u8; 16];
+        source.read_exact(&mut out).expect("read_ahead must recover from stalled socket");
+        assert_eq!(&out, b"ABCDEFGHIJKLMNOP");
+
+        let _ = done_tx.send(());
+        server.join().expect("server");
     }
 }
