@@ -1136,6 +1136,43 @@ pub fn extract_hdr_static_metadata(
     }
 }
 
+/// Encodes ISO `mdcv` (24 bytes, big-endian `G, B, R, W` primaries) and `clli` (4 bytes)
+/// into Android `MediaFormat` `hdr-static-info` (`HDRStaticInfo::Type1`, 25 bytes:
+/// descriptor ID `0`, little-endian `R, G, B, W` primaries, max/min luminance, MaxCLL/MaxFALL).
+#[allow(dead_code)]
+pub(crate) fn build_android_hdr_static_info(
+    mdcv: Option<[u8; 24]>,
+    clli: Option<[u8; 4]>,
+) -> Option<[u8; 25]> {
+    if mdcv.is_none() && clli.is_none() {
+        return None;
+    }
+    let mut static_info = [0u8; 25];
+    static_info[0] = 0; // CTA-861.3 / AOSP HDRStaticInfo::kType1 descriptor ID
+    if let Some(m) = mdcv {
+        // ISO/SMPTE ST 2086 `mdcv` stores display primaries in G, B, R, W order (big-endian u16).
+        // AOSP `HDRStaticInfo::Type1` (`KEY_HDR_STATIC_INFO`) reads mR, mG, mB, mW (little-endian u16).
+        const ISO_TO_AOSP_COORD_PAIRS: [usize; 8] = [4, 5, 0, 1, 2, 3, 6, 7];
+        for (dst_idx, &src_idx) in ISO_TO_AOSP_COORD_PAIRS.iter().enumerate() {
+            let v = u16::from_be_bytes([m[src_idx * 2], m[src_idx * 2 + 1]]);
+            static_info[1 + dst_idx * 2..3 + dst_idx * 2].copy_from_slice(&v.to_le_bytes());
+        }
+        let max_lum_0001 = u32::from_be_bytes([m[16], m[17], m[18], m[19]]);
+        let min_lum_0001 = u32::from_be_bytes([m[20], m[21], m[22], m[23]]);
+        let max_nits = ((max_lum_0001 + 5_000) / 10_000).min(u32::from(u16::MAX)) as u16;
+        let min_units = min_lum_0001.min(u32::from(u16::MAX)) as u16;
+        static_info[17..19].copy_from_slice(&max_nits.to_le_bytes());
+        static_info[19..21].copy_from_slice(&min_units.to_le_bytes());
+    }
+    if let Some(c) = clli {
+        let max_cll = u16::from_be_bytes([c[0], c[1]]);
+        let max_fall = u16::from_be_bytes([c[2], c[3]]);
+        static_info[21..23].copy_from_slice(&max_cll.to_le_bytes());
+        static_info[23..25].copy_from_slice(&max_fall.to_le_bytes());
+    }
+    Some(static_info)
+}
+
 /// AV1's HDR_MDCV and the ISOBMFF `mdcv` box (SMPTE ST 2086, as in HEVC's SEI) carry the same
 /// fields in different orders and units (AV1-ISOBMFF §2.3.5): AV1 lists the primaries red, green,
 /// blue with chromaticities in 0.16 fixed point and luminance max in 24.8 and min in 18.14 fixed
@@ -2660,5 +2697,18 @@ mod av1_tests {
         let (got_mdcv, got_clli) = extract_hdr_static_metadata("hevc", &pkt, Framing::AnnexB);
         assert_eq!(got_mdcv, Some(mdcv));
         assert_eq!(got_clli, Some(clli));
+
+        // Verify ISO G,B,R,W primaries reorder to AOSP Type1 R,G,B,W little-endian layout.
+        let info = build_android_hdr_static_info(got_mdcv, got_clli).unwrap();
+        assert_eq!(info[0], 0);
+        let le_u16 = |off: usize| u16::from_le_bytes([info[off], info[off + 1]]);
+        assert_eq!((le_u16(1), le_u16(3)), (34_000, 16_000)); // Red (0.680, 0.320)
+        assert_eq!((le_u16(5), le_u16(7)), (13_250, 34_500)); // Green (0.265, 0.690)
+        assert_eq!((le_u16(9), le_u16(11)), (7_500, 3_000)); // Blue (0.150, 0.060)
+        assert_eq!((le_u16(13), le_u16(15)), (15_635, 16_450)); // D65 White (0.3127, 0.3290)
+        assert_eq!(le_u16(17), 1000); // max luminance (nits)
+        assert_eq!(le_u16(19), 50); // min luminance (0.005 nits)
+        assert_eq!(le_u16(21), 1000); // MaxCLL
+        assert_eq!(le_u16(23), 400); // MaxFALL
     }
 }

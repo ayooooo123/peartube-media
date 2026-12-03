@@ -2995,33 +2995,9 @@ fn resolve_nominal_fps(params: &CodecParameters) -> Option<f32> {
         .filter(|&fps| fps.is_finite() && (1.0..=240.0).contains(&fps))
 }
 
-/// Encodes ISO `mdcv` (24 bytes) and `clli` (4 bytes) into CTA-861.3 Type 1 25-byte `hdr-static-info`.
+/// Encodes ISO `mdcv` (24 bytes) and `clli` (4 bytes) into Android `hdr-static-info` (25 bytes).
 fn build_cta861_hdr_static_info(mdcv: Option<[u8; 24]>, clli: Option<[u8; 4]>) -> Option<[u8; 25]> {
-    if mdcv.is_none() && clli.is_none() {
-        return None;
-    }
-    let mut static_info = [0u8; 25];
-    static_info[0] = 0; // CTA-861.3 Type 1 descriptor ID
-    if let Some(m) = mdcv {
-        // Convert ISO big-endian u16 G,B,R,WP coordinates to CTA-861.3 little-endian u16.
-        for i in 0..8 {
-            let v = u16::from_be_bytes([m[i * 2], m[i * 2 + 1]]);
-            static_info[1 + i * 2..3 + i * 2].copy_from_slice(&v.to_le_bytes());
-        }
-        let max_lum_0001 = u32::from_be_bytes([m[16], m[17], m[18], m[19]]);
-        let min_lum_0001 = u32::from_be_bytes([m[20], m[21], m[22], m[23]]);
-        let max_nits = ((max_lum_0001 + 5_000) / 10_000).min(u32::from(u16::MAX)) as u16;
-        let min_units = min_lum_0001.min(u32::from(u16::MAX)) as u16;
-        static_info[17..19].copy_from_slice(&max_nits.to_le_bytes());
-        static_info[19..21].copy_from_slice(&min_units.to_le_bytes());
-    }
-    if let Some(c) = clli {
-        let max_cll = u16::from_be_bytes([c[0], c[1]]);
-        let max_fall = u16::from_be_bytes([c[2], c[3]]);
-        static_info[21..23].copy_from_slice(&max_cll.to_le_bytes());
-        static_info[23..25].copy_from_slice(&max_fall.to_le_bytes());
-    }
-    Some(static_info)
+    crate::headers::codec::build_android_hdr_static_info(mdcv, clli)
 }
 
 /// Populates Android `MediaFormat` `color-standard`, `color-transfer`, `color-range`, and
