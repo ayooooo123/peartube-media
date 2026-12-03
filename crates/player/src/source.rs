@@ -1,4 +1,5 @@
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -18,6 +19,9 @@ const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// received chunk) so half-open/stalled CDN sockets reconnect transparently
 /// instead of wedging the read-ahead worker indefinitely.
 const HTTP_PER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Per-read idle timeout for unbounded live HTTP streams (long enough to span
+/// 5 s YouTube/Rumble HLS segment boundaries plus transient network jitter).
+const LIVE_HTTP_PER_READ_TIMEOUT: Duration = Duration::from_secs(20);
 /// Timeout for sending HTTP request headers and receiving response headers.
 const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -37,6 +41,10 @@ struct RingState {
     seek_res: Option<std::io::Result<u64>>,
     suspended: bool,
     stop: bool,
+    /// `false` for unbounded/live HTTP streams: in-ring rewinds still succeed
+    /// in RAM, while out-of-ring seeks and `SeekFrom::End` fail immediately
+    /// with `Unsupported` without waiting behind a blocked live `read()`.
+    seekable: bool,
     /// The worker is inside a read or seek of the underlying source, with
     /// the ring unlocked. Over a stalled network that call blocks for as long
     /// as the peer withholds bytes.
@@ -47,12 +55,14 @@ struct RingState {
 }
 
 type StarveHook = Arc<dyn Fn(bool) + Send + Sync>;
+type StopHook = Arc<dyn Fn() + Send + Sync>;
 
 struct SharedRing {
     state: Mutex<RingState>,
     consumer_cv: Condvar,
     worker_cv: Condvar,
     on_starved: Mutex<Option<StarveHook>>,
+    on_stop: Mutex<Option<StopHook>>,
 }
 
 impl SharedRing {
@@ -76,6 +86,10 @@ impl SharedRing {
         state.stop = true;
         self.worker_cv.notify_all();
         self.consumer_cv.notify_all();
+        let hook = self.on_stop.lock().take();
+        if let Some(hook) = hook {
+            MutexGuard::unlocked(&mut state, || hook());
+        }
         state
     }
 }
@@ -128,6 +142,18 @@ pub struct ReadAheadSource {
 
 impl ReadAheadSource {
     pub fn new(reader: Box<dyn ReadSeekSend>) -> Self {
+        Self::new_inner(reader, true, None)
+    }
+
+    fn new_live(reader: Box<dyn ReadSeekSend>, on_stop: StopHook) -> Self {
+        Self::new_inner(reader, false, Some(on_stop))
+    }
+
+    fn new_inner(
+        reader: Box<dyn ReadSeekSend>,
+        seekable: bool,
+        on_stop: Option<StopHook>,
+    ) -> Self {
         let shared = Arc::new(SharedRing {
             state: Mutex::new(RingState {
                 buffer: vec![0u8; RING_CAPACITY],
@@ -142,12 +168,14 @@ impl ReadAheadSource {
                 seek_res: None,
                 suspended: false,
                 stop: false,
+                seekable,
                 io: false,
                 starved: false,
             }),
             consumer_cv: Condvar::new(),
             worker_cv: Condvar::new(),
             on_starved: Mutex::new(None),
+            on_stop: Mutex::new(on_stop),
         });
 
         let shared_clone = Arc::clone(&shared);
@@ -280,6 +308,13 @@ impl Seek for ReadAheadSource {
                 self.shared.worker_cv.notify_one();
                 return Ok(target_pos);
             }
+        }
+
+        if !state.seekable {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "unbounded HTTP stream is not seekable",
+            ));
         }
 
         // Relative seeks use the consumer cursor, not the worker's read-ahead
@@ -481,6 +516,311 @@ pub fn vobsub_stream_url(url: &str) -> Option<String> {
     Some(format!("{}{sub}{rest}", &path[..at]))
 }
 
+/// Unbounded, non-seekable HTTP/1.1 streaming reader for live `200 OK` chunked
+/// or EOF-delimited streams (such as live HLS-TS relays) where the server does
+/// not support `206 Partial Content` byte ranges.
+///
+/// Paired with [`ReadAheadSource`], container probe rewinds (`SeekFrom::Start(0)`)
+/// are satisfied out of the 64 MiB ring buffer in RAM, while `SeekFrom::End(_)`
+/// returns `Unsupported` so MPEG-TS demuxes sequentially with live/unknown duration.
+enum StreamBodyMode {
+    Chunked { remaining_in_chunk: usize, done: bool },
+    Fixed { remaining: u64 },
+    UntilEof,
+}
+
+struct StreamingHttpSource {
+    reader: BufReader<TcpStream>,
+    mode: StreamBodyMode,
+    pos: u64,
+}
+
+impl StreamingHttpSource {
+    fn open(raw_url: &str) -> std::io::Result<(Self, StopHook)> {
+        let mut current = raw_url.to_owned();
+        for _ in 0..=5 {
+            let (host, host_hdr, port, target) = parse_plain_http_url(&current)?;
+            let mut addrs = (host.as_str(), port).to_socket_addrs()?;
+            let mut stream_opt = None;
+            let mut last_err = None;
+            for addr in addrs.by_ref() {
+                match TcpStream::connect_timeout(&addr, HTTP_CONNECT_TIMEOUT) {
+                    Ok(s) => {
+                        stream_opt = Some(s);
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            let mut stream = stream_opt.ok_or_else(|| {
+                last_err.unwrap_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "no addresses for HTTP host")
+                })
+            })?;
+            let _ = stream.set_nodelay(true);
+            stream.set_write_timeout(Some(HTTP_HEADER_TIMEOUT))?;
+            stream.set_read_timeout(Some(HTTP_HEADER_TIMEOUT))?;
+
+            let req = format!(
+                "GET {target} HTTP/1.1\r\n\
+                 Host: {host_hdr}\r\n\
+                 Accept-Encoding: identity\r\n\
+                 Connection: close\r\n\
+                 \r\n"
+            );
+            stream.write_all(req.as_bytes())?;
+            stream.flush()?;
+
+            let mut reader = BufReader::with_capacity(64 * 1024, stream);
+            let mut status_line = String::new();
+            let n = reader.read_line(&mut status_line)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "empty HTTP response",
+                ));
+            }
+            let status: u16 = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("malformed HTTP status line: {}", status_line.trim()),
+                    )
+                })?;
+
+            let mut chunked = false;
+            let mut content_length: Option<u64> = None;
+            let mut location: Option<String> = None;
+            let mut header_count = 0usize;
+            loop {
+                let mut line = String::new();
+                let hn = reader.read_line(&mut line)?;
+                if hn == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                header_count += 1;
+                if header_count > 128 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "too many HTTP response headers",
+                    ));
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    if key.eq_ignore_ascii_case("transfer-encoding")
+                        && val.to_ascii_lowercase().contains("chunked")
+                    {
+                        chunked = true;
+                    } else if key.eq_ignore_ascii_case("content-length") {
+                        content_length = val.parse::<u64>().ok();
+                    } else if key.eq_ignore_ascii_case("location") {
+                        location = Some(val.to_owned());
+                    }
+                }
+            }
+
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if let Some(loc) = location {
+                    current = resolve_http_redirect(&current, &loc)?;
+                    continue;
+                }
+            }
+            if status != 200 && status != 206 {
+                return Err(std::io::Error::other(format!(
+                    "live HTTP stream returned status {status}"
+                )));
+            }
+
+            reader.get_ref().set_read_timeout(Some(LIVE_HTTP_PER_READ_TIMEOUT))?;
+            let shutdown_sock = reader.get_ref().try_clone()?;
+            let stop_hook: StopHook = Arc::new(move || {
+                let _ = shutdown_sock.shutdown(Shutdown::Both);
+            });
+            let mode = if chunked {
+                StreamBodyMode::Chunked {
+                    remaining_in_chunk: 0,
+                    done: false,
+                }
+            } else if let Some(len) = content_length {
+                StreamBodyMode::Fixed { remaining: len }
+            } else {
+                StreamBodyMode::UntilEof
+            };
+            return Ok((
+                Self {
+                    reader,
+                    mode,
+                    pos: 0,
+                },
+                stop_hook,
+            ));
+        }
+        Err(std::io::Error::other("too many HTTP redirects"))
+    }
+}
+
+impl Read for StreamingHttpSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = match &mut self.mode {
+            StreamBodyMode::Chunked {
+                remaining_in_chunk,
+                done,
+            } => {
+                if *done {
+                    return Ok(0);
+                }
+                while *remaining_in_chunk == 0 {
+                    let mut line = String::new();
+                    let read = self.reader.read_line(&mut line)?;
+                    if read == 0 {
+                        *done = true;
+                        return Ok(0);
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let size_hex = trimmed.split(';').next().unwrap_or("").trim();
+                    let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid HTTP chunk size: {trimmed:?}"),
+                        )
+                    })?;
+                    if chunk_size == 0 {
+                        // Drain optional trailer headers through the blank terminator line.
+                        loop {
+                            let mut trailer = String::new();
+                            let tn = self.reader.read_line(&mut trailer)?;
+                            if tn == 0 || trailer == "\r\n" || trailer == "\n" {
+                                break;
+                            }
+                        }
+                        *done = true;
+                        return Ok(0);
+                    }
+                    *remaining_in_chunk = chunk_size;
+                }
+                let want = buf.len().min(*remaining_in_chunk);
+                let got = self.reader.read(&mut buf[..want])?;
+                if got == 0 {
+                    *done = true;
+                    return Ok(0);
+                }
+                *remaining_in_chunk -= got;
+                if *remaining_in_chunk == 0 {
+                    // Consume trailing CRLF after the chunk payload.
+                    let mut crlf = String::new();
+                    let _ = self.reader.read_line(&mut crlf);
+                }
+                got
+            }
+            StreamBodyMode::Fixed { remaining } => {
+                if *remaining == 0 {
+                    return Ok(0);
+                }
+                let want = (buf.len() as u64).min(*remaining) as usize;
+                let got = self.reader.read(&mut buf[..want])?;
+                *remaining = remaining.saturating_sub(got as u64);
+                got
+            }
+            StreamBodyMode::UntilEof => self.reader.read(buf)?,
+        };
+        self.pos = self.pos.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+impl Seek for StreamingHttpSource {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match pos {
+            SeekFrom::Current(0) => Ok(self.pos),
+            SeekFrom::Start(p) if p == self.pos => Ok(self.pos),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "unbounded HTTP stream is not seekable",
+            )),
+        }
+    }
+}
+
+fn parse_plain_http_url(url: &str) -> std::io::Result<(String, String, u16, String)> {
+    let rest = url.strip_prefix("http://").ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "expected http:// URL")
+    })?;
+    let without_frag = rest.split('#').next().unwrap_or(rest);
+    let (authority, target) = match without_frag.find('/') {
+        Some(idx) => (&without_frag[..idx], without_frag[idx..].to_owned()),
+        None => match without_frag.find('?') {
+            Some(idx) => (&without_frag[..idx], format!("/{}", &without_frag[idx..])),
+            None => (without_frag, "/".to_owned()),
+        },
+    };
+    if authority.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "missing HTTP host",
+        ));
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open.find(']').ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "unterminated IPv6 host")
+        })?;
+        let host = after_open[..close].to_owned();
+        let tail = &after_open[close + 1..];
+        let port = if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>().map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid HTTP port")
+            })?
+        } else {
+            80
+        };
+        (host, port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        let port = p.parse::<u16>().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid HTTP port")
+        })?;
+        (h.to_owned(), port)
+    } else {
+        (authority.to_owned(), 80)
+    };
+    Ok((host, authority.to_owned(), port, target))
+}
+
+fn resolve_http_redirect(base_url: &str, location: &str) -> std::io::Result<String> {
+    if location.starts_with("http://") {
+        return Ok(location.to_owned());
+    }
+    let (_, authority, _, _) = parse_plain_http_url(base_url)?;
+    if location.starts_with("//") {
+        return Ok(format!("http:{location}"));
+    }
+    if location.starts_with('/') {
+        return Ok(format!("http://{authority}{location}"));
+    }
+    Ok(format!("http://{authority}/{location}"))
+}
+
+fn should_try_streaming_http_fallback(url: &str, err: &oxideav_core::error::Error) -> bool {
+    if !url.starts_with("http://") {
+        return false;
+    }
+    if matches!(err, oxideav_core::error::Error::Unsupported(_)) {
+        return true;
+    }
+    let msg = err.to_string();
+    msg.contains("answered 200")
+        || msg.contains("missing Content-Length")
+        || msg.contains("Accept-Ranges")
+}
+
 /// Opens a URL (http, https with the `https` feature, or file) with
 /// read-ahead ring buffering.
 pub fn open_source(url: &str) -> std::io::Result<ReadAheadSource> {
@@ -492,9 +832,14 @@ pub fn open_source(url: &str) -> std::io::Result<ReadAheadSource> {
             .timeout_recv_response(Some(HTTP_HEADER_TIMEOUT))
             .timeout_per_read(Some(HTTP_PER_READ_TIMEOUT))
             .build();
-        let http = oxideav_http::HttpSource::open_with_config(url, &cfg)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-        Ok(ReadAheadSource::new(Box::new(http)))
+        match oxideav_http::HttpSource::open_with_config(url, &cfg) {
+            Ok(http) => Ok(ReadAheadSource::new(Box::new(http))),
+            Err(e) if should_try_streaming_http_fallback(url, &e) => {
+                let (live, stop_hook) = StreamingHttpSource::open(url)?;
+                Ok(ReadAheadSource::new_live(Box::new(live), stop_hook))
+            }
+            Err(e) => Err(std::io::Error::other(e.to_string())),
+        }
     } else if let Some(path) = url.strip_prefix("file://") {
         let file = std::fs::File::open(path)?;
         Ok(ReadAheadSource::new(Box::new(file)))
@@ -748,6 +1093,88 @@ mod tests {
         assert_eq!(&out, b"ABCDEFGHIJKLMNOP");
 
         let _ = done_tx.send(());
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn open_source_falls_back_to_chunked_200_live_http_stream() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (hold_tx, hold_rx) = mpsc::channel::<()>();
+
+        let server = std::thread::spawn(move || {
+            for step in 0..3 {
+                let (mut sock, _) = listener.accept().expect("accept");
+                let mut req_buf = [0u8; 4096];
+                let n = sock.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                if req.starts_with("HEAD ") {
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 200 OK\r\n\
+                          Content-Type: video/mp2t\r\n\
+                          Connection: close\r\n\
+                          \r\n",
+                    );
+                    let _ = sock.flush();
+                } else if step == 1 {
+                    // Range probe GET answered with 200 OK (ignored Range) — causes HttpSource
+                    // to reject and open_source to fall back to StreamingHttpSource.
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 200 OK\r\n\
+                          Content-Type: video/mp2t\r\n\
+                          Transfer-Encoding: chunked\r\n\
+                          Connection: close\r\n\
+                          \r\n\
+                          4\r\nLIVE\r\n0\r\n\r\n",
+                    );
+                    let _ = sock.flush();
+                } else {
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 200 OK\r\n\
+                          Content-Type: video/mp2t\r\n\
+                          Transfer-Encoding: chunked\r\n\
+                          Connection: close\r\n\
+                          \r\n\
+                          8\r\nPEARTUBE\r\n\
+                          8\r\nLIVESTRM\r\n",
+                    );
+                    let _ = sock.flush();
+                    // Hold open like a live broadcast until the client stops.
+                    let _ = hold_rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/v1/discover/stream/live");
+        let mut source = open_source(&url).expect("chunked 200 OK live stream must open");
+        let monitor = source.monitor();
+
+        let mut first = [0u8; 16];
+        source.read_exact(&mut first).expect("read chunked payload");
+        assert_eq!(&first, b"PEARTUBELIVESTRM");
+
+        // In-ring rewind (used by probe_container and MpegTsDemuxer) works in RAM.
+        assert_eq!(source.seek(SeekFrom::Start(0)).expect("in-ring rewind"), 0);
+        let mut again = [0u8; 8];
+        source.read_exact(&mut again).expect("re-read from ring");
+        assert_eq!(&again, b"PEARTUBE");
+
+        // SeekFrom::End(0) returns Unsupported cleanly (MpegTsDemuxer treats as unknown/live duration).
+        let end_err = source.seek(SeekFrom::End(0)).unwrap_err();
+        assert_eq!(end_err.kind(), std::io::ErrorKind::Unsupported);
+
+        // Stopping wakes up the blocked live read immediately.
+        let t0 = Instant::now();
+        monitor.stop();
+        drop(source);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "dropping live source must not block on read timeout"
+        );
+        let _ = hold_tx.send(());
         server.join().expect("server");
     }
 }
