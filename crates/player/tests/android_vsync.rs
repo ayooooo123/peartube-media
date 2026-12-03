@@ -1,7 +1,7 @@
 #[path = "../src/android/vsync.rs"]
 mod vsync;
 
-use vsync::{DisplayVsync, VsyncPacer};
+use vsync::{DisplayVsync, MIN_RELEASE_LEAD_NS, VsyncPacer, release_lead_ns};
 
 const PERIOD_23976: i64 = 41_708_375;
 const PERIOD_60: i64 = 16_666_667;
@@ -109,4 +109,21 @@ fn resets_cleanly_on_refresh_rate_switch() {
     let a = pacer.adjust(base + 100_000_000 - 2_000_000, Some(v24));
     let b = pacer.adjust(base + 100_000_000 + 42_000_000 - 2_000_000, Some(v24));
     assert_eq!(b - a, PERIOD_23976);
+}
+
+#[test]
+fn release_lead_widens_for_24p_and_keeps_60hz_at_default() {
+    assert_eq!(release_lead_ns(None), MIN_RELEASE_LEAD_NS);
+    assert_eq!(
+        release_lead_ns(Some(DisplayVsync { hw_vsync_ns: 0, period_ns: PERIOD_60 })),
+        MIN_RELEASE_LEAD_NS
+    );
+    let lead_24 = release_lead_ns(Some(DisplayVsync {
+        hw_vsync_ns: 0,
+        period_ns: PERIOD_23976,
+    }));
+    // Must stay under 2 full refresh periods while beating 33 ms SF duration even
+    // under worst-case -0.75 * period hysteresis.
+    assert!(lead_24 - (PERIOD_23976 * 3) / 4 >= 40_000_000);
+    assert!(lead_24 < 2 * PERIOD_23976);
 }

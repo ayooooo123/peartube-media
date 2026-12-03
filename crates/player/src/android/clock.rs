@@ -106,12 +106,13 @@ impl Clock for AudioClock {
         if !state.tracker.playing {
             return None;
         }
+        let (frames, anchor) = state.observe();
+        let (anc_frame, anc_ns) = anchor?;
         let desired = (at.as_secs_f64() - base.as_secs_f64()) * f64::from(state.tracker.rate);
-        if desired > state.tracker.written as f64 {
+        if desired > state.tracker.written as f64 && frames >= state.tracker.written as f64 {
             return None;
         }
-        let (frame, ns) = state.observe().1?;
-        Some(ns + ((desired - frame) / f64::from(state.tracker.rate) * 1e9).round() as i64)
+        Some(anc_ns + ((desired - anc_frame) / f64::from(state.tracker.rate) * 1e9).round() as i64)
     }
 }
 

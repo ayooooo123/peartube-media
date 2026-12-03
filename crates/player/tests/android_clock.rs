@@ -129,4 +129,28 @@ mod tests {
         );
         assert!(tracker.resume_anchor.is_none());
     }
+
+    #[test]
+    fn iec61937_short_buffer_extrapolates_while_flowing_and_stops_when_drained() {
+        use std::time::Duration;
+        // 192 kHz IEC61937 E-AC-3 stream with 12,292-frame (64.02 ms) AudioTrack buffer.
+        let mut tracker = super::position::ClockTracker::new();
+        tracker.rate = 192_000;
+        tracker.base = Some(Duration::ZERO);
+        tracker.written = 12_292;
+        tracker.on_play(1_000_000_000, 0.0);
+
+        // Playback advances via frames_read fallback to 7,680 frames (40 ms), leaving 24.02 ms buffered.
+        let target_100ms = tracker
+            .monotonic_ns_at(Duration::from_millis(100), 1_040_000_000, None, 7_680.0)
+            .expect("actively flowing 64 ms IEC61937 buffer must extrapolate 60 ms ahead of now");
+        assert_eq!(target_100ms, 1_100_000_000);
+
+        // Once audio genuinely drains dry (frames reaches written), stop extrapolating past written.
+        assert_eq!(
+            tracker.monotonic_ns_at(Duration::from_millis(100), 1_200_000_000, None, 12_292.0),
+            None,
+            "drained audio buffer must not extrapolate future video targets"
+        );
+    }
 }

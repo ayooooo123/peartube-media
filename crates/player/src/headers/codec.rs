@@ -1082,6 +1082,60 @@ pub fn extract_hdr10_plus_t35(codec_id: &str, packet: &[u8], framing: Framing) -
     }
 }
 
+/// Extracts static HDR mastering display (`mdcv`, 24-byte ISO layout) and content light level
+/// (`clli`, 4-byte non-zero MaxCLL/MaxFALL) from inline SEI NAL units (HEVC/H.264) or metadata
+/// OBUs (AV1) in a compressed access unit.
+#[allow(dead_code)]
+pub fn extract_hdr_static_metadata(
+    codec_id: &str,
+    packet: &[u8],
+    framing: Framing,
+) -> (Option<[u8; 24]>, Option<[u8; 4]>) {
+    let mut mdcv: Option<[u8; 24]> = None;
+    let mut clli: Option<[u8; 4]> = None;
+    match codec_id {
+        "h265" | "hevc" => {
+            for nal in extract_nals(packet, framing) {
+                let nal_type = (nal[0] >> 1) & 0x3F;
+                if nal.len() > 2 && (nal_type == 39 || nal_type == 40) {
+                    let rbsp = unescape_rbsp(&nal[2..]);
+                    parse_sei_messages(&rbsp, |ptype, payload| {
+                        if ptype == 137 && payload.len() == 24 && mdcv.is_none() {
+                            mdcv = payload.try_into().ok();
+                        } else if ptype == 144 && payload.len() == 4 && clli.is_none() {
+                            clli = nonzero_clli(payload);
+                        }
+                    });
+                    if mdcv.is_some() && clli.is_some() {
+                        break;
+                    }
+                }
+            }
+            (mdcv, clli)
+        }
+        "h264" | "avc" => {
+            for nal in extract_nals(packet, framing) {
+                if nal.len() > 1 && (nal[0] & 0x1F) == 6 {
+                    let rbsp = unescape_rbsp(&nal[1..]);
+                    parse_sei_messages(&rbsp, |ptype, payload| {
+                        if ptype == 137 && payload.len() == 24 && mdcv.is_none() {
+                            mdcv = payload.try_into().ok();
+                        } else if ptype == 144 && payload.len() == 4 && clli.is_none() {
+                            clli = nonzero_clli(payload);
+                        }
+                    });
+                    if mdcv.is_some() && clli.is_some() {
+                        break;
+                    }
+                }
+            }
+            (mdcv, clli)
+        }
+        "av1" => hdr_metadata(packet),
+        _ => (None, None),
+    }
+}
+
 /// AV1's HDR_MDCV and the ISOBMFF `mdcv` box (SMPTE ST 2086, as in HEVC's SEI) carry the same
 /// fields in different orders and units (AV1-ISOBMFF §2.3.5): AV1 lists the primaries red, green,
 /// blue with chromaticities in 0.16 fixed point and luminance max in 24.8 and min in 18.14 fixed
@@ -2584,5 +2638,27 @@ mod av1_tests {
             extract_hdr10_plus_t35("av1", &av1_pkt, Framing::AnnexB).as_deref(),
             Some(st2094.as_slice())
         );
+    }
+
+    #[test]
+    fn extracts_static_hdr_mdcv_and_clli_from_hevc_sei_packet() {
+        let mdcv = [
+            0x33u8, 0xC2, 0x86, 0xC4, 0x1D, 0x4C, 0x0B, 0xB8, 0x84, 0xD0, 0x3E, 0x80,
+            0x3D, 0x13, 0x40, 0x42, 0x00, 0x98, 0x96, 0x80, 0x00, 0x00, 0x00, 0x32,
+        ];
+        let clli = [0x03u8, 0xE8, 0x01, 0x90];
+        // HEVC Annex-B prefix SEI NAL (type 39 -> 0x4E 0x01) with ptype=137 (24B) + ptype=144 (4B)
+        let mut pkt = vec![0x00u8, 0x00, 0x00, 0x01, 0x4E, 0x01];
+        pkt.push(137);
+        pkt.push(24);
+        pkt.extend_from_slice(&mdcv);
+        pkt.push(144);
+        pkt.push(4);
+        pkt.extend_from_slice(&clli);
+        pkt.push(0x80);
+
+        let (got_mdcv, got_clli) = extract_hdr_static_metadata("hevc", &pkt, Framing::AnnexB);
+        assert_eq!(got_mdcv, Some(mdcv));
+        assert_eq!(got_clli, Some(clli));
     }
 }

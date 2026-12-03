@@ -212,12 +212,19 @@ impl ClockTracker {
         if !self.playing {
             return None;
         }
+        let (frames, anchor, _) = self.observe_at(now_ns, timestamp, read_frames);
+        let (anc_frame, anc_ns) = anchor?;
         let desired = (at.as_secs_f64() - base.as_secs_f64()) * f64::from(self.rate);
-        if desired > self.written as f64 {
+        // On direct HDMI IEC61937 passthrough (e.g. 192 kHz E-AC-3), Android's
+        // AudioTrack buffer can be as short as 64 ms (`written - frames` dips to
+        // ~24-32 ms between ALSA cycles), which is shorter than SurfaceFlinger's
+        // 33 ms latch deadline at 23.976 Hz. Extrapolate smoothly past `written`
+        // while the audio buffer is actively flowing, and stop only once playback
+        // drains dry (`frames >= written`).
+        if desired > self.written as f64 && frames >= self.written as f64 {
             return None;
         }
-        let (frame, ns) = self.observe_at(now_ns, timestamp, read_frames).1?;
-        Some(ns + ((desired - frame) / f64::from(self.rate) * 1e9).round() as i64)
+        Some(anc_ns + ((desired - anc_frame) / f64::from(self.rate) * 1e9).round() as i64)
     }
 }
 

@@ -99,6 +99,28 @@ impl VsyncPacer {
     }
 }
 
+/// Default minimum lead before target presentation when handing a frame to
+/// SurfaceFlinger's `BLASTBufferQueue`.
+pub const MIN_RELEASE_LEAD_NS: i64 = 60_000_000;
+
+/// Computes how far ahead of `CLOCK_MONOTONIC` a decoded frame should be handed
+/// to `releaseOutputBufferAtTime`.
+///
+/// On slow refresh rates (e.g. 23.976 Hz, `period = 41.71 ms`), `VsyncPacer`'s
+/// `±0.75 * period` hysteresis can pull a snapped VSYNC up to `31.28 ms` earlier
+/// than the raw target while SurfaceFlinger needs ~`33 ms` (`SF duration`) to
+/// latch cleanly. Using `period + 0.75 * period` (~`73 ms` at 23.976 Hz, still
+/// under 2 frames) guarantees every snapped frame beats the latch deadline
+/// while keeping 60 Hz+ displays at `60 ms`.
+pub fn release_lead_ns(vsync: Option<DisplayVsync>) -> i64 {
+    match vsync {
+        Some(v) if (2_000_000..=100_000_000).contains(&v.period_ns) => {
+            MIN_RELEASE_LEAD_NS.max(v.period_ns + (v.period_ns * 3) / 4)
+        }
+        _ => MIN_RELEASE_LEAD_NS,
+    }
+}
+
 #[inline]
 fn nearest_vsync(target_ns: i64, hw_vsync_ns: i64, period_ns: i64) -> i64 {
     let k = ((target_ns - hw_vsync_ns) as f64 / period_ns as f64).round() as i64;

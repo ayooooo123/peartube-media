@@ -5,7 +5,7 @@
 
 use super::backend::BackendShared;
 use super::surface::{SurfaceBinding, SurfaceBindingLease, SurfaceId};
-use super::vsync::VsyncPacer;
+use super::vsync::{VsyncPacer, release_lead_ns};
 use crate::annexb::convert_packet_to_annex_b;
 use crate::backend::{
     Clock, FrameDecision, FrameRateMode, PictureReady, PreparedFrameId, ProducerId, SinkError, VideoControl,
@@ -1063,6 +1063,7 @@ struct CodecMeta {
     current_producer: ProducerId,
     codec_epoch: u64,
     convert_p7_to_81: bool,
+    has_hdr_static_info: bool,
 }
 
 struct CodecSession {
@@ -1516,6 +1517,8 @@ fn run_codec_session(
                     }
                     continue;
                 }
+                let vsync = backend.display_vsync();
+                let lead_ns = release_lead_ns(vsync);
                 if target < now - 65_000_000 {
                     let held_buf = held_output.take().unwrap();
                     if let Err(e) = codec.release_output_buffer(held_buf.buffer, false) {
@@ -1532,9 +1535,9 @@ fn run_codec_session(
                             mailbox.confirm_eos(producer);
                         }
                     }
-                } else if target <= now + 60_000_000 {
+                } else if target <= now + lead_ns {
                     let held_buf = held_output.take().unwrap();
-                    let present_ns = vsync_pacer.adjust(target, backend.display_vsync());
+                    let present_ns = vsync_pacer.adjust(target, vsync);
                     if let Err(e) =
                         codec.release_output_buffer_at_time(held_buf.buffer, present_ns)
                     {
@@ -1552,7 +1555,7 @@ fn run_codec_session(
                         }
                     }
                 } else {
-                    let wait_ns = ((target - 54_000_000).max(now + 1_000_000) - now) as u64;
+                    let wait_ns = ((target - (lead_ns - 6_000_000)).max(now + 1_000_000) - now) as u64;
                     next_release_wait = Some(Duration::from_nanos(wait_ns).min(Duration::from_millis(8)));
                     break;
                 }
@@ -1744,17 +1747,29 @@ fn run_codec_session(
                                             drop(annex_b_data);
                                             mailbox.release_input_credit();
                                         } else {
-                                            let hdr10p_codec = match meta.mime.as_str() {
+                                            let hdr_codec = match meta.mime.as_str() {
                                                 "video/hevc" | "video/dolby-vision" => Some(("hevc", crate::headers::codec::Framing::AnnexB)),
+                                                "video/avc" => Some(("avc", crate::headers::codec::Framing::AnnexB)),
                                                 "video/av01" => Some(("av1", crate::headers::codec::Framing::AnnexB)),
                                                 _ => None,
                                             };
-                                            if let Some((cid, frm)) = hdr10p_codec {
+                                            if let Some((cid, frm)) = hdr_codec {
                                                 let probe_slice: &[u8] = if cid == "av1" { &packet.data } else { &annex_b_data };
-                                                if let Some(t35) = crate::headers::codec::extract_hdr10_plus_t35(cid, probe_slice, frm) {
-                                                    let mut hdr_params = MediaFormat::new();
-                                                    hdr_params.set_buffer("hdr10-plus-info", &t35);
-                                                    let _ = codec.set_parameters(hdr_params);
+                                                if !meta.has_hdr_static_info {
+                                                    let (mdcv, clli) = crate::headers::codec::extract_hdr_static_metadata(cid, probe_slice, frm);
+                                                    if let Some(static_info) = build_cta861_hdr_static_info(mdcv, clli) {
+                                                        let mut hdr_params = MediaFormat::new();
+                                                        hdr_params.set_buffer("hdr-static-info", &static_info);
+                                                        let _ = codec.set_parameters(hdr_params);
+                                                        meta.has_hdr_static_info = true;
+                                                    }
+                                                }
+                                                if cid != "avc" {
+                                                    if let Some(t35) = crate::headers::codec::extract_hdr10_plus_t35(cid, probe_slice, frm) {
+                                                        let mut hdr_params = MediaFormat::new();
+                                                        hdr_params.set_buffer("hdr10-plus-info", &t35);
+                                                        let _ = codec.set_parameters(hdr_params);
+                                                    }
                                                 }
                                             }
                                             write_bytes_to_uninit(raw_dest, &annex_b_data);
@@ -2812,7 +2827,7 @@ fn configure_and_start_codec(
 
     let (csd0, csd1, nal_len_size, packets_annex_b) = extract_csd(base_mime, &params.extradata);
 
-    let build_media_format = |target_mime: &str, dovi_rec: Option<&[u8; 24]>| -> MediaFormat {
+    let build_media_format = |target_mime: &str, dovi_rec: Option<&[u8; 24]>| -> (MediaFormat, bool) {
         let mut format = MediaFormat::new();
         format.set_str("mime", target_mime);
         if let Some(w) = params.width {
@@ -2835,8 +2850,8 @@ fn configure_and_start_codec(
         if let Some(rec) = dovi_rec {
             format.set_buffer("csd-2", rec);
         }
-        apply_android_hdr_and_color_keys(&mut format, params, parsed_cfg.as_ref());
-        format
+        let has_hdr_static = apply_android_hdr_and_color_keys(&mut format, params, parsed_cfg.as_ref());
+        (format, has_hdr_static)
     };
 
     // Prefer a hardware Dolby Vision decoder whose advertised `CodecProfileLevel` matches the
@@ -2851,7 +2866,8 @@ fn configure_and_start_codec(
             if let Some((dv_name, max_level)) = find_dolby_vision_decoder(dv.profile) {
                 if let Some(dv_codec) = MediaCodec::from_codec_name(&dv_name) {
                     check_current()?;
-                    let mut dv_fmt = build_media_format("video/dolby-vision", Some(&dv.record));
+                    let (mut dv_fmt, has_hdr_static_info) =
+                        build_media_format("video/dolby-vision", Some(&dv.record));
                     if let Some(android_profile) = android_dolby_vision_profile(dv.profile) {
                         dv_fmt.set_i32("profile", android_profile);
                     }
@@ -2888,6 +2904,7 @@ fn configure_and_start_codec(
                                     current_producer: request.producer,
                                     codec_epoch,
                                     convert_p7_to_81,
+                                    has_hdr_static_info,
                                 },
                             });
                         } else {
@@ -2923,7 +2940,7 @@ fn configure_and_start_codec(
     };
     check_current()?;
 
-    let format = build_media_format(base_mime, None);
+    let (format, has_hdr_static_info) = build_media_format(base_mime, None);
     check_current()?;
 
     match codec.configure(&format, Some(window), MediaCodecDirection::Decoder) {
@@ -2956,6 +2973,7 @@ fn configure_and_start_codec(
                 current_producer: request.producer,
                 codec_epoch,
                 convert_p7_to_81,
+                has_hdr_static_info,
             },
         }),
         Err(e) => Err(VideoError::Sink(SinkError::Fallback(format!(
@@ -2977,13 +2995,43 @@ fn resolve_nominal_fps(params: &CodecParameters) -> Option<f32> {
         .filter(|&fps| fps.is_finite() && (1.0..=240.0).contains(&fps))
 }
 
+/// Encodes ISO `mdcv` (24 bytes) and `clli` (4 bytes) into CTA-861.3 Type 1 25-byte `hdr-static-info`.
+fn build_cta861_hdr_static_info(mdcv: Option<[u8; 24]>, clli: Option<[u8; 4]>) -> Option<[u8; 25]> {
+    if mdcv.is_none() && clli.is_none() {
+        return None;
+    }
+    let mut static_info = [0u8; 25];
+    static_info[0] = 0; // CTA-861.3 Type 1 descriptor ID
+    if let Some(m) = mdcv {
+        // Convert ISO big-endian u16 G,B,R,WP coordinates to CTA-861.3 little-endian u16.
+        for i in 0..8 {
+            let v = u16::from_be_bytes([m[i * 2], m[i * 2 + 1]]);
+            static_info[1 + i * 2..3 + i * 2].copy_from_slice(&v.to_le_bytes());
+        }
+        let max_lum_0001 = u32::from_be_bytes([m[16], m[17], m[18], m[19]]);
+        let min_lum_0001 = u32::from_be_bytes([m[20], m[21], m[22], m[23]]);
+        let max_nits = ((max_lum_0001 + 5_000) / 10_000).min(u32::from(u16::MAX)) as u16;
+        let min_units = min_lum_0001.min(u32::from(u16::MAX)) as u16;
+        static_info[17..19].copy_from_slice(&max_nits.to_le_bytes());
+        static_info[19..21].copy_from_slice(&min_units.to_le_bytes());
+    }
+    if let Some(c) = clli {
+        let max_cll = u16::from_be_bytes([c[0], c[1]]);
+        let max_fall = u16::from_be_bytes([c[2], c[3]]);
+        static_info[21..23].copy_from_slice(&max_cll.to_le_bytes());
+        static_info[23..25].copy_from_slice(&max_fall.to_le_bytes());
+    }
+    Some(static_info)
+}
+
 /// Populates Android `MediaFormat` `color-standard`, `color-transfer`, `color-range`, and
 /// 25-byte CTA-861.3 Type 1 `hdr-static-info` from stream VUI/OBU or Matroska `VideoColour`.
+/// Returns `true` when `hdr-static-info` was populated.
 fn apply_android_hdr_and_color_keys(
     format: &mut MediaFormat,
     params: &CodecParameters,
     cfg: Option<&crate::headers::types::VideoConfig>,
-) {
+) -> bool {
     let sig = params.color_signal;
     let primaries = cfg
         .and_then(|c| c.colour.map(|col| col.primaries))
@@ -3035,29 +3083,11 @@ fn apply_android_hdr_and_color_keys(
     let clli = cfg
         .and_then(|c| c.content_light)
         .or_else(|| crate::headers::codec::container_clli(params));
-    if mdcv.is_some() || clli.is_some() {
-        let mut static_info = [0u8; 25];
-        static_info[0] = 0; // CTA-861.3 Type 1 descriptor ID
-        if let Some(m) = mdcv {
-            // Convert ISO big-endian u16 G,B,R,WP coordinates to CTA-861.3 little-endian u16.
-            for i in 0..8 {
-                let v = u16::from_be_bytes([m[i * 2], m[i * 2 + 1]]);
-                static_info[1 + i * 2..3 + i * 2].copy_from_slice(&v.to_le_bytes());
-            }
-            let max_lum_0001 = u32::from_be_bytes([m[16], m[17], m[18], m[19]]);
-            let min_lum_0001 = u32::from_be_bytes([m[20], m[21], m[22], m[23]]);
-            let max_nits = ((max_lum_0001 + 5_000) / 10_000).min(u32::from(u16::MAX)) as u16;
-            let min_units = min_lum_0001.min(u32::from(u16::MAX)) as u16;
-            static_info[17..19].copy_from_slice(&max_nits.to_le_bytes());
-            static_info[19..21].copy_from_slice(&min_units.to_le_bytes());
-        }
-        if let Some(c) = clli {
-            let max_cll = u16::from_be_bytes([c[0], c[1]]);
-            let max_fall = u16::from_be_bytes([c[2], c[3]]);
-            static_info[21..23].copy_from_slice(&max_cll.to_le_bytes());
-            static_info[23..25].copy_from_slice(&max_fall.to_le_bytes());
-        }
+    if let Some(static_info) = build_cta861_hdr_static_info(mdcv, clli) {
         format.set_buffer("hdr-static-info", &static_info);
+        true
+    } else {
+        false
     }
 }
 
