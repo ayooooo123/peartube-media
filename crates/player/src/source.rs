@@ -28,6 +28,76 @@ const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 pub trait ReadSeekSend: Read + Seek + Send + 'static {}
 impl<T: Read + Seek + Send + 'static> ReadSeekSend for T {}
 
+/// A random-access (or unbounded live) byte stream supplied directly by the
+/// embedding host (for example over `bare-rpc` IPC or an in-process P2P store),
+/// bypassing loopback HTTP.
+pub trait ByteSource: Send + Sync + 'static {
+    /// Total byte length when known, or `None` for unbounded/live streams.
+    fn size(&self) -> Option<u64>;
+
+    /// Reads up to `buf.len()` bytes starting at `offset`. Returns `Ok(0)` at
+    /// EOF. Blocking calls must return promptly once [`ByteSource::cancel`] is
+    /// called from another thread.
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize>;
+
+    /// Unblocks any in-flight [`ByteSource::read_at`] call immediately.
+    /// Invoked from [`SourceMonitor::stop`] and [`ReadAheadSource::drop`].
+    fn cancel(&self) {}
+
+    /// Optional file extension hint (without leading dot, e.g. `"flac"`, `"mkv"`)
+    /// used when magic-byte container probing falls back to extension matching.
+    fn extension_hint(&self) -> Option<&str> {
+        None
+    }
+}
+
+struct ByteSourceReader {
+    source: Arc<dyn ByteSource>,
+    pos: u64,
+}
+
+impl Read for ByteSourceReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some(size) = self.source.size() {
+            if self.pos >= size {
+                return Ok(0);
+            }
+        }
+        let n = self.source.read_at(self.pos, buf)?;
+        self.pos = self.pos.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+impl Seek for ByteSourceReader {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        let next: i128 = match from {
+            SeekFrom::Start(offset) => i128::from(offset),
+            SeekFrom::Current(delta) => i128::from(self.pos) + i128::from(delta),
+            SeekFrom::End(delta) => {
+                let Some(total) = self.source.size() else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "cannot seek from end of unbounded ByteSource",
+                    ));
+                };
+                i128::from(total) + i128::from(delta)
+            }
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seek before start of ByteSource",
+            ));
+        }
+        self.pos = next as u64;
+        Ok(self.pos)
+    }
+}
+
 struct RingState {
     buffer: Vec<u8>,
     capacity: usize,
@@ -138,21 +208,36 @@ impl SourceMonitor {
 pub struct ReadAheadSource {
     shared: Arc<SharedRing>,
     worker_thread: Option<JoinHandle<()>>,
+    /// True when the underlying source has a prompt cancel hook (such as
+    /// [`ByteSource::cancel`]), so [`Drop`] joins the worker cleanly even if it
+    /// was in I/O.
+    join_on_stop: bool,
 }
 
 impl ReadAheadSource {
     pub fn new(reader: Box<dyn ReadSeekSend>) -> Self {
-        Self::new_inner(reader, true, None)
+        Self::new_inner(reader, true, None, false)
+    }
+
+    /// Wraps a host-provided [`ByteSource`] with read-ahead buffering and wires
+    /// [`ByteSource::cancel`] into [`SourceMonitor::stop`] and [`Drop`].
+    pub fn from_byte_source(source: Arc<dyn ByteSource>) -> Self {
+        let seekable = source.size().is_some();
+        let cancel_target = Arc::clone(&source);
+        let on_stop: StopHook = Arc::new(move || cancel_target.cancel());
+        let reader: Box<dyn ReadSeekSend> = Box::new(ByteSourceReader { source, pos: 0 });
+        Self::new_inner(reader, seekable, Some(on_stop), true)
     }
 
     fn new_live(reader: Box<dyn ReadSeekSend>, on_stop: StopHook) -> Self {
-        Self::new_inner(reader, false, Some(on_stop))
+        Self::new_inner(reader, false, Some(on_stop), false)
     }
 
     fn new_inner(
         reader: Box<dyn ReadSeekSend>,
         seekable: bool,
         on_stop: Option<StopHook>,
+        join_on_stop: bool,
     ) -> Self {
         let shared = Arc::new(SharedRing {
             state: Mutex::new(RingState {
@@ -191,6 +276,7 @@ impl ReadAheadSource {
         Self {
             shared,
             worker_thread: Some(worker_thread),
+            join_on_stop,
         }
     }
 
@@ -205,20 +291,20 @@ impl ReadAheadSource {
 
 impl Drop for ReadAheadSource {
     fn drop(&mut self) {
-        let in_io = {
+        let join_worker = {
             let mut state = self.shared.stop();
-            if state.io {
+            let should_join = !state.io || self.join_on_stop;
+            if !should_join {
                 // The worker sits in a read or seek of the underlying source,
                 // which over a stalled network returns only when the peer
                 // sends or gives up: leave it (it exits as soon as the call
                 // returns, without touching the ring) and free the ring now.
                 state.buffer = Vec::new();
             }
-            state.io
+            should_join
         };
         if let Some(thread) = self.worker_thread.take() {
-            if !in_io {
-                // Parked on the ring: it sees the stop right away.
+            if join_worker {
                 let _ = thread.join();
             }
         }
@@ -1176,5 +1262,151 @@ mod tests {
         );
         let _ = hold_tx.send(());
         server.join().expect("server");
+    }
+
+    struct MemByteSource {
+        data: Vec<u8>,
+        bounded: bool,
+        ext: Option<String>,
+    }
+
+    impl ByteSource for MemByteSource {
+        fn size(&self) -> Option<u64> {
+            self.bounded.then_some(self.data.len() as u64)
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let start = usize::try_from(offset).unwrap_or(self.data.len());
+            if start >= self.data.len() {
+                return Ok(0);
+            }
+            let take = buf.len().min(self.data.len() - start);
+            buf[..take].copy_from_slice(&self.data[start..start + take]);
+            Ok(take)
+        }
+
+        fn extension_hint(&self) -> Option<&str> {
+            self.ext.as_deref()
+        }
+    }
+
+    #[test]
+    fn byte_source_read_seek_and_eof() {
+        let payload: Vec<u8> = (0..(CHUNK_SIZE * 2 + 123))
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        let src = Arc::new(MemByteSource {
+            data: payload.clone(),
+            bounded: true,
+            ext: Some("flac".into()),
+        });
+        assert_eq!(src.extension_hint(), Some("flac"));
+
+        let mut ra = ReadAheadSource::from_byte_source(src);
+        let mut head = vec![0u8; 4096];
+        ra.read_exact(&mut head).expect("read head");
+        assert_eq!(head, payload[..4096]);
+
+        // Seek from end to last 100 bytes.
+        let end_pos = ra.seek(SeekFrom::End(-100)).expect("seek from end");
+        assert_eq!(end_pos, (payload.len() - 100) as u64);
+        let mut tail = Vec::new();
+        ra.read_to_end(&mut tail).expect("read tail to eof");
+        assert_eq!(tail, payload[payload.len() - 100..]);
+
+        // Negative seek must fail with InvalidInput.
+        assert_eq!(
+            ra.seek(SeekFrom::Start(0)).expect("seek start"),
+            0
+        );
+        let err = ra.seek(SeekFrom::Current(-1)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn byte_source_unbounded_rejects_seek_from_end() {
+        let src = Arc::new(MemByteSource {
+            data: b"UNBOUNDED-LIVE-STREAM-BYTES".to_vec(),
+            bounded: false,
+            ext: Some("ts".into()),
+        });
+        let mut ra = ReadAheadSource::from_byte_source(src);
+        let mut buf = [0u8; 9];
+        ra.read_exact(&mut buf).expect("read prefix");
+        assert_eq!(&buf, b"UNBOUNDED");
+
+        // In-ring rewind works even when unbounded.
+        assert_eq!(ra.seek(SeekFrom::Start(0)).expect("in-ring rewind"), 0);
+        let mut again = [0u8; 9];
+        ra.read_exact(&mut again).expect("re-read");
+        assert_eq!(&again, b"UNBOUNDED");
+
+        // SeekFrom::End must fail with Unsupported.
+        let err = ra.seek(SeekFrom::End(0)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    }
+
+    struct BlockingByteSource {
+        state: Mutex<(bool, bool, bool)>, // (entered, cancelled, exited)
+        cv: Condvar,
+        cancel_count: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ByteSource for BlockingByteSource {
+        fn size(&self) -> Option<u64> {
+            Some(10 * 1024 * 1024)
+        }
+
+        fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> std::io::Result<usize> {
+            let mut st = self.state.lock();
+            st.0 = true;
+            self.cv.notify_all();
+            while !st.1 {
+                self.cv.wait(&mut st);
+            }
+            st.2 = true;
+            Err(std::io::Error::other("cancelled"))
+        }
+
+        fn cancel(&self) {
+            self.cancel_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut st = self.state.lock();
+            st.1 = true;
+            self.cv.notify_all();
+        }
+    }
+
+    #[test]
+    fn byte_source_drop_cancels_blocked_read_and_joins_worker() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        let src = Arc::new(BlockingByteSource {
+            state: Mutex::new((false, false, false)),
+            cv: Condvar::new(),
+            cancel_count: AtomicUsize::new(0),
+        });
+        let ra = ReadAheadSource::from_byte_source(Arc::clone(&src) as Arc<dyn ByteSource>);
+
+        // Wait until the background read-ahead worker is blocked inside `read_at`.
+        {
+            let mut st = src.state.lock();
+            while !st.0 {
+                src.cv.wait(&mut st);
+            }
+        }
+
+        let t0 = Instant::now();
+        drop(ra);
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "dropping ReadAheadSource must cancel blocked read_at immediately"
+        );
+        assert_eq!(src.cancel_count.load(Ordering::SeqCst), 1);
+        assert!(
+            src.state.lock().2,
+            "worker thread must have exited and been joined before Drop returned"
+        );
     }
 }

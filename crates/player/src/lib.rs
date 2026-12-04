@@ -43,6 +43,7 @@ pub use headers::dovi_rpu;
 pub use engine::mkv_meta;
 pub use engine::{Event, OpenError, Player, PlayerOptions, State, Track, TrackKind, CAPTIONS_608, CAPTIONS_708};
 pub use headless::{AudioCapture, Capture, Headless, SubtitleCapture, VideoCapture};
+pub use source::ByteSource;
 pub use subs_render::FontOptions;
 
 #[cfg(target_os = "android")]
