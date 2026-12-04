@@ -464,14 +464,27 @@ pub(crate) mod timing {
     }
 }
 
-/// On macOS Apple Silicon, `QOS_CLASS_BACKGROUND` (0x09) strictly pins continuous
-/// decode/demux/read-ahead producer threads onto efficiency cores (~3.5x less
-/// total energy per unit work than P-cores, 0 ms P-core time).
+/// On macOS Apple Silicon, `QOS_CLASS_UTILITY` (0x11) keeps continuous
+/// demux/read-ahead producer threads on efficiency cores without Darwin's
+/// `QOS_CLASS_BACKGROUND` App Nap and I/O throttling that can starve
+/// backgrounded music playback.
 #[cfg(target_os = "macos")]
 pub(crate) fn pin_ecore() {
     // SAFETY: updates only the calling thread's QoS class.
     unsafe {
-        let _ = libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_BACKGROUND, 0);
+        let _ = libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+}
+
+/// On macOS, the audio output thread decodes and feeds CoreAudio on a live
+/// schedule; keeping it at `QOS_CLASS_USER_INITIATED` prevents App Nap and
+/// background throttling from draining `AVSampleBufferAudioRenderer` dry while
+/// the window is behind another app.
+#[cfg(target_os = "macos")]
+pub(crate) fn request_audio_qos() {
+    // SAFETY: updates only the calling thread's QoS class.
+    unsafe {
+        let _ = libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
     }
 }
 
