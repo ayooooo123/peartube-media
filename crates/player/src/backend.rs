@@ -289,6 +289,12 @@ pub trait AudioSink: Send {
     /// The output's clock: the media time of the sample being heard. The
     /// playback's master clock while audio plays.
     fn clock(&self) -> Arc<dyn Clock>;
+    /// Returns `Some(at)` when the platform output flushed or failed and lost
+    /// already-queued audio (for example an Apple audio route auto-flush or
+    /// renderer failure), so the engine can re-feed starting from `at`.
+    fn take_recovery_position(&mut self) -> Option<Duration> {
+        None
+    }
     /// Channels the output actually plays after any fold, when the sink knows.
     fn output_channels(&self) -> Option<u16> {
         None

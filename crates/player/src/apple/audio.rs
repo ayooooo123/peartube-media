@@ -20,7 +20,9 @@ use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_av_foundation::{
-    AVSampleBufferAudioRenderer, AVSampleBufferAudioRendererWasFlushedAutomaticallyNotification,
+    AVQueuedSampleBufferRenderingStatus, AVSampleBufferAudioRenderer,
+    AVSampleBufferAudioRendererFlushTimeKey,
+    AVSampleBufferAudioRendererWasFlushedAutomaticallyNotification,
     AVSampleBufferRenderSynchronizer,
 };
 use objc2_core_audio_types::{
@@ -354,11 +356,98 @@ type ReadyFlag = Arc<(Mutex<bool>, Condvar)>;
 
 /// Floor per `CMSampleBuffer` (~100 ms so CoreMedia/AVFoundation enqueue and
 /// queue-duration bookkeeping runs 10x/s instead of 40x/s while staying well
-/// inside the 2-second renderer buffer and matching `DISCONTINUITY_SECS`).
+/// inside the renderer buffer and matching `DISCONTINUITY_SECS`).
 const MIN_BUFFER_SAMPLES: usize = 1024;
 /// Source PTS jump large enough to count as a real timeline discontinuity
 /// rather than container millisecond rounding jitter.
 const DISCONTINUITY_SECS: f64 = 0.100;
+/// Maximum lead queued ahead of the live `CMTimebase` inside
+/// `AVSampleBufferAudioRenderer`. Bounding this prevents CoreMedia from
+/// buffering many seconds ahead (which turns an unhandled flush or live-stream
+/// hiccup into a multi-second silent gap) while keeping a 10x cushion over
+/// 100 ms coalesced buffers.
+const MAX_AHEAD_SECS: f64 = 1.0;
+
+#[derive(Default)]
+struct AutoFlushState {
+    pending: AtomicBool,
+    flush_time: Mutex<Option<Duration>>,
+}
+
+fn extract_flush_time(note: NonNull<NSNotification>) -> Option<Duration> {
+    unsafe {
+        let info = note.as_ref().userInfo()?;
+        let key: &objc2_foundation::NSString = AVSampleBufferAudioRendererFlushTimeKey;
+        let obj: Option<Retained<objc2::runtime::AnyObject>> =
+            objc2::msg_send![&*info, objectForKey: key];
+        let obj = obj?;
+        let cm_sel = objc2::sel!(CMTimeValue);
+        let responds: bool = objc2::msg_send![&*obj, respondsToSelector: cm_sel];
+        if !responds {
+            return None;
+        }
+        let t: CMTime = objc2::msg_send![&*obj, CMTimeValue];
+        if t.flags.contains(CMTimeFlags::Valid) && t.timescale > 0 && t.value >= 0 {
+            let secs = t.value as f64 / f64::from(t.timescale);
+            secs.is_finite().then(|| Duration::from_secs_f64(secs))
+        } else {
+            None
+        }
+    }
+}
+
+fn choose_recovery_time(flushed_at: Option<Duration>, clock_now: Option<Duration>) -> Duration {
+    match (flushed_at, clock_now) {
+        (Some(ft), Some(now)) => {
+            if ft <= now + Duration::from_millis(500)
+                && now.saturating_sub(ft) <= Duration::from_secs(5)
+            {
+                ft
+            } else {
+                now
+            }
+        }
+        (Some(ft), None) => ft,
+        (None, Some(now)) => now,
+        (None, None) => Duration::ZERO,
+    }
+}
+
+fn install_auto_flush_observer(
+    audio_renderer: &AVSampleBufferAudioRenderer,
+    ready: &ReadyFlag,
+    auto_flush: &Arc<AutoFlushState>,
+) -> SendSync<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
+    let flush_ready = Arc::clone(ready);
+    let flush_state = Arc::clone(auto_flush);
+    // Apple delivers this notification on an arbitrary thread. Record the flush
+    // time and wake the audio feed thread so `-flush` and re-enqueueing run
+    // serialized with `enqueueSampleBuffer:` instead of racing on a side queue.
+    let obs = unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(AVSampleBufferAudioRendererWasFlushedAutomaticallyNotification),
+            Some(audio_renderer),
+            None,
+            &RcBlock::new(move |note: NonNull<NSNotification>| {
+                let flushed_at = extract_flush_time(note);
+                if let Ok(mut slot) = flush_state.flush_time.lock() {
+                    *slot = match (*slot, flushed_at) {
+                        (Some(prev), Some(next)) => Some(prev.min(next)),
+                        (None, next) => next,
+                        (prev, None) => prev,
+                    };
+                }
+                flush_state.pending.store(true, Ordering::Release);
+                let (lock, cvar) = &*flush_ready;
+                if let Ok(mut guard) = lock.lock() {
+                    *guard = true;
+                    cvar.notify_all();
+                }
+            }),
+        )
+    };
+    SendSync(obs)
+}
 
 #[inline]
 fn min_buffer_frames(sample_rate: u32) -> usize {
@@ -405,6 +494,9 @@ pub struct AppleAudioSink {
     synchronizer: SendSync<Retained<AVSampleBufferRenderSynchronizer>>,
     audio_renderer: SendSync<Retained<AVSampleBufferAudioRenderer>>,
     auto_flush_obs: Option<SendSync<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
+    auto_flush: Arc<AutoFlushState>,
+    #[cfg(target_os = "macos")]
+    activity: Option<SendSync<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
     clock: Arc<AppleClock>,
     sample_rate: u32,
     channels: u16,
@@ -450,40 +542,16 @@ impl AppleAudioSink {
         playback: super::PlaybackSlot,
     ) -> Self {
         let ready: ReadyFlag = Arc::new((Mutex::new(true), Condvar::new()));
-
-        // When macOS switches audio routes (AirPods/Bluetooth/HDMI), CoreMedia
-        // flushes the renderer behind our back; sweep any concurrent future-stamped
-        // survivor on a side queue and wake the feed thread so her throat stays full.
-        let flush_renderer = SendSync(audio_renderer.clone());
-        let flush_ready = Arc::clone(&ready);
-        let flush_queue = DispatchQueue::new("peartube.audio.autoflush", DispatchQueueAttr::SERIAL);
-        let obs = unsafe {
-            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
-                Some(AVSampleBufferAudioRendererWasFlushedAutomaticallyNotification),
-                Some(audio_renderer.as_ref()),
-                None,
-                &RcBlock::new(move |_note: NonNull<NSNotification>| {
-                    let flush_renderer = &flush_renderer;
-                    let renderer = SendSync(flush_renderer.0.clone());
-                    let pair = Arc::clone(&flush_ready);
-                    flush_queue.exec_async(move || {
-                        let renderer = &renderer;
-                        let r: &AVSampleBufferAudioRenderer = &renderer.0;
-                        let _: () = objc2::msg_send![r, flush];
-                        let (lock, cvar) = &*pair;
-                        if let Ok(mut guard) = lock.lock() {
-                            *guard = true;
-                            cvar.notify_all();
-                        }
-                    });
-                }),
-            )
-        };
+        let auto_flush = Arc::new(AutoFlushState::default());
+        let obs = install_auto_flush_observer(audio_renderer.as_ref(), &ready, &auto_flush);
 
         Self {
             synchronizer: SendSync(synchronizer),
             audio_renderer: SendSync(audio_renderer),
-            auto_flush_obs: Some(SendSync(obs)),
+            auto_flush_obs: Some(obs),
+            auto_flush,
+            #[cfg(target_os = "macos")]
+            activity: None,
             clock,
             sample_rate: 0,
             channels: 0,
@@ -510,7 +578,103 @@ impl AppleAudioSink {
         }
     }
 
+    fn renderer_failed(&self) -> bool {
+        unsafe { self.audio_renderer.status() == AVQueuedSampleBufferRenderingStatus::Failed }
+    }
+
+    fn recovery_pending(&self) -> bool {
+        self.auto_flush.pending.load(Ordering::Acquire) || self.renderer_failed()
+    }
+
+    fn ahead_exceeded(&self, emit_secs: f64) -> bool {
+        if !self.anchored || !self.playing {
+            return false;
+        }
+        self.clock
+            .now()
+            .is_some_and(|now| emit_secs > now.as_secs_f64() + MAX_AHEAD_SECS)
+    }
+
+    /// Waits briefly when our enqueued lead already exceeds `MAX_AHEAD_SECS`,
+    /// waking immediately on flush or automatic-flush recovery notifications.
+    fn wait_ahead(&self, emit_secs: f64) -> bool {
+        if !self.ahead_exceeded(emit_secs) {
+            return true;
+        }
+        if self.recovery_pending() {
+            return false;
+        }
+        let (lock, cvar) = &*self.ready;
+        let mut guard = lock.lock().expect("ready lock");
+        *guard = false;
+        if self.recovery_pending() {
+            return false;
+        }
+        let _ = cvar.wait_timeout(guard, Duration::from_millis(20));
+        !self.recovery_pending() && !self.ahead_exceeded(emit_secs)
+    }
+
+    fn replace_failed_renderer(&mut self) {
+        if let Some(obs) = self.auto_flush_obs.take() {
+            unsafe {
+                NSNotificationCenter::defaultCenter().removeObserver(obs.0.as_ref());
+            }
+        }
+        if self.ready_armed.swap(false, Ordering::AcqRel) {
+            let _ = objc2::exception::catch(std::panic::AssertUnwindSafe(|| unsafe {
+                let renderer: &AVSampleBufferAudioRenderer = &self.audio_renderer;
+                let _: () = objc2::msg_send![renderer, stopRequestingMediaData];
+            }));
+        }
+        let was_muted = unsafe { self.audio_renderer.isMuted() };
+        unsafe {
+            let old = ProtocolObject::from_ref(&*self.audio_renderer.0);
+            let _: () = objc2::msg_send![&*self.audio_renderer.0, flush];
+            self.synchronizer.removeRenderer_atTime_completionHandler(
+                old,
+                objc2_core_media::kCMTimeInvalid,
+                None,
+            );
+            let fresh = AVSampleBufferAudioRenderer::new();
+            fresh.setMuted(was_muted);
+            let proto: Retained<ProtocolObject<dyn objc2_av_foundation::AVQueuedSampleBufferRendering>> =
+                ProtocolObject::from_retained(fresh.clone());
+            self.synchronizer.addRenderer(&proto);
+            self.auto_flush_obs = Some(install_auto_flush_observer(
+                fresh.as_ref(),
+                &self.ready,
+                &self.auto_flush,
+            ));
+            self.audio_renderer = SendSync(fresh);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn begin_playback_activity(&mut self) {
+        if self.activity.is_some() {
+            return;
+        }
+        let reason = objc2_foundation::NSString::from_str("PearTube audio playback");
+        let token = objc2_foundation::NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+            objc2_foundation::NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+            &reason,
+        );
+        self.activity = Some(SendSync(token));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn end_playback_activity(&mut self) {
+        if let Some(token) = self.activity.take() {
+            unsafe {
+                objc2_foundation::NSProcessInfo::processInfo().endActivity(&*token.0);
+            }
+        }
+    }
+
     fn wait_ready(&self) -> bool {
+        if self.recovery_pending() {
+            return false;
+        }
         // Fast path: renderer is accepting data right now.
         let ready_now: bool = unsafe {
             let renderer: &AVSampleBufferAudioRenderer = &self.audio_renderer;
@@ -660,10 +824,15 @@ impl AppleAudioSink {
     fn anchor_synchronizer(&mut self, at: CMTime) {
         if !self.anchored {
             self.anchored = true;
-            let rate = if self.playing { 1.0 } else { 0.0 };
             unsafe {
                 let sync: &AVSampleBufferRenderSynchronizer = &self.synchronizer;
-                let _: () = objc2::msg_send![sync, setRate: rate as f32, time: at];
+                // Anchor the timebase at `at` synchronously at rate 0 first so
+                // `clock.now()` reflects `at` immediately even while CoreAudio
+                // starts the audio queue asynchronously at rate 1.0.
+                let _: () = objc2::msg_send![sync, setRate: 0.0f32, time: at];
+                if self.playing {
+                    let _: () = objc2::msg_send![sync, setRate: 1.0f32, time: at];
+                }
             }
         }
     }
@@ -825,8 +994,17 @@ impl AudioSink for AppleAudioSink {
             false
         };
         let will_emit = discontinuous || (self.pending_frames + frames >= min_frames);
-        if will_emit && !self.wait_ready() {
-            return Ok(0);
+        if will_emit {
+            let emit_start_ticks = if self.pending_frames > 0 {
+                self.pending_start_ticks
+            } else {
+                incoming_ticks
+            };
+            let (out_ticks, _) = self.clock_anchor.resolve(emit_start_ticks, self.sample_rate);
+            let emit_secs = out_ticks as f64 / f64::from(self.sample_rate.max(1));
+            if !self.wait_ahead(emit_secs) || !self.wait_ready() {
+                return Ok(0);
+            }
         }
         if discontinuous {
             self.emit_pending()?;
@@ -946,13 +1124,14 @@ impl AudioSink for AppleAudioSink {
         if !self.compressed || packet.is_empty() {
             return Err(SinkError::Fatal("audio sink not open for compressed bitstream".into()));
         }
-        if !self.wait_ready() {
-            return Ok(false);
-        }
-        let format_desc = self.format_desc.as_ref().expect("compressed format");
         let sample_rate = self.sample_rate;
         let ticks = (pts.as_secs_f64() * f64::from(sample_rate)).round() as i64;
         let (out_ticks, reanchor) = self.clock_anchor.resolve(ticks, sample_rate);
+        let emit_secs = out_ticks as f64 / f64::from(sample_rate.max(1));
+        if !self.wait_ahead(emit_secs) || !self.wait_ready() {
+            return Ok(false);
+        }
+        let format_desc = self.format_desc.as_ref().expect("compressed format");
         let pts_cm = CMTime { value: out_ticks, timescale: sample_rate as i32, flags: CMTimeFlags::Valid, epoch: 0 };
         let block = unsafe { create_block_buffer_from_bytes(packet)? };
         let description = AudioStreamPacketDescription {
@@ -999,6 +1178,8 @@ impl AudioSink for AppleAudioSink {
 
     fn play(&mut self) {
         self.playing = true;
+        #[cfg(target_os = "macos")]
+        self.begin_playback_activity();
         if self.anchored {
             unsafe {
                 let sync: &AVSampleBufferRenderSynchronizer = &self.synchronizer;
@@ -1009,6 +1190,8 @@ impl AudioSink for AppleAudioSink {
 
     fn pause(&mut self) {
         self.playing = false;
+        #[cfg(target_os = "macos")]
+        self.end_playback_activity();
         unsafe {
             let sync: &AVSampleBufferRenderSynchronizer = &self.synchronizer;
             let _: () = objc2::msg_send![sync, setRate: 0.0f32];
@@ -1018,6 +1201,10 @@ impl AudioSink for AppleAudioSink {
     fn flush(&mut self) {
         self.clear_pending();
         self.clock_anchor.reset();
+        self.auto_flush.pending.store(false, Ordering::Release);
+        if let Ok(mut slot) = self.auto_flush.flush_time.lock() {
+            *slot = None;
+        }
         unsafe {
             self.synchronizer.setRate(0.0);
         }
@@ -1037,6 +1224,21 @@ impl AudioSink for AppleAudioSink {
         self.clock.clone()
     }
 
+    fn take_recovery_position(&mut self) -> Option<Duration> {
+        let flushed = self.auto_flush.pending.swap(false, Ordering::AcqRel);
+        let failed = self.renderer_failed();
+        if !flushed && !failed {
+            return None;
+        }
+        let flushed_at = self.auto_flush.flush_time.lock().ok().and_then(|mut g| g.take());
+        let at = choose_recovery_time(flushed_at, self.clock.now());
+        if failed {
+            self.replace_failed_renderer();
+        }
+        self.flush();
+        Some(at)
+    }
+
     fn output_channels(&self) -> Option<u16> {
         (self.output_channels > 0).then_some(self.output_channels as u16)
     }
@@ -1044,6 +1246,8 @@ impl AudioSink for AppleAudioSink {
 
 impl Drop for AppleAudioSink {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.end_playback_activity();
         if let Some(obs) = self.auto_flush_obs.take() {
             unsafe {
                 NSNotificationCenter::defaultCenter().removeObserver(obs.0.as_ref());
@@ -1203,5 +1407,122 @@ mod tests {
         assert_eq!(written, 40);
         assert_eq!(sink.pending_bytes, raw, "pending buffer must hold bit-identical S32 bytes");
         assert!(sink.drain().expect("drain S32 7.1"));
+    }
+
+    #[test]
+    fn choose_recovery_time_prefers_recent_flush_time_and_clamps_stale() {
+        assert_eq!(
+            choose_recovery_time(
+                Some(Duration::from_millis(10_000)),
+                Some(Duration::from_millis(10_200)),
+            ),
+            Duration::from_millis(10_000)
+        );
+        assert_eq!(
+            choose_recovery_time(Some(Duration::from_secs(1)), Some(Duration::from_secs(20))),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            choose_recovery_time(None, Some(Duration::from_secs(15))),
+            Duration::from_secs(15)
+        );
+    }
+
+    #[test]
+    fn auto_flush_notification_recovers_flush_time_and_caps_ahead_queue() {
+        use objc2_av_foundation::NSValueAVFoundationExtensions;
+        use objc2_foundation::{NSDictionary, NSValue};
+
+        let sync = unsafe { AVSampleBufferRenderSynchronizer::new() };
+        let renderer = unsafe { AVSampleBufferAudioRenderer::new() };
+        let proto: Retained<ProtocolObject<dyn objc2_av_foundation::AVQueuedSampleBufferRendering>> =
+            ProtocolObject::from_retained(renderer.clone());
+        let tb_cf = unsafe {
+            sync.setDelaysRateChangeUntilHasSufficientMediaData(false);
+            sync.addRenderer(&proto);
+            let tb: Retained<objc2_core_media::CMTimebase> = objc2::msg_send![&*sync, timebase];
+            let ptr = Retained::into_raw(tb);
+            CFRetained::from_raw(NonNull::new_unchecked(ptr))
+        };
+        let clock = Arc::new(AppleClock::from_timebase(tb_cf));
+        let slot: super::super::PlaybackSlot = Arc::new(Mutex::new(None));
+        let mut sink = AppleAudioSink::new(sync, renderer.clone(), clock.clone(), slot);
+
+        sink.open(48_000, ChannelLayout::Stereo).unwrap();
+        sink.play();
+        #[cfg(target_os = "macos")]
+        assert!(sink.activity.is_some(), "macOS audio playback must hold an App Nap activity token");
+
+        // Feed 100 ms stereo chunks from 0.0 s forward: ahead-cap (MAX_AHEAD_SECS = 1.0 s)
+        // must stop accepting buffers well before 2.5 s instead of letting CoreMedia queue
+        // many seconds ahead of the playhead.
+        let chunk_frames = 4_800usize; // 100 ms @ 48 kHz
+        let pcm = vec![0.0f32; chunk_frames * 2];
+        let mut accepted_chunks = 0usize;
+        for i in 0..25 {
+            let pts = Duration::from_millis((i * 100) as u64);
+            let n = sink.write(&pcm, pts).expect("write pcm");
+            if n == 0 {
+                break;
+            }
+            accepted_chunks += 1;
+        }
+        assert!(sink.anchored, "first chunk should anchor the synchronizer");
+        assert!(
+            accepted_chunks >= 8 && accepted_chunks <= 14,
+            "expected ahead-cap around ~1.0 s (10-12 chunks), accepted {accepted_chunks}"
+        );
+
+        // Simulate CoreMedia posting an automatic flush notification at t = 0.300 s.
+        let flush_cm = CMTime {
+            value: 300,
+            timescale: 1000,
+            flags: CMTimeFlags::Valid,
+            epoch: 0,
+        };
+        unsafe {
+            let val = NSValue::valueWithCMTime(flush_cm);
+            let key: &objc2_foundation::NSString = AVSampleBufferAudioRendererFlushTimeKey;
+            let user_info: Retained<NSDictionary> = objc2::msg_send![
+                objc2::class!(NSDictionary),
+                dictionaryWithObject: &*val,
+                forKey: key
+            ];
+            NSNotificationCenter::defaultCenter().postNotificationName_object_userInfo(
+                AVSampleBufferAudioRendererWasFlushedAutomaticallyNotification,
+                Some(&*renderer),
+                Some(&*user_info),
+            );
+        }
+
+        // While auto-flush recovery is pending, writes must refuse to enqueue stale future PCM.
+        assert_eq!(
+            sink.write(&pcm, Duration::from_secs(2)).expect("write during pending recovery"),
+            0,
+            "must not enqueue future PCM before serialized flush + recovery runs"
+        );
+        let recovered_at = sink
+            .take_recovery_position()
+            .expect("auto-flush must report recovery position");
+        assert!(
+            (recovered_at.as_secs_f64() - 0.3).abs() < 0.05,
+            "expected recovery near 0.300 s flush time, got {recovered_at:?}"
+        );
+        assert!(!sink.anchored, "recovery flush must clear anchored flag so next write re-anchors");
+        assert_eq!(sink.pending_frames, 0, "recovery flush must clear coalesced tail");
+        assert!(sink.take_recovery_position().is_none(), "recovery must be consumed once");
+
+        // Re-enqueueing from recovered_at re-anchors the synchronizer cleanly.
+        assert_eq!(sink.write(&pcm, recovered_at).expect("re-feed after flush"), chunk_frames);
+        assert!(sink.anchored);
+        let after = clock.now().expect("reanchored clock");
+        assert!(
+            (after.as_secs_f64() - 0.3).abs() < 0.15,
+            "re-anchored clock should resume at ~0.3 s, got {after:?}"
+        );
+
+        sink.pause();
+        #[cfg(target_os = "macos")]
+        assert!(sink.activity.is_none(), "pause must release the macOS App Nap activity token");
     }
 }

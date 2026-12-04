@@ -1302,7 +1302,7 @@ fn spawn_audio(
     PipelineThread::spawn("peartube-audio", move |retired| {
         let _guards = (live, consumer);
         #[cfg(target_os = "macos")]
-        crate::clock::pin_ecore();
+        crate::clock::request_audio_qos();
         #[cfg(target_os = "ios")]
         crate::clock::request_qos(true);
         let mut output = AudioOutput {
@@ -2287,6 +2287,11 @@ fn run_audio_thread(
             }
         }
         sync_audio_sink(sink, &shared, &mut out.written.running);
+        if realtime && let Some(at) = sink.take_recovery_position() {
+            if shared.request_audio_recovery_seek(at, seen_seek) {
+                continue;
+            }
+        }
 
         // Seek generation: start the decoder, the trims and the sink over,
         // drop pre-target output after the demuxer's seek lands.
@@ -2369,9 +2374,17 @@ fn run_audio_thread(
                     // Squeeze every last coalesced drop into the renderer before waiting on the clock.
                     while !quit() && shared.seek_gen.load(Ordering::SeqCst) == seen_seek {
                         sync_audio_sink(sink, &shared, &mut out.written.running);
+                        if realtime && let Some(at) = sink.take_recovery_position() {
+                            let _ = shared.request_audio_recovery_seek(at, seen_seek);
+                            break;
+                        }
                         match sink.drain() {
                             Ok(true) | Err(_) => break,
                             Ok(false) => {
+                                if realtime && let Some(at) = sink.take_recovery_position() {
+                                    let _ = shared.request_audio_recovery_seek(at, seen_seek);
+                                    break;
+                                }
                                 if !shared.wait_output(seen_seek, &retired) {
                                     break;
                                 }
@@ -2388,6 +2401,9 @@ fn run_audio_thread(
                             if out.written.running != Some(running) {
                                 if running { sink.play(); } else { sink.pause(); }
                                 out.written.running = Some(running);
+                            }
+                            if let Some(at) = sink.take_recovery_position() {
+                                let _ = shared.request_audio_recovery_seek(at, seen_seek);
                             }
                         });
                     }
@@ -2543,6 +2559,11 @@ fn play_compressed(
             }
         }
         sync_audio_sink(sink, shared, &mut written.running);
+        if realtime && let Some(at) = sink.take_recovery_position() {
+            if shared.request_audio_recovery_seek(at, seen_seek) {
+                continue;
+            }
+        }
         let gen_now = shared.seek_gen.load(Ordering::SeqCst);
         if gen_now != seen_seek {
             seen_seek = gen_now;
@@ -2560,9 +2581,17 @@ fn play_compressed(
             Pop::Eof => {
                 while !quit() && shared.seek_gen.load(Ordering::SeqCst) == seen_seek {
                     sync_audio_sink(sink, shared, &mut written.running);
+                    if realtime && let Some(at) = sink.take_recovery_position() {
+                        let _ = shared.request_audio_recovery_seek(at, seen_seek);
+                        break;
+                    }
                     match sink.drain() {
                         Ok(true) | Err(_) => break,
                         Ok(false) => {
+                            if realtime && let Some(at) = sink.take_recovery_position() {
+                                let _ = shared.request_audio_recovery_seek(at, seen_seek);
+                                break;
+                            }
                             if !shared.wait_output(seen_seek, retired) {
                                 break;
                             }
@@ -2576,6 +2605,9 @@ fn play_compressed(
                             if written.running != Some(running) {
                                 if running { sink.play(); } else { sink.pause(); }
                                 written.running = Some(running);
+                            }
+                            if let Some(at) = sink.take_recovery_position() {
+                                let _ = shared.request_audio_recovery_seek(at, seen_seek);
                             }
                         });
                     }
@@ -2637,6 +2669,10 @@ fn play_compressed(
                 break 'packets;
             }
             sync_audio_sink(sink, shared, &mut written.running);
+            if realtime && let Some(at) = sink.take_recovery_position() {
+                let _ = shared.request_audio_recovery_seek(at, seen_seek);
+                continue 'packets;
+            }
             if realtime {
                 let ahead = (written.leads != Some(seen_seek)).then_some(Duration::ZERO);
                 match shared.preroll(at, written.running, ahead, seen_seek, retired) {
@@ -2657,6 +2693,10 @@ fn play_compressed(
                     break;
                 }
                 Ok(false) => {
+                    if realtime && let Some(at) = sink.take_recovery_position() {
+                        let _ = shared.request_audio_recovery_seek(at, seen_seek);
+                        continue 'packets;
+                    }
                     if !shared.wait_output(seen_seek, retired) {
                         continue 'packets;
                     }
@@ -2993,6 +3033,10 @@ fn write_pcm(
     while done < frames {
         let at = pts + Duration::from_secs_f64(done as f64 / f64::from(rate));
         sync_audio_sink(sink, shared, &mut written.running);
+        if realtime && let Some(recovery_at) = sink.take_recovery_position() {
+            let _ = shared.request_audio_recovery_seek(recovery_at, seen_seek);
+            return false;
+        }
         let until = frames.min(done + chunk);
         let result = {
             if realtime {
@@ -3007,6 +3051,10 @@ fn write_pcm(
         };
         match result {
             Ok(0) => {
+                if realtime && let Some(recovery_at) = sink.take_recovery_position() {
+                    let _ = shared.request_audio_recovery_seek(recovery_at, seen_seek);
+                    return false;
+                }
                 // Full (or paused): retain these samples and retry once the
                 // output can drain.
                 if !shared.wait_output(seen_seek, retired) {
@@ -3036,7 +3084,15 @@ fn write_pcm(
                 // and retry the remaining slice once so resume has no audible
                 // gap; give up on this chunk if reopen or the retry also fails.
                 written.reopen(shared);
-                let reopened = sink.open_pcm(rate, layout, pcm.format, shared.audio_mode).is_ok();
+                let mut reopened = sink.open_pcm(rate, layout, pcm.format, shared.audio_mode).is_ok();
+                if !reopened && realtime && !retried_after_reopen {
+                    // Route transitions (Bluetooth/AudioFlinger) can reject an immediate
+                    // open for a few milliseconds; wait briefly once before giving up.
+                    if !shared.wait_output(seen_seek, retired) {
+                        return false;
+                    }
+                    reopened = sink.open_pcm(rate, layout, pcm.format, shared.audio_mode).is_ok();
+                }
                 if reopened && !retried_after_reopen {
                     retried_after_reopen = true;
                     continue;
@@ -5484,5 +5540,100 @@ mod smoothness_tests {
         ));
         assert_eq!(always_fail.opens, 2, "must bound retry to once per chunk");
         assert_eq!(always_fail.received_frames.load(Ordering::SeqCst), 0);
+    }
+
+    struct FlushRecoverySink {
+        clock: Arc<FreeRunningClock>,
+        recover_at: Mutex<Option<Duration>>,
+        writes: AtomicUsize,
+    }
+
+    impl AudioSink for FlushRecoverySink {
+        fn open(&mut self, _: u32, _: ChannelLayout) -> Result<(), SinkError> { Ok(()) }
+        fn write(&mut self, pcm: &[f32], _: Duration) -> Result<usize, SinkError> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(pcm.len() / 2)
+        }
+        fn write_pcm(&mut self, pcm: PcmSlice<'_>, _: Duration) -> Result<usize, SinkError> {
+            if self.recover_at.lock().is_some() {
+                return Ok(0);
+            }
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(pcm.frames())
+        }
+        fn play(&mut self) { self.clock.play(); }
+        fn pause(&mut self) { self.clock.pause(); }
+        fn flush(&mut self) {}
+        fn clock(&self) -> Arc<dyn Clock> {
+            Arc::clone(&self.clock) as Arc<dyn Clock>
+        }
+        fn take_recovery_position(&mut self) -> Option<Duration> {
+            self.recover_at.lock().take()
+        }
+    }
+
+    #[test]
+    fn write_pcm_triggers_audio_recovery_seek_when_sink_flushes() {
+        let shared = test_shared_running();
+        let retired = AtomicBool::new(false);
+        let rate = 48_000u32;
+        let frames = 960usize; // 20 ms stereo S16
+        let data = vec![0u8; frames * 2 * 2];
+        let slice = PcmSlice {
+            format: PcmFormat::S16,
+            channels: 2,
+            data: &data,
+        };
+        let mut sink = FlushRecoverySink {
+            clock: Arc::new(FreeRunningClock::new()),
+            recover_at: Mutex::new(Some(Duration::from_secs(12))),
+            writes: AtomicUsize::new(0),
+        };
+        let mut written = Written::default();
+        let kept_going = write_pcm(
+            &mut sink,
+            &shared,
+            slice,
+            ChannelLayout::Stereo,
+            rate,
+            Duration::from_secs(20),
+            0,
+            true,
+            &mut written,
+            &retired,
+        );
+        assert!(!kept_going, "write_pcm must abort stale post-flush PCM and let the outer loop seek");
+        assert_eq!(sink.writes.load(Ordering::SeqCst), 0, "stale future PCM must not be enqueued");
+        assert_eq!(shared.seek_gen.load(Ordering::SeqCst), 1, "recovery must bump seek_gen");
+        let target = shared.seek_target.lock().expect("recovery must publish seek target");
+        assert_eq!(target.target, Duration::from_secs(12));
+        assert_eq!(shared.master.now(), Some(Duration::from_secs(12)));
+    }
+
+    #[test]
+    fn wait_heard_triggers_audio_recovery_seek_during_eof_tail() {
+        let shared = test_shared_running();
+        let retired = AtomicBool::new(false);
+        let mut sink = FlushRecoverySink {
+            clock: Arc::new(FreeRunningClock::new()),
+            recover_at: Mutex::new(Some(Duration::from_secs(5))),
+            writes: AtomicUsize::new(0),
+        };
+        sink.clock.set_position(Duration::from_secs(5));
+        sink.clock.play();
+        shared.master.follow_audio(sink.clock(), 0);
+        let mut applied = None;
+        let finished = shared.wait_heard(Duration::from_secs(10), 0, &retired, |running| {
+            if applied != Some(running) {
+                if running { sink.play(); } else { sink.pause(); }
+                applied = Some(running);
+            }
+            if let Some(at) = sink.take_recovery_position() {
+                let _ = shared.request_audio_recovery_seek(at, 0);
+            }
+        });
+        assert!(!finished, "wait_heard must exit early when audio recovery seek fires");
+        assert_eq!(shared.seek_gen.load(Ordering::SeqCst), 1);
+        assert_eq!(shared.seek_target.lock().unwrap().target, Duration::from_secs(5));
     }
 }

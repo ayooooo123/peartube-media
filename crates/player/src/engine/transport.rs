@@ -406,6 +406,43 @@ impl SharedState {
         published
     }
 
+    /// Audio output flushed or failed and lost already-queued samples from
+    /// `to`: seek back to `to` so the demuxer and pipelines re-feed cleanly,
+    /// without overwriting a newer user seek or failing non-seekable streams.
+    pub(super) fn request_audio_recovery_seek(&self, to: Duration, expected_gen: u64) -> bool {
+        let mut published = false;
+        self.update(|t| {
+            let mut target = self.seek_target.lock();
+            if t.seek_gen != expected_gen || t.done || self.stopped.load(Ordering::SeqCst) {
+                return;
+            }
+            t.seek_gen = t.seek_gen.wrapping_add(1);
+            self.master.seek(to, t.seek_gen);
+            t.clear_video_lateness();
+            for p in &mut t.pipes {
+                p.horizon = None;
+                p.trusted_end = None;
+                p.primed = None;
+            }
+            t.demux_eof = false;
+            t.tail_limit = None;
+            t.demux_full = false;
+            t.buffering = true;
+            t.rebuffer_until = None;
+            *target = Some(SeekTarget {
+                target: to,
+                origin: SeekOrigin::User,
+            });
+            self.seek_gen.store(t.seek_gen, Ordering::SeqCst);
+            published = true;
+        });
+        if published {
+            self.state.lock().position = to;
+            self.wake_lanes();
+        }
+        published
+    }
+
     /// The pipelines are running: from now on the hold follows their data.
     pub(super) fn pipelines_started(&self) {
         self.update(|t| t.started = true);
