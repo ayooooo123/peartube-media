@@ -8,7 +8,7 @@ Requires **Rust 1.95+** (Edition 2024).
 
 The workspace targets every format on VLC's published feature list plus modern web and disc codecs (HEVC, VP8, VP9, AV1, Opus, WebVTT, PGS) — **127 yardstick targets** in [`corpus/yardstick.toml`](corpus/yardstick.toml) (33 video, 49 audio, 19 subtitle, 26 container formats), plus standalone DSD (`.dsf`/`.dff`), CUE/Matroska chapters, tracker modules, and General MIDI.
 
-Inputs come from loopback HTTP (`http://127.0.0.1`), local files, or direct host-provided [`ByteSource`](crates/player/src/source.rs) streams. Optical discs, tuners, capture devices, and non-HTTP network protocols are out of scope.
+Inputs come primarily from host-provided [`ByteSource`](crates/player/src/source.rs) streams (such as PearTube's multiplexed HRPC / `bare-rpc` IPC media sessions, with no loopback HTTP server), plus local files and HTTP (`http://`, or `https://` with the `https` feature) for URL and live relay streams. Optical discs, tuners, capture devices, and other network protocols are out of scope.
 
 ## Workspace Layout
 
@@ -29,13 +29,14 @@ Inputs come from loopback HTTP (`http://127.0.0.1`), local files, or direct host
 ```rust
 use std::sync::Arc;
 use std::time::Duration;
-use player::{Event, Headless, Player, PlayerOptions};
+use player::{ByteSource, Event, Headless, Player, PlayerOptions};
 
 let ctx = Arc::new(codecs::context());
 let backend = Headless::new(); // or AppleBackend::new() / AndroidBackend::new()
 
-let player = Player::open(
-    "http://127.0.0.1:8080/video.mkv",
+// Primary PearTube path: direct host ByteSource (for example an HRPC / bare-rpc IPC session)
+let player = Player::open_source(
+    source, // Arc<dyn ByteSource>
     backend,
     ctx,
     PlayerOptions::default(),
@@ -45,6 +46,9 @@ let player = Player::open(
         Event::Error(msg) => eprintln!("playback error: {msg}"),
     },
 );
+
+// Or open a local path, file://, or HTTP URL:
+// let player = Player::open("http://127.0.0.1:8080/video.mkv", backend, ctx, options, on_event);
 
 player.play();
 player.seek(Duration::from_secs(30));
@@ -58,17 +62,17 @@ let state = player.state();
 let final_state = player.wait();
 ```
 
-- **Host-supplied streams:** Use `Player::open_source(Arc<dyn ByteSource>, ...)` to feed bytes directly from an IPC session or in-process store without a loopback HTTP server.
+- **Direct IPC / `ByteSource` contract:** Implement `ByteSource` (`size() -> Option<u64>`, `read_at(offset, buf)`, `cancel()`, optional `extension_hint()`) and pass it to `Player::open_source`. `size() == Some(_)` enables random-access seeking; `None` streams unbounded/live input. `Player` registers its `SourceMonitor` before starting the pipeline thread, so `Drop` calls `ByteSource::cancel()` immediately to unblock in-flight IPC reads and join the read-ahead worker cleanly.
 - **Native view attachment:** Attach `AppleBackend` to an `NSView`/`UIView` (or use `AppleWindowSlot::open` on macOS for a view below the host content layer). On Android, register surfaces through `player::android::SurfaceRegistry` and pass bindings to `AndroidBackend::set_video_surface` / `set_subtitle_surface`.
 - **Cargo features on `player`:**
-  - Default builds support plain `http://`, local paths/`file://`, and `ByteSource` (omitting `rustls`/`ring` to save binary size).
+  - Default builds support `ByteSource`, local paths/`file://`, and plain `http://` (omitting `rustls`/`ring` to save binary size).
   - `https`: enables `oxideav-http/tls` for `https://` URLs.
   - `probe`: enables Android NDK probe examples (`android_probe`, `android_sync`).
 
 ## Architecture Highlights
 
 ### Sources, Streaming & Sync
-- **Read-ahead ring:** A 64 MiB `ReadAheadSource` ring wraps `oxideav-http`'s HTTP/1.1 Range client, local files, or `ByteSource`, with connect/header/per-read timeouts and starvation callbacks that drive `State::buffering`.
+- **Direct IPC & read-ahead ring:** A 64 MiB `ReadAheadSource` ring (512 KiB reads, 1 MiB refill hysteresis, 1/8 tail kept warm) wraps `ByteSource` (used by PearTube's HRPC / `bare-rpc` media sessions across Desktop, iOS, and Android), local files, or `oxideav-http`'s HTTP/1.1 Range client. Starvation callbacks drive `State::buffering`.
 - **Live HTTP fallback:** When an `http://` endpoint answers `200 OK` without range support (such as a live MPEG-TS relay), `StreamingHttpSource` streams chunked or EOF-delimited bodies while serving container probe rewinds from the in-RAM ring.
 - **Clock & seeking:** The audio sink's presented position is the master clock while audio plays; a free-running clock takes over when audio is absent or ended. Seeking handles open-GOP / non-IDR H.264 and HEVC entry points, decode-order MP4 timestamps without `ctts`, and non-seeking subtitle switches.
 - **Background audio:** `Player::set_background_audio(true)` drains video packets paced to the clock while no video surface is bound, then resumes decoding at the next keyframe when turned off.
