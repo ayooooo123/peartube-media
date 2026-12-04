@@ -30,7 +30,7 @@ use crate::backend::{
 };
 use crate::clock::MasterClock;
 use crate::headless::find_headless;
-use crate::source::{open_source, ReadAheadSource, SourceMonitor};
+use crate::source::{open_source, ByteSource, ReadAheadSource, SourceMonitor};
 use crate::subs::{run_subtitle_loop, SubtitlePipeline};
 
 mod transport;
@@ -594,6 +594,14 @@ impl SharedState {
     }
 }
 
+enum MediaInput {
+    Url(String),
+    Custom {
+        source: ReadAheadSource,
+        extension_hint: Option<String>,
+    },
+}
+
 pub struct Player {
     shared: Arc<SharedState>,
     /// Runs the playback: opens the source, owns the demuxer, and spawns and
@@ -609,8 +617,55 @@ impl Player {
         options: PlayerOptions,
         on_event: impl Fn(Event) + Send + Sync + 'static,
     ) -> Player {
-        let on_event_arc: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(on_event);
+        Self::open_inner(
+            MediaInput::Url(url.to_string()),
+            None,
+            backend,
+            ctx,
+            options,
+            Arc::new(on_event),
+        )
+    }
 
+    /// Opens playback directly from a host-provided [`ByteSource`] (such as a
+    /// `bare-rpc` IPC media session or an in-process store) with no loopback
+    /// HTTP server. The source's [`SourceMonitor`] is registered before the
+    /// pipeline thread starts, so dropping [`Player`] cancels any in-flight
+    /// read immediately.
+    pub fn open_source(
+        source: Arc<dyn ByteSource>,
+        backend: Arc<dyn Backend>,
+        ctx: Arc<RuntimeContext>,
+        options: PlayerOptions,
+        on_event: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Player {
+        let extension_hint = source
+            .extension_hint()
+            .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|e| !e.is_empty());
+        let read_ahead = ReadAheadSource::from_byte_source(source);
+        let monitor = read_ahead.monitor();
+        Self::open_inner(
+            MediaInput::Custom {
+                source: read_ahead,
+                extension_hint,
+            },
+            Some(monitor),
+            backend,
+            ctx,
+            options,
+            Arc::new(on_event),
+        )
+    }
+
+    fn open_inner(
+        input: MediaInput,
+        initial_monitor: Option<SourceMonitor>,
+        backend: Arc<dyn Backend>,
+        ctx: Arc<RuntimeContext>,
+        options: PlayerOptions,
+        on_event_arc: Arc<dyn Fn(Event) + Send + Sync>,
+    ) -> Player {
         // Playing is the intent; the clock holds at the start (buffering)
         // until the first audio/video is ready.
         let initial_state = State {
@@ -653,7 +708,16 @@ impl Player {
             steep_dsd_filter: options.steep_dsd_filter,
         });
 
-        let url_owned = url.to_string();
+        if let Some(monitor) = initial_monitor {
+            let weak: Weak<SharedState> = Arc::downgrade(&shared);
+            monitor.on_starved(move |starved| {
+                if let Some(shared) = weak.upgrade() {
+                    shared.source_starved(starved);
+                }
+            });
+            *shared.source.lock() = Some(monitor);
+        }
+
         let shared_clone = Arc::clone(&shared);
 
         let init_thread = std::thread::Builder::new()
@@ -663,7 +727,7 @@ impl Player {
                 crate::clock::pin_ecore();
                 #[cfg(target_os = "ios")]
                 crate::clock::request_qos(false);
-                run_player_pipeline(url_owned, options, shared_clone);
+                run_player_pipeline(input, options, shared_clone);
             })
             .expect("failed to spawn player pipeline thread");
 
@@ -827,7 +891,7 @@ fn set_ended(shared: &SharedState) {
 }
 
 fn run_player_pipeline(
-    url: String,
+    input: MediaInput,
     options: PlayerOptions,
     shared: Arc<SharedState>,
 ) {
@@ -838,74 +902,95 @@ fn run_player_pipeline(
     //    plays from its program stream (`.sub`): that is the source.
     // Resolve `.cue` disc sheets before opening the underlying lossless audio stream.
     let mut initial_chapters: Vec<crate::cue::Chapter> = Vec::new();
-    let effective_url = {
-        let path_part = url.split('?').next().unwrap_or(&url);
-        if path_part.len() > 4 && path_part[path_part.len() - 4..].eq_ignore_ascii_case(".cue") {
-            let mut cue_src = match open_source(&url) {
-                Ok(s) => s,
-                Err(e) => {
-                    if !shared.stopped.load(Ordering::SeqCst) {
-                        set_error(&shared, format!("failed to open CUE sheet: {e}"));
+    let (mut source, vobsub_index_url, ext_hint): (ReadAheadSource, Option<String>, Option<String>) =
+        match input {
+            MediaInput::Custom {
+                source,
+                extension_hint,
+            } => (source, None, extension_hint),
+            MediaInput::Url(url) => {
+                let effective_url = {
+                    let path_part = url.split('?').next().unwrap_or(&url);
+                    if path_part.len() > 4
+                        && path_part[path_part.len() - 4..].eq_ignore_ascii_case(".cue")
+                    {
+                        let mut cue_src = match open_source(&url) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                if !shared.stopped.load(Ordering::SeqCst) {
+                                    set_error(&shared, format!("failed to open CUE sheet: {e}"));
+                                }
+                                return;
+                            }
+                        };
+                        let mut raw = Vec::new();
+                        use std::io::Read;
+                        if let Err(e) = (&mut cue_src)
+                            .take((crate::cue::MAX_CUE_BYTES + 1) as u64)
+                            .read_to_end(&mut raw)
+                        {
+                            if !shared.stopped.load(Ordering::SeqCst) {
+                                set_error(&shared, format!("failed to read CUE sheet: {e}"));
+                            }
+                            return;
+                        }
+                        let text = String::from_utf8_lossy(&raw);
+                        let sheet = crate::cue::parse_cue_sheet(&text);
+                        let Some(audio_file) = sheet.audio_file.as_deref() else {
+                            if !shared.stopped.load(Ordering::SeqCst) {
+                                set_error(
+                                    &shared,
+                                    "CUE sheet declares no safe local FILE entry".into(),
+                                );
+                            }
+                            return;
+                        };
+                        let Some(resolved) = crate::cue::resolve_sibling_url(&url, audio_file)
+                        else {
+                            if !shared.stopped.load(Ordering::SeqCst) {
+                                set_error(
+                                    &shared,
+                                    "failed to resolve CUE audio FILE sibling".into(),
+                                );
+                            }
+                            return;
+                        };
+                        initial_chapters = sheet.chapters;
+                        resolved
+                    } else {
+                        url
                     }
-                    return;
-                }
-            };
-            let mut raw = Vec::new();
-            use std::io::Read;
-            if let Err(e) = (&mut cue_src)
-                .take((crate::cue::MAX_CUE_BYTES + 1) as u64)
-                .read_to_end(&mut raw)
-            {
-                if !shared.stopped.load(Ordering::SeqCst) {
-                    set_error(&shared, format!("failed to read CUE sheet: {e}"));
-                }
-                return;
-            }
-            let text = String::from_utf8_lossy(&raw);
-            let sheet = crate::cue::parse_cue_sheet(&text);
-            let Some(audio_file) = sheet.audio_file.as_deref() else {
-                if !shared.stopped.load(Ordering::SeqCst) {
-                    set_error(&shared, "CUE sheet declares no safe local FILE entry".into());
-                }
-                return;
-            };
-            let Some(resolved) = crate::cue::resolve_sibling_url(&url, audio_file) else {
-                if !shared.stopped.load(Ordering::SeqCst) {
-                    set_error(&shared, "failed to resolve CUE audio FILE sibling".into());
-                }
-                return;
-            };
-            initial_chapters = sheet.chapters;
-            resolved
-        } else {
-            url.clone()
-        }
-    };
+                };
 
-    let vobsub = crate::source::vobsub_stream_url(&effective_url);
-    let mut source = match open_source(vobsub.as_deref().unwrap_or(&effective_url)) {
-        Ok(s) => s,
-        Err(e) => {
-            if !shared.stopped.load(Ordering::SeqCst) {
-                set_error(&shared, format!("failed to open source: {e}"));
+                let vobsub = crate::source::vobsub_stream_url(&effective_url);
+                let source = match open_source(vobsub.as_deref().unwrap_or(&effective_url)) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if !shared.stopped.load(Ordering::SeqCst) {
+                            set_error(&shared, format!("failed to open source: {e}"));
+                        }
+                        return;
+                    }
+                };
+                let monitor = source.monitor();
+                let weak: Weak<SharedState> = Arc::downgrade(&shared);
+                monitor.on_starved(move |starved| {
+                    if let Some(shared) = weak.upgrade() {
+                        shared.source_starved(starved);
+                    }
+                });
+                *shared.source.lock() = Some(monitor);
+                let ext = extension_from_url(&effective_url);
+                (source, vobsub.map(|_| effective_url), ext)
             }
-            return;
-        }
-    };
-    let monitor = source.monitor();
-    let weak: Weak<SharedState> = Arc::downgrade(&shared);
-    monitor.on_starved(move |starved| {
-        if let Some(shared) = weak.upgrade() {
-            shared.source_starved(starved);
-        }
-    });
-    *shared.source.lock() = Some(monitor);
+        };
+
     if shared.stopped.load(Ordering::SeqCst) {
         return;
     }
 
-    let demuxer = if vobsub.is_some() {
-        let opened = open_source(&effective_url).map_err(|e| e.to_string()).and_then(|index| {
+    let demuxer = if let Some(index_url) = vobsub_index_url {
+        let opened = open_source(&index_url).map_err(|e| e.to_string()).and_then(|index| {
             subs_bitmap::open_vobsub(Box::new(index), Box::new(source)).map_err(|e| e.to_string())
         });
         match opened {
@@ -918,7 +1003,7 @@ fn run_player_pipeline(
             }
         }
     } else {
-        let container = match probe_container(&effective_url, &mut source, &shared) {
+        let container = match probe_container(ext_hint.as_deref(), &mut source, &shared) {
             Ok(c) => c,
             Err(e) => {
                 if !shared.stopped.load(Ordering::SeqCst) {
@@ -1427,11 +1512,19 @@ fn spawn_subtitles(
     })
 }
 
+fn extension_from_url(url: &str) -> Option<String> {
+    let stripped = url.split(['?', '#']).next().unwrap_or(url);
+    std::path::Path::new(stripped)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+}
+
 /// Probes the first 256 KiB of `source` and rewinds it to the start (the
 /// read-ahead ring still holds those bytes, so the demuxer re-reads them
 /// without another request).
 fn probe_container(
-    url: &str,
+    ext: Option<&str>,
     source: &mut ReadAheadSource,
     shared: &SharedState,
 ) -> Result<String, String> {
@@ -1456,18 +1549,12 @@ fn probe_container(
         .map_err(|e| format!("failed to rewind after probing: {e}"))?;
     probe_buf.truncate(n);
 
-    let ext = url.split(['?', '#']).next().unwrap_or(url);
-    let ext = std::path::Path::new(ext)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-
     let probe_data = ProbeData {
         buf: &probe_buf,
-        ext: ext.as_deref(),
+        ext,
     };
     let candidates = ctx.containers.probe_candidates(&probe_data);
-    let by_extension = ext.as_deref().and_then(|e| ctx.containers.container_for_extension(e));
+    let by_extension = ext.and_then(|e| ctx.containers.container_for_extension(e));
     match (candidates.first(), by_extension) {
         (Some(c), _) if c.score >= PROBE_SCORE_EXTENSION => Ok(c.name.to_string()),
         (_, Some(name)) => Ok(name.to_string()),
