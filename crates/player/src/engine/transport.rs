@@ -343,11 +343,9 @@ impl SharedState {
     /// output from there and enough is buffered. The free clock leads until
     /// the audio plays from `to`.
     pub(super) fn seek_clock(&self, to: Duration) {
-        let mut published_gen = 0;
         self.update(|t| {
             let mut target = self.seek_target.lock();
             t.seek_gen = t.seek_gen.wrapping_add(1);
-            published_gen = t.seek_gen;
             self.master.seek(to, t.seek_gen);
             t.clear_video_lateness();
             for p in &mut t.pipes {
@@ -368,10 +366,6 @@ impl SharedState {
             });
             self.seek_gen.store(t.seek_gen, Ordering::SeqCst);
         });
-        let monitor = self.source.lock().clone();
-        if let Some(src) = monitor {
-            src.notify_seek(published_gen);
-        }
     }
 
     /// Internal output recovery seek: preserves origin and original deadline,
@@ -383,7 +377,7 @@ impl SharedState {
         deadline: Instant,
         expected_gen: u64,
     ) -> bool {
-        let mut published = None;
+        let mut published = false;
         self.update(|t| {
             let mut target = self.seek_target.lock();
             if t.seek_gen != expected_gen {
@@ -407,24 +401,16 @@ impl SharedState {
                 origin: SeekOrigin::InternalRecovery { deadline },
             });
             self.seek_gen.store(t.seek_gen, Ordering::SeqCst);
-            published = Some(t.seek_gen);
+            published = true;
         });
-        if let Some(seek_gen) = published {
-            let monitor = self.source.lock().clone();
-            if let Some(src) = monitor {
-                src.notify_seek(seek_gen);
-            }
-            true
-        } else {
-            false
-        }
+        published
     }
 
     /// Audio output flushed or failed and lost already-queued samples from
     /// `to`: seek back to `to` so the demuxer and pipelines re-feed cleanly,
     /// without overwriting a newer user seek or failing non-seekable streams.
     pub(super) fn request_audio_recovery_seek(&self, to: Duration, expected_gen: u64) -> bool {
-        let mut published = None;
+        let mut published = false;
         self.update(|t| {
             let mut target = self.seek_target.lock();
             if t.seek_gen != expected_gen || t.done || self.stopped.load(Ordering::SeqCst) {
@@ -448,19 +434,13 @@ impl SharedState {
                 origin: SeekOrigin::User,
             });
             self.seek_gen.store(t.seek_gen, Ordering::SeqCst);
-            published = Some(t.seek_gen);
+            published = true;
         });
-        if let Some(seek_gen) = published {
+        if published {
             self.state.lock().position = to;
-            let monitor = self.source.lock().clone();
-            if let Some(src) = monitor {
-                src.notify_seek(seek_gen);
-            }
             self.wake_lanes();
-            true
-        } else {
-            false
         }
+        published
     }
 
     /// The pipelines are running: from now on the hold follows their data.
