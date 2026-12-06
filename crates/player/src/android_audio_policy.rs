@@ -46,6 +46,14 @@ pub(crate) const ENCAPSULATION_IEC61937: i32 = 1;
 #[cfg(test)]
 pub(crate) const ENCAPSULATION_PCM: i32 = 2;
 
+// android.media.AudioDescriptor.STANDARD_* constants (verified with javap against API 36 android.jar).
+pub(crate) const AUDIO_DESCRIPTOR_STANDARD_EDID: i32 = 1;
+
+/// Interval between periodic live route/EDID capability refreshes while an IEC 61937
+/// stream stays open on the same device ID (1 second).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) const IEC_LIVE_RECHECK_INTERVAL_NS: i64 = 1_000_000_000;
+
 const DCA_SYNCWORD_CORE_BE: u32 = 0x7FFE_8001;
 const DCA_SYNCWORD_CORE_LE: u32 = 0xFE7F_0180;
 const DCA_SYNCWORD_CORE_14B_BE: u32 = 0x1FFF_E800;
@@ -113,15 +121,42 @@ fn is_competing_personal_output_device_type(device_type: i32) -> bool {
     )
 }
 
+/// Returns `true` if `desc` is a CTA-861 EDID Short Audio Descriptor (`STANDARD_EDID`)
+/// declaring Audio Format Code 12 (`MAT (MLP)` / Dolby TrueHD) at `source_rate`.
+///
+/// Per CTA-861, Format Code 12 (`(sad[0] >> 3) & 0x0F == 12`) always includes Dolby TrueHD
+/// (MLP) support regardless of whether byte 2 also enables object/channel-based PCM MAT.
+fn edid_sad_supports_truehd(desc: &SinkAudioDescriptor, source_rate: u32) -> bool {
+    if desc.standard != AUDIO_DESCRIPTOR_STANDARD_EDID || desc.descriptor.len() < 3 {
+        return false;
+    }
+    let format_code = (desc.descriptor[0] >> 3) & 0x0F;
+    if format_code != 12 {
+        return false;
+    }
+    let rate_bit = match source_rate {
+        32_000 => 1u8 << 0,
+        44_100 => 1u8 << 1,
+        48_000 => 1u8 << 2,
+        88_200 => 1u8 << 3,
+        96_000 => 1u8 << 4,
+        176_400 => 1u8 << 5,
+        192_000 => 1u8 << 6,
+        _ => return false,
+    };
+    (desc.descriptor[1] & rate_bit) != 0
+}
+
 /// Sink `AudioFormat.ENCODING_*` values that directly prove physical sink support for `codec`.
 ///
-/// For `TrueHd`, `ENCODING_DOLBY_TRUEHD` directly proves TrueHD support; `ENCODING_DOLBY_MAT`
-/// is accepted only when `probe.direct_codec_supported` (`ENCODING_DOLBY_TRUEHD`) confirms the
-/// MAT sink is TrueHD-capable rather than PCM-only MAT.
+/// For `TrueHd`, `ENCODING_DOLBY_TRUEHD` directly proves downstream TrueHD support.
+/// `ENCODING_DOLBY_MAT` is accepted ONLY when the sink's own CTA-861 EDID `AudioDescriptor`
+/// proves Format Code 12 (`MAT (MLP)` / Dolby TrueHD) at `source_rate` — never inferred from
+/// a mixport-level `AudioTrack.isDirectPlaybackSupported(ENCODING_DOLBY_TRUEHD)` response.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn sink_encodings_for_codec(
     codec: Iec61937Codec,
-    direct_truehd_verified: bool,
+    sink_edid_proves_truehd: bool,
 ) -> &'static [i32] {
     match codec {
         Iec61937Codec::Ac3 => &[ENCODING_AC3],
@@ -129,7 +164,7 @@ pub(crate) fn sink_encodings_for_codec(
         Iec61937Codec::DtsCore => &[ENCODING_DTS],
         Iec61937Codec::DtsHd { .. } => &[ENCODING_DTS_HD, ENCODING_DTS_HD_MA],
         Iec61937Codec::TrueHd => {
-            if direct_truehd_verified {
+            if sink_edid_proves_truehd {
                 &[ENCODING_DOLBY_TRUEHD, ENCODING_DOLBY_MAT]
             } else {
                 &[ENCODING_DOLBY_TRUEHD]
@@ -210,6 +245,14 @@ pub(crate) struct SinkAudioProfile {
     pub sample_rates: Vec<u32>,
 }
 
+/// One `android.media.AudioDescriptor` read from an output `AudioDeviceInfo` (API 31+).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SinkAudioDescriptor {
+    pub standard: i32,
+    pub descriptor: Vec<u8>,
+}
+
 /// Snapshot of one Android output `AudioDeviceInfo` sink.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,6 +264,8 @@ pub(crate) struct OutputDeviceSnapshot {
     pub encodings: Vec<i32>,
     /// `AudioDeviceInfo.getAudioProfiles()` (API 31+); empty on API 29-30.
     pub profiles: Vec<SinkAudioProfile>,
+    /// `AudioDeviceInfo.getAudioDescriptors()` (API 31+); empty on API 29-30.
+    pub descriptors: Vec<SinkAudioDescriptor>,
 }
 
 /// How the output device snapshot list was queried from `AudioManager`.
@@ -277,7 +322,8 @@ pub(crate) enum PassthroughDecision {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum IecReopenAction {
     /// Current stream's device ID is still authorized under live route capabilities;
-    /// an in-place flush may keep it open, or reopen using `authorized_device_ids` if flush fails.
+    /// an in-place flush (or steady playback) may keep it open, or reopen using
+    /// `authorized_device_ids` if flush fails.
     KeepExisting {
         authorized_device_ids: Vec<i32>,
     },
@@ -288,6 +334,48 @@ pub(crate) enum IecReopenAction {
     },
     /// Passthrough is no longer authorized on the active route; switch cleanly to software PCM decode.
     FallbackToPcm(PassthroughDeclineReason),
+}
+
+/// Result of checking an open IEC 61937 stream before writing bytes.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiveIecCheck {
+    /// Stream is healthy, device ID is verified, and live capability check is still fresh.
+    Ok,
+    /// Must immediately re-query live capabilities and reopen (or fall back to PCM).
+    ReopenRequired(&'static str),
+    /// Periodic live capability refresh is due even though the device ID is unchanged.
+    RefreshCapabilities,
+}
+
+/// Evaluates whether an open IEC 61937 stream can write directly, must reopen immediately,
+/// or must refresh live sink capabilities even if its `device_id` is unchanged (catching
+/// HDMI EDID hot-swaps behind the same port ID).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn check_live_iec_stream(
+    needs_reopen: bool,
+    stream_device_id: Option<i32>,
+    stream_disconnected: bool,
+    authorized_device_ids: &[i32],
+    now_ns: i64,
+    last_verified_ns: i64,
+) -> LiveIecCheck {
+    if needs_reopen {
+        return LiveIecCheck::ReopenRequired("start failed");
+    }
+    let Some(device_id) = stream_device_id else {
+        return LiveIecCheck::ReopenRequired("no active stream");
+    };
+    if stream_disconnected {
+        return LiveIecCheck::ReopenRequired("stream disconnected");
+    }
+    if !verify_opened_iec_stream_device(device_id, authorized_device_ids) {
+        return LiveIecCheck::ReopenRequired("stream routed to unverified or unauthorized device");
+    }
+    if last_verified_ns <= 0 || now_ns.saturating_sub(last_verified_ns) >= IEC_LIVE_RECHECK_INTERVAL_NS {
+        return LiveIecCheck::RefreshCapabilities;
+    }
+    LiveIecCheck::Ok
 }
 
 /// Returns `true` ONLY when `opened_device_id` is a valid positive `AudioDeviceInfo` ID
@@ -311,20 +399,25 @@ enum SinkCodecSupport {
 }
 
 /// Checks whether any explicit `ENCODING_IEC61937` `AudioProfile` on `device` supports
-/// IEC 61937 encapsulation at `carrier_rate`.
+/// IEC 61937 transport at `carrier_rate`.
 ///
-/// When `device.profiles` contains `ENCODING_IEC61937` entries, at least one entry must
-/// declare `ENCAPSULATION_IEC61937` AND support `carrier_rate` (empty rates = dynamic).
-/// When no `ENCODING_IEC61937` profile is listed (e.g. API 29-30), returns `true` and
-/// relies on `probe.direct_iec61937_supported`.
+/// Android HALs legitimately report raw `ENCODING_IEC61937` profiles with either
+/// `ENCAPSULATION_NONE` (raw IEC 61937 frames) or `ENCAPSULATION_IEC61937`, whereas
+/// PCM-encapsulated profiles (`ENCAPSULATION_PCM`) or carrier-rate-restricted profiles
+/// are rejected. When no `ENCODING_IEC61937` profile is listed (e.g. API 29-30), returns
+/// `true` and relies on `probe.direct_iec61937_supported`.
 fn iec61937_container_supports_carrier(device: &OutputDeviceSnapshot, carrier_rate: u32) -> bool {
     let mut saw_iec_profile = false;
     for profile in &device.profiles {
         if profile.format == ENCODING_IEC61937 {
             saw_iec_profile = true;
+            let encap_ok = matches!(
+                profile.encapsulation_type,
+                ENCAPSULATION_NONE | ENCAPSULATION_IEC61937
+            );
             let rate_ok =
                 profile.sample_rates.is_empty() || profile.sample_rates.contains(&carrier_rate);
-            if profile.encapsulation_type == ENCAPSULATION_IEC61937 && rate_ok {
+            if encap_ok && rate_ok {
                 return true;
             }
         }
@@ -340,9 +433,13 @@ fn evaluate_sink_for_codec(
     codec: Iec61937Codec,
     source_rate: u32,
     carrier_rate: u32,
-    direct_truehd_verified: bool,
 ) -> SinkCodecSupport {
-    let want = sink_encodings_for_codec(codec, direct_truehd_verified);
+    let sink_edid_proves_truehd = codec == Iec61937Codec::TrueHd
+        && device
+            .descriptors
+            .iter()
+            .any(|d| edid_sad_supports_truehd(d, source_rate));
+    let want = sink_encodings_for_codec(codec, sink_edid_proves_truehd);
     let container_ok = iec61937_container_supports_carrier(device, carrier_rate);
 
     let mut saw_codec_profile = false;
@@ -391,9 +488,10 @@ fn evaluate_sink_for_codec(
 
 /// Decides whether `AndroidAudioSink` may open `AAUDIO_FORMAT_IEC61937` for `codec`.
 ///
-/// Never infers IEC 61937 passthrough support from `isDirectPlaybackSupported(ENCODING_E_AC3)`
-/// alone: Dolby MS12 mixports answer `true` for raw `ENCODING_E_AC3` transcoding while rejecting
-/// `AAUDIO_FORMAT_IEC61937` and bypassing to an HDMI sink whose EDID lacks E-AC-3.
+/// Never infers IEC 61937 passthrough support from `AudioTrack.isDirectPlaybackSupported`
+/// alone (for E-AC-3, TrueHD, or any other codec): Dolby MS12 mixports can answer `true`
+/// for raw compressed input while rejecting `AAUDIO_FORMAT_IEC61937` and bypassing to an
+/// HDMI sink whose EDID lacks that codec.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn decide_iec61937_passthrough(
     mode: AudioOutputMode,
@@ -465,20 +563,13 @@ pub(crate) fn decide_iec61937_passthrough(
     let mut saw_unverifiable_device_id = false;
     let mut authorized_device_ids = Vec::new();
     let (carrier_rate, _carrier_ch) = codec.carrier_shape(source_rate);
-    let direct_truehd_verified = codec == Iec61937Codec::TrueHd && probe.direct_codec_supported;
 
     for device in devices {
         if !is_passthrough_output_device_type(device.device_type) {
             continue;
         }
         saw_passthrough_sink = true;
-        match evaluate_sink_for_codec(
-            device,
-            codec,
-            source_rate,
-            carrier_rate,
-            direct_truehd_verified,
-        ) {
+        match evaluate_sink_for_codec(device, codec, source_rate, carrier_rate) {
             SinkCodecSupport::Supported => {
                 saw_codec_support = true;
                 if device.device_id > 0 {
@@ -518,7 +609,8 @@ pub(crate) fn decide_iec61937_passthrough(
     PassthroughDecision::FallbackToPcm(PassthroughDeclineReason::SinkLacksIec61937Support)
 }
 
-/// Revalidates an active or suspended IEC 61937 passthrough stream on resume, seek, or disconnect.
+/// Revalidates an active or suspended IEC 61937 passthrough stream on resume, seek, disconnect,
+/// or periodic live capability refresh.
 ///
 /// Always re-evaluates live sink capabilities via [`decide_iec61937_passthrough`] first (never
 /// trusting a cached device ID alone when EDID/capabilities may have changed behind the same
@@ -562,8 +654,18 @@ mod tests {
     const SPEAKER_ID: i32 = 2;
     const BT_A2DP_ID: i32 = 44;
 
+    /// CTA-861 Format Code 12 (`MAT (MLP)` / Dolby TrueHD), 8ch (`0x67`), 48 kHz (`0x04`),
+    /// Dolby MAT Profile 1 (`0x01`).
+    fn truehd_48k_edid_sad() -> SinkAudioDescriptor {
+        SinkAudioDescriptor {
+            standard: AUDIO_DESCRIPTOR_STANDARD_EDID,
+            descriptor: vec![(12 << 3) | 7, 1 << 2, 0x01],
+        }
+    }
+
     fn lg_tv_hdmi_sink_without_eac3() -> OutputDeviceSnapshot {
-        // Real HDMI sink profile: advertises PCM, MAT, IEC61937, AC3, but NO E-AC-3 or DTS.
+        // Real HDMI sink profile: advertises PCM, MAT, IEC61937 (raw ENCAPSULATION_NONE), AC3,
+        // and CTA-861 Format Code 12 EDID SAD for TrueHD @ 48 kHz, but NO E-AC-3 or DTS.
         OutputDeviceSnapshot {
             device_id: LG_HDMI_ID,
             device_type: DEVICE_TYPE_HDMI,
@@ -586,7 +688,7 @@ mod tests {
                 },
                 SinkAudioProfile {
                     format: ENCODING_IEC61937,
-                    encapsulation_type: ENCAPSULATION_IEC61937,
+                    encapsulation_type: ENCAPSULATION_NONE,
                     sample_rates: vec![48_000, 192_000],
                 },
                 SinkAudioProfile {
@@ -595,6 +697,7 @@ mod tests {
                     sample_rates: vec![48_000],
                 },
             ],
+            descriptors: vec![truehd_48k_edid_sad()],
         }
     }
 
@@ -615,7 +718,7 @@ mod tests {
             profiles: vec![
                 SinkAudioProfile {
                     format: ENCODING_IEC61937,
-                    encapsulation_type: ENCAPSULATION_IEC61937,
+                    encapsulation_type: ENCAPSULATION_NONE,
                     sample_rates: vec![48_000, 192_000],
                 },
                 SinkAudioProfile {
@@ -649,6 +752,7 @@ mod tests {
                     sample_rates: vec![48_000, 96_000, 192_000],
                 },
             ],
+            descriptors: vec![],
         }
     }
 
@@ -698,7 +802,6 @@ mod tests {
         assert!(!verify_opened_iec_stream_device(AVR_EARC_ID, &[0]));
         assert!(verify_opened_iec_stream_device(AVR_EARC_ID, &[AVR_EARC_ID]));
 
-        // A sink snapshot without a valid positive device_id cannot authorize IEC 61937.
         let mut zero_id_avr = full_earc_avr_sink();
         zero_id_avr.device_id = 0;
         let probe = PassthroughProbe {
@@ -713,8 +816,37 @@ mod tests {
     }
 
     #[test]
-    fn live_same_id_sink_capability_change_revokes_iec61937_and_falls_back_to_pcm() {
-        // Stream was open on HDMI port ID 223 when connected to an E-AC-3 capable AVR.
+    fn live_same_id_capability_refresh_and_downgrade_triggers_pcm_fallback() {
+        // 1. Fresh check on healthy unchanged device ID -> Ok.
+        assert_eq!(
+            check_live_iec_stream(false, Some(LG_HDMI_ID), false, &[LG_HDMI_ID], 500_000_000, 100_000_000),
+            LiveIecCheck::Ok,
+        );
+        // 2. Once recheck interval elapses on the SAME unchanged device ID -> RefreshCapabilities
+        //    (must NOT bypass live capability refresh just because device_id is unchanged).
+        assert_eq!(
+            check_live_iec_stream(
+                false,
+                Some(LG_HDMI_ID),
+                false,
+                &[LG_HDMI_ID],
+                100_000_000 + IEC_LIVE_RECHECK_INTERVAL_NS,
+                100_000_000
+            ),
+            LiveIecCheck::RefreshCapabilities,
+        );
+        // 3. Unverified device_id 0 or disconnected stream -> immediate ReopenRequired.
+        assert!(matches!(
+            check_live_iec_stream(false, Some(0), false, &[LG_HDMI_ID], 200_000_000, 100_000_000),
+            LiveIecCheck::ReopenRequired(_)
+        ));
+        assert!(matches!(
+            check_live_iec_stream(false, Some(LG_HDMI_ID), true, &[LG_HDMI_ID], 200_000_000, 100_000_000),
+            LiveIecCheck::ReopenRequired(_)
+        ));
+
+        // 4. Live capability downgrade behind the SAME port ID 223 (AVR -> LG TV without E-AC-3,
+        //    even while MS12 still reports direct_codec_supported = true) revokes IEC 61937.
         let mut same_id_avr = full_earc_avr_sink();
         same_id_avr.device_id = LG_HDMI_ID;
         let initial_probe = PassthroughProbe {
@@ -735,10 +867,7 @@ mod tests {
             },
         );
 
-        // HDMI sink behind the SAME port ID 223 hot-swaps to an LG TV lacking E-AC-3
-        // (while MS12 still reports direct_codec_supported = true). Revalidation must
-        // re-check live capabilities and fall back to PCM instead of trusting the same ID.
-        let swapped_same_id_probe = PassthroughProbe {
+        let downgraded_same_id_probe = PassthroughProbe {
             direct_codec_supported: true,
             direct_iec61937_supported: true,
             route_devices: Some((
@@ -752,30 +881,17 @@ mod tests {
                 Iec61937Codec::Eac3,
                 48_000,
                 Some(LG_HDMI_ID),
-                &swapped_same_id_probe,
+                &downgraded_same_id_probe,
             ),
             IecReopenAction::FallbackToPcm(PassthroughDeclineReason::SinkLacksCodecEncoding),
-        );
-
-        // Existing stream reporting unverifiable device_id = 0 must NOT KeepExisting.
-        assert_eq!(
-            decide_iec61937_reopen(
-                AudioOutputMode::Auto,
-                Iec61937Codec::Eac3,
-                48_000,
-                Some(0),
-                &initial_probe,
-            ),
-            IecReopenAction::Reopen {
-                codec: Iec61937Codec::Eac3,
-                authorized_device_ids: vec![LG_HDMI_ID],
-            },
         );
     }
 
     #[test]
-    fn iec_container_profile_without_iec61937_encapsulation_is_rejected() {
-        for bad_encap in [ENCAPSULATION_NONE, ENCAPSULATION_PCM] {
+    fn raw_iec_container_profile_with_encapsulation_none_accepted_and_pcm_encap_rejected() {
+        // Real Android HALs report raw ENCODING_IEC61937 profiles with ENCAPSULATION_NONE
+        // or ENCAPSULATION_IEC61937; both must be accepted.
+        for valid_encap in [ENCAPSULATION_NONE, ENCAPSULATION_IEC61937] {
             let sink = OutputDeviceSnapshot {
                 device_id: 550,
                 device_type: DEVICE_TYPE_HDMI_EARC,
@@ -783,7 +899,7 @@ mod tests {
                 profiles: vec![
                     SinkAudioProfile {
                         format: ENCODING_IEC61937,
-                        encapsulation_type: bad_encap,
+                        encapsulation_type: valid_encap,
                         sample_rates: vec![48_000, 192_000],
                     },
                     SinkAudioProfile {
@@ -792,6 +908,7 @@ mod tests {
                         sample_rates: vec![48_000],
                     },
                 ],
+                descriptors: vec![],
             };
             let probe = PassthroughProbe {
                 direct_codec_supported: true,
@@ -805,22 +922,23 @@ mod tests {
                     48_000,
                     &probe
                 ),
-                PassthroughDecision::FallbackToPcm(
-                    PassthroughDeclineReason::SinkLacksIec61937Support
-                ),
-                "ENCODING_IEC61937 container profile with encapsulation_type={bad_encap} must be rejected"
+                PassthroughDecision::UseIec61937 {
+                    codec: Iec61937Codec::Eac3,
+                    authorized_device_ids: vec![550],
+                },
+                "ENCODING_IEC61937 profile with encapsulation_type={valid_encap} must be accepted"
             );
         }
 
-        // Control: identical sink with ENCAPSULATION_IEC61937 is accepted.
-        let valid_sink = OutputDeviceSnapshot {
+        // PCM-encapsulated IEC61937 profile must be rejected.
+        let pcm_encap_sink = OutputDeviceSnapshot {
             device_id: 550,
             device_type: DEVICE_TYPE_HDMI_EARC,
             encodings: vec![ENCODING_PCM_16BIT, ENCODING_IEC61937, ENCODING_E_AC3],
             profiles: vec![
                 SinkAudioProfile {
                     format: ENCODING_IEC61937,
-                    encapsulation_type: ENCAPSULATION_IEC61937,
+                    encapsulation_type: ENCAPSULATION_PCM,
                     sample_rates: vec![48_000, 192_000],
                 },
                 SinkAudioProfile {
@@ -829,31 +947,56 @@ mod tests {
                     sample_rates: vec![48_000],
                 },
             ],
+            descriptors: vec![],
         };
-        let valid_probe = PassthroughProbe {
+        let pcm_encap_probe = PassthroughProbe {
             direct_codec_supported: true,
             direct_iec61937_supported: true,
-            route_devices: Some((RouteQuerySource::ActiveRoute, vec![valid_sink])),
+            route_devices: Some((RouteQuerySource::ActiveRoute, vec![pcm_encap_sink])),
         };
         assert_eq!(
             decide_iec61937_passthrough(
                 AudioOutputMode::Auto,
                 Iec61937Codec::Eac3,
                 48_000,
-                &valid_probe
+                &pcm_encap_probe
             ),
-            PassthroughDecision::UseIec61937 {
-                codec: Iec61937Codec::Eac3,
-                authorized_device_ids: vec![550],
-            },
+            PassthroughDecision::FallbackToPcm(PassthroughDeclineReason::SinkLacksIec61937Support),
         );
     }
 
     #[test]
-    fn truehd_mat_only_sink_requires_verified_truehd_in_both_auto_and_passthrough() {
-        // Verified TrueHD-capable MAT-only sink (direct ENCODING_DOLBY_TRUEHD = true):
-        // accepted in both Auto and Passthrough.
-        let verified_probe = PassthroughProbe {
+    fn truehd_requires_downstream_sink_proof_not_generic_direct_playback_supported() {
+        // 1. MAT-only sink WITHOUT ENCODING_DOLBY_TRUEHD and WITHOUT CTA-861 Format Code 12 EDID SAD:
+        //    Even if AudioTrack.isDirectPlaybackSupported(ENCODING_DOLBY_TRUEHD) answers true
+        //    (e.g. mixport/MS12), downstream HDMI sink TrueHD is NOT proven -> MUST decline to PCM
+        //    in BOTH Auto and Passthrough!
+        let mut mat_without_truehd_proof = lg_tv_hdmi_sink_without_eac3();
+        mat_without_truehd_proof.descriptors.clear();
+        let unverified_probe = PassthroughProbe {
+            direct_codec_supported: true, // mixport claims true, NOT downstream sink proof!
+            direct_iec61937_supported: true,
+            route_devices: Some((
+                RouteQuerySource::ActiveRoute,
+                vec![mat_without_truehd_proof],
+            )),
+        };
+        for mode in [AudioOutputMode::Auto, AudioOutputMode::Passthrough] {
+            assert_eq!(
+                decide_iec61937_passthrough(
+                    mode,
+                    Iec61937Codec::TrueHd,
+                    48_000,
+                    &unverified_probe
+                ),
+                PassthroughDecision::FallbackToPcm(PassthroughDeclineReason::SinkLacksCodecEncoding),
+                "generic isDirectPlaybackSupported(TRUEHD)=true must NOT substitute for downstream sink TrueHD proof in {mode:?}"
+            );
+        }
+
+        // 2. MAT-only sink WITH downstream CTA-861 Format Code 12 EDID SAD at 48 kHz:
+        //    Accepted at 48 kHz, rejected at 96 kHz (where SAD rate bit is unset).
+        let edid_verified_probe = PassthroughProbe {
             direct_codec_supported: true,
             direct_iec61937_supported: true,
             route_devices: Some((
@@ -863,42 +1006,26 @@ mod tests {
         };
         for mode in [AudioOutputMode::Auto, AudioOutputMode::Passthrough] {
             assert_eq!(
-                decide_iec61937_passthrough(mode, Iec61937Codec::TrueHd, 48_000, &verified_probe),
+                decide_iec61937_passthrough(
+                    mode,
+                    Iec61937Codec::TrueHd,
+                    48_000,
+                    &edid_verified_probe
+                ),
                 PassthroughDecision::UseIec61937 {
                     codec: Iec61937Codec::TrueHd,
                     authorized_device_ids: vec![LG_HDMI_ID],
                 },
             );
         }
-
-        // PCM-only MAT sink (no ENCODING_DOLBY_TRUEHD in sink, and direct ENCODING_DOLBY_TRUEHD = false):
-        // MUST be rejected in BOTH Auto AND explicit Passthrough.
-        let mat_pcm_only_probe = PassthroughProbe {
-            direct_codec_supported: false,
-            direct_iec61937_supported: true,
-            route_devices: Some((
-                RouteQuerySource::ActiveRoute,
-                vec![lg_tv_hdmi_sink_without_eac3()],
-            )),
-        };
         assert_eq!(
             decide_iec61937_passthrough(
                 AudioOutputMode::Auto,
                 Iec61937Codec::TrueHd,
-                48_000,
-                &mat_pcm_only_probe
-            ),
-            PassthroughDecision::FallbackToPcm(PassthroughDeclineReason::DirectCodecUnsupported),
-        );
-        assert_eq!(
-            decide_iec61937_passthrough(
-                AudioOutputMode::Passthrough,
-                Iec61937Codec::TrueHd,
-                48_000,
-                &mat_pcm_only_probe
+                96_000,
+                &edid_verified_probe
             ),
             PassthroughDecision::FallbackToPcm(PassthroughDeclineReason::SinkLacksCodecEncoding),
-            "explicit Passthrough must not trust PCM-only MAT without verified TrueHD"
         );
     }
 
@@ -942,12 +1069,14 @@ mod tests {
                 device_type: DEVICE_TYPE_BLUETOOTH_A2DP,
                 encodings: vec![ENCODING_PCM_16BIT],
                 profiles: vec![],
+                descriptors: vec![],
             },
             OutputDeviceSnapshot {
                 device_id: SPEAKER_ID,
                 device_type: DEVICE_TYPE_BUILTIN_SPEAKER,
                 encodings: vec![ENCODING_PCM_16BIT],
                 profiles: vec![],
+                descriptors: vec![],
             },
         ] {
             let probe = PassthroughProbe {
@@ -993,6 +1122,7 @@ mod tests {
                             device_type: competing_type,
                             encodings: vec![ENCODING_PCM_16BIT],
                             profiles: vec![],
+                            descriptors: vec![],
                         },
                     ],
                 )),
@@ -1024,6 +1154,7 @@ mod tests {
                 ENCODING_DTS,
             ],
             profiles: vec![],
+            descriptors: vec![],
         };
         let probe = PassthroughProbe {
             direct_codec_supported: true,
@@ -1036,6 +1167,7 @@ mod tests {
                         device_type: DEVICE_TYPE_BUILTIN_SPEAKER,
                         encodings: vec![ENCODING_PCM_16BIT],
                         profiles: vec![],
+                        descriptors: vec![],
                     },
                     avr,
                 ],
@@ -1094,6 +1226,7 @@ mod tests {
                     sample_rates: vec![44_100],
                 },
             ],
+            descriptors: vec![],
         };
         let split_encap_probe = PassthroughProbe {
             direct_codec_supported: true,
@@ -1127,10 +1260,11 @@ mod tests {
                 },
                 SinkAudioProfile {
                     format: ENCODING_IEC61937,
-                    encapsulation_type: ENCAPSULATION_IEC61937,
+                    encapsulation_type: ENCAPSULATION_NONE,
                     sample_rates: vec![48_000],
                 },
             ],
+            descriptors: vec![],
         };
         let split_carrier_probe = PassthroughProbe {
             direct_codec_supported: true,
@@ -1150,7 +1284,6 @@ mod tests {
 
     #[test]
     fn auto_preserves_lossless_dts_hd_contract_while_allowing_native_dts_core() {
-        // 1. Pure native DTS Core packet: Auto probes verified DtsCore directly (not DtsHd).
         let native_core_pkt = make_dts_core_be_packet(1024);
         assert_eq!(dts_packet_has_hd_extension(&native_core_pkt), Some(false));
         assert_eq!(
@@ -1158,8 +1291,6 @@ mod tests {
             vec![Iec61937Codec::DtsCore],
         );
 
-        // 2. Lossless DTS-HD packet: per README.md, Auto MUST NOT drop DTS-HD to lossy DTS Core;
-        // if DTS-HD is unsupported, Auto returns only [DtsHd] so the engine decodes to lossless PCM.
         let mut dtshd_pkt = make_dts_core_be_packet(1024);
         dtshd_pkt.extend_from_slice(&DCA_SYNCWORD_SUBSTREAM_BYTES);
         dtshd_pkt.extend_from_slice(&[0u8; 64]);
@@ -1167,10 +1298,7 @@ mod tests {
         assert_eq!(
             iec61937_candidates("dts", &dtshd_pkt, AudioOutputMode::Auto),
             vec![Iec61937Codec::DtsHd { dtshd_rate: 768_000 }],
-            "Auto must never downgrade lossless DTS-HD to lossy DTS Core"
         );
-
-        // 3. Explicit Passthrough may still downgrade DTS-HD to verified DTS Core.
         assert_eq!(
             iec61937_candidates("dts", &dtshd_pkt, AudioOutputMode::Passthrough),
             vec![
@@ -1179,7 +1307,6 @@ mod tests {
             ],
         );
 
-        // 4. On a DTS-Core-only sink, native DTS Core passes in Auto while DTS-HD declines to PCM.
         let dts_core_only_sink = OutputDeviceSnapshot {
             device_id: 610,
             device_type: DEVICE_TYPE_LINE_DIGITAL,
@@ -1187,7 +1314,7 @@ mod tests {
             profiles: vec![
                 SinkAudioProfile {
                     format: ENCODING_IEC61937,
-                    encapsulation_type: ENCAPSULATION_IEC61937,
+                    encapsulation_type: ENCAPSULATION_NONE,
                     sample_rates: vec![48_000],
                 },
                 SinkAudioProfile {
@@ -1196,6 +1323,7 @@ mod tests {
                     sample_rates: vec![48_000],
                 },
             ],
+            descriptors: vec![],
         };
         let dtshd_probe = PassthroughProbe {
             direct_codec_supported: false,
@@ -1276,6 +1404,7 @@ mod tests {
                     device_type: DEVICE_TYPE_BLUETOOTH_A2DP,
                     encodings: vec![ENCODING_PCM_16BIT],
                     profiles: vec![],
+                    descriptors: vec![],
                 }],
             )),
         };
@@ -1317,6 +1446,7 @@ mod tests {
                 ENCODING_DTS_HD_MA,
             ],
             profiles: vec![],
+            descriptors: vec![],
         };
         let probe = PassthroughProbe {
             direct_codec_supported: true,
@@ -1412,7 +1542,6 @@ mod tests {
 
     #[test]
     fn explicit_passthrough_allows_verified_truehd_sink_when_direct_codec_probe_false() {
-        // Sink explicitly advertises ENCODING_DOLBY_TRUEHD (not MAT-only).
         let probe = PassthroughProbe {
             direct_codec_supported: false,
             direct_iec61937_supported: true,
@@ -1448,6 +1577,7 @@ mod tests {
                 encapsulation_type: ENCAPSULATION_IEC61937,
                 sample_rates: vec![48_000],
             }],
+            descriptors: vec![],
         };
         let probe = PassthroughProbe {
             direct_codec_supported: true,
@@ -1473,7 +1603,7 @@ mod tests {
             profiles: vec![
                 SinkAudioProfile {
                     format: ENCODING_IEC61937,
-                    encapsulation_type: ENCAPSULATION_IEC61937,
+                    encapsulation_type: ENCAPSULATION_NONE,
                     sample_rates: vec![],
                 },
                 SinkAudioProfile {
@@ -1482,6 +1612,7 @@ mod tests {
                     sample_rates: vec![48_000],
                 },
             ],
+            descriptors: vec![],
         };
         let probe = PassthroughProbe {
             direct_codec_supported: true,
