@@ -3,7 +3,7 @@
 //! All MediaCodec and software Surface operations occur on the owner thread.
 //! The frontend communicates through a bounded, short-lock mailbox.
 
-use super::backend::BackendShared;
+use super::backend::{BackendShared, BackendView};
 use super::surface::{SurfaceBinding, SurfaceBindingLease, SurfaceId};
 use super::vsync::{VsyncPacer, release_lead_ns};
 use crate::annexb::convert_packet_to_annex_b;
@@ -625,7 +625,7 @@ impl VideoMailbox {
         &self,
         accepted: &VideoRequest,
         epoch: u64,
-        backend: &BackendShared,
+        backend: &BackendView,
     ) -> bool {
         loop {
             let desired = {
@@ -680,7 +680,7 @@ impl VideoMailbox {
         producer: ProducerId,
         accepted: &VideoRequest,
         epoch: u64,
-        backend: &BackendShared,
+        backend: &BackendView,
     ) -> DecisionResult {
         loop {
             let desired = {
@@ -806,7 +806,7 @@ fn request_mode_key(target: &VideoTarget) -> u8 {
 }
 
 pub struct AndroidVideoSink {
-    backend: Arc<BackendShared>,
+    backend: BackendView,
     clock: Arc<dyn Clock>,
     mailbox: Arc<VideoMailbox>,
     owner_ticket: Option<OwnerTicket>,
@@ -818,6 +818,14 @@ pub struct AndroidVideoSink {
 
 impl AndroidVideoSink {
     pub fn new(backend: Arc<BackendShared>, clock: Arc<dyn Clock>, frame_rate_mode: FrameRateMode) -> Self {
+        Self::new_scoped(BackendView::shared_only(backend), clock, frame_rate_mode)
+    }
+
+    pub(crate) fn new_scoped(
+        backend: BackendView,
+        clock: Arc<dyn Clock>,
+        frame_rate_mode: FrameRateMode,
+    ) -> Self {
         Self {
             backend,
             clock,
@@ -1225,7 +1233,7 @@ fn try_drain_csd(codec: &MediaCodec, meta: &mut CodecMeta) -> Result<bool, Video
 }
 
 fn request_still_valid(
-    backend: &BackendShared,
+    backend: &BackendView,
     mailbox: &VideoMailbox,
     req: &VideoRequest,
     bound_surface: SurfaceId,
@@ -1254,7 +1262,7 @@ fn request_still_valid(
 
 fn run_codec_session(
     session: &mut CodecSession,
-    backend: &Arc<BackendShared>,
+    backend: &BackendView,
     mailbox: &Arc<VideoMailbox>,
     clock: &Arc<dyn Clock>,
     prefer_software: bool,
@@ -1969,7 +1977,7 @@ fn teardown_codec_resources(
 
 fn run_video_owner(
     mailbox: Arc<VideoMailbox>,
-    backend: Arc<BackendShared>,
+    backend: BackendView,
     clock: Arc<dyn Clock>,
     prefer_software: bool,
     frame_rate_mode: FrameRateMode,
@@ -2779,7 +2787,7 @@ fn pending_transition_error(request: &VideoRequest) -> Option<VideoError> {
 
 fn configure_and_start_codec(
     params: &CodecParameters,
-    backend: &BackendShared,
+    backend: &BackendView,
     window: &NativeWindow,
     request: &VideoRequest,
     surface_id: SurfaceId,

@@ -35,6 +35,15 @@ pub trait Backend: Send + Sync {
     fn suspend(&self) {}
     /// The app is back in front.
     fn resume(&self) {}
+    /// Returns a backend view scoped to a single [`crate::Player`] instance
+    /// when this backend is shared across playbacks.
+    ///
+    /// Process-wide backends (such as Android's `AndroidBackend`) override
+    /// this so per-player suspension state cannot outlive a closed player or
+    /// poison a subsequent player.
+    fn player_scope(&self) -> Option<Arc<dyn Backend>> {
+        None
+    }
 }
 
 /// Media time, shared by every sink of one playback.

@@ -31,6 +31,8 @@ pub mod source;
 #[forbid(unsafe_code)]
 pub mod subs;
 #[forbid(unsafe_code)]
+pub(crate) mod suspend_scope;
+#[forbid(unsafe_code)]
 mod webvtt;
 #[forbid(unsafe_code)]
 mod video_owner;
