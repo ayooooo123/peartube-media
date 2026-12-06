@@ -670,7 +670,7 @@ impl Player {
         options: PlayerOptions,
         on_event_arc: Arc<dyn Fn(Event) + Send + Sync>,
     ) -> Player {
-        // Temporary red control: omit `backend.player_scope()` to prove CI tests fail on pre-fix code.
+        let backend = backend.player_scope().unwrap_or(backend);
         // Playing is the intent unless `options.start_paused` requested a paused
         // open; the clock holds at the start (buffering) until the first
         // audio/video is ready.
