@@ -84,8 +84,13 @@ pub(crate) fn prepare_overlay_lease<Id: Copy + Eq, L, E>(
     release_lease: impl FnOnce(L),
     try_acquire: impl FnOnce() -> Result<L, E>,
 ) -> OverlayLeaseStep {
-    // Temporary red control: omit early `if suspended` check to prove CI catches lease contention.
-    let _ = suspended;
+    if suspended {
+        if let Some(lease) = active_lease.take() {
+            release_lease(lease);
+        }
+        *leased_id = None;
+        return OverlayLeaseStep::DropOverlay;
+    }
     let Some(surface_id) = current_surface_id else {
         if let Some(lease) = active_lease.take() {
             release_lease(lease);
