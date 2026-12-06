@@ -477,6 +477,41 @@ fn packet_end_secs(p: &Packet) -> Option<f64> {
     Some(p.time_base.seconds_of(end))
 }
 
+fn chapter_timestamp_to_duration(ts: oxideav_core::Timestamp) -> Option<Duration> {
+    if ts.base.num() <= 0 || ts.base.den() <= 0 {
+        return None;
+    }
+    if ts.value <= 0 {
+        return Some(Duration::ZERO);
+    }
+    let nanos = ts.checked_rescale(TimeBase::NANOS)?.value;
+    u64::try_from(nanos).ok().map(Duration::from_nanos)
+}
+
+fn chapters_from_demuxer(raw: &[oxideav_core::Chapter]) -> Vec<crate::cue::Chapter> {
+    let mut out = Vec::with_capacity(raw.len());
+    for ch in raw {
+        let Some(start) = chapter_timestamp_to_duration(ch.start) else {
+            continue;
+        };
+        let end = chapter_timestamp_to_duration(ch.end).filter(|&end| end > start);
+        let title = ch
+            .title
+            .as_deref()
+            .map(|t| t.trim_matches(|c: char| c == '\0' || c.is_whitespace()))
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
+        out.push(crate::cue::Chapter {
+            title,
+            performer: None,
+            start,
+            end,
+        });
+    }
+    out.sort_by_key(|c| c.start);
+    out
+}
+
 struct SharedState {
     state: Mutex<State>,
     stopped: Arc<AtomicBool>,
@@ -1132,6 +1167,9 @@ fn run_player_pipeline(
                     break;
                 }
             }
+        }
+        if initial_chapters.is_empty() {
+            initial_chapters = chapters_from_demuxer(demuxer.chapters());
         }
         crate::cue::finalize_chapter_ends(&mut initial_chapters, duration);
         let mut st = shared.state.lock();
@@ -5722,5 +5760,72 @@ mod smoothness_tests {
         assert!(!finished, "wait_heard must exit early when audio recovery seek fires");
         assert_eq!(shared.seek_gen.load(Ordering::SeqCst), 1);
         assert_eq!(shared.seek_target.lock().unwrap().target, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn chapters_from_demuxer_converts_sorts_and_sanitizes() {
+        use oxideav_core::{Chapter as CoreChapter, Timestamp};
+
+        let tb_ms = TimeBase::new(1, 1_000);
+        let tb_90k = TimeBase::new(1, 90_000);
+        let raw = vec![
+            CoreChapter {
+                id: 2,
+                start: Timestamp::new(90_000 * 3, tb_90k),
+                // end == start signals no explicit end time (e.g. marker-only containers).
+                end: Timestamp::new(90_000 * 3, tb_90k),
+                title: Some("  Outro\0 ".into()),
+                language: Some("en".into()),
+            },
+            CoreChapter {
+                id: 1,
+                start: Timestamp::new(-500, tb_ms),
+                end: Timestamp::new(1_500, tb_ms),
+                title: Some("Intro".into()),
+                language: None,
+            },
+            CoreChapter {
+                id: 3,
+                start: Timestamp::new(1_500, tb_ms),
+                end: Timestamp::new(1_000, tb_ms), // corrupt end < start -> None
+                title: Some("  \0 ".into()),       // whitespace/NUL-only -> None
+                language: None,
+            },
+            CoreChapter {
+                id: 4,
+                start: Timestamp::new(500, TimeBase::new(1, 0)), // invalid base -> skipped
+                end: Timestamp::new(1_000, TimeBase::new(1, 0)),
+                title: Some("Bad".into()),
+                language: None,
+            },
+        ];
+
+        let mut chapters = chapters_from_demuxer(&raw);
+        crate::cue::finalize_chapter_ends(&mut chapters, Some(Duration::from_secs(5)));
+
+        assert_eq!(
+            chapters,
+            vec![
+                crate::cue::Chapter {
+                    title: Some("Intro".into()),
+                    performer: None,
+                    start: Duration::ZERO,
+                    end: Some(Duration::from_millis(1_500)),
+                },
+                crate::cue::Chapter {
+                    title: None,
+                    performer: None,
+                    start: Duration::from_millis(1_500),
+                    end: Some(Duration::from_secs(3)),
+                },
+                crate::cue::Chapter {
+                    title: Some("Outro".into()),
+                    performer: None,
+                    start: Duration::from_secs(3),
+                    end: Some(Duration::from_secs(5)),
+                },
+            ]
+        );
+        assert!(chapters_from_demuxer(&[]).is_empty());
     }
 }
