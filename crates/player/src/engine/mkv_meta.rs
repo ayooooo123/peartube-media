@@ -18,7 +18,7 @@ use oxideav_core::{
     MatrixCoefficients, Packet, PacketMetadata, ReadSeek, Result, StreamInfo,
     TransferCharacteristics,
 };
-use oxideav_mkv::demux::{MasteringMetadata, MkvDemuxer, VideoColour};
+use oxideav_mkv::demux::{MasteringMetadata, MkvDemuxer, SeekPrecision, VideoColour};
 
 use crate::cue::{Chapter, finalize_chapter_ends};
 
@@ -286,7 +286,12 @@ pub fn open_mkv_enriched(
     input: Box<dyn ReadSeek>,
     codecs: &dyn CodecResolver,
 ) -> Result<(Box<dyn Demuxer>, Vec<Chapter>)> {
-    let inner = oxideav_mkv::demux::open_typed(input, codecs)?;
+    let mut inner = oxideav_mkv::demux::open_typed(input, codecs)?;
+    // Use index-level seeks rather than `SeekPrecision::KeyFrame`'s per-block
+    // forward scan: `engine::do_seek` already runs `enter_video` and
+    // `present_from` to land cleanly on a decodable random-access frame without
+    // issuing positioned seeks over every block payload on HTTP/HTTPS streams.
+    inner.set_seek_precision(SeekPrecision::Index);
     let mut streams = inner.streams().to_vec();
     let mut t35_add_ids = vec![None; streams.len()];
 
@@ -512,5 +517,134 @@ mod tests {
         assert_eq!(parsed_clli, vec![0x03, 0xE8, 0x01, 0x90]);
         let parsed_mdcv = hex_decode(vstream.params.options.get(OPT_CONTAINER_MDCV).unwrap()).unwrap();
         assert_eq!(parsed_mdcv.len(), 24);
+    }
+
+    #[test]
+    fn open_mkv_enriched_uses_index_seek_precision_without_per_block_scan() {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingReadSeek {
+            inner: Cursor<Vec<u8>>,
+            seeks: Arc<AtomicUsize>,
+        }
+
+        impl Read for CountingReadSeek {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.inner.read(buf)
+            }
+        }
+
+        impl Seek for CountingReadSeek {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                if !matches!(pos, SeekFrom::Current(0)) {
+                    self.seeks.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.seek(pos)
+            }
+        }
+
+        let ebml_hdr = elem(
+            0x1A45_DFA3,
+            &[
+                elem_uint(0x4286, 1),
+                elem_uint(0x42F7, 1),
+                elem_uint(0x42F2, 4),
+                elem_uint(0x42F3, 8),
+                elem(0x4282, b"matroska"),
+                elem_uint(0x4287, 4),
+                elem_uint(0x4285, 2),
+            ]
+            .concat(),
+        );
+        let info = elem(
+            0x1549_A966,
+            &[elem_uint(0x2AD7B1, 1_000_000), elem_f64(0x4489, 10_000.0)].concat(),
+        );
+        let track_entry = elem(
+            0xAE,
+            &[
+                elem_uint(0xD7, 1),
+                elem_uint(0x73C5, 1),
+                elem_uint(0x83, 1),
+                elem(0x86, b"V_MPEGH/ISO/HEVC"),
+                elem(
+                    0xE0,
+                    &[elem_uint(0xB0, 3840), elem_uint(0xBA, 2160)].concat(),
+                ),
+            ]
+            .concat(),
+        );
+        let tracks = elem(0x1654_AE6B, &track_entry);
+
+        // Each frame payload is 128 KiB (exceeding BufInput's 64 KiB window) so
+        // `SeekPrecision::KeyFrame`'s forward scan would issue a positioned seek
+        // per block plus a backward seek to the refined keyframe.
+        let make_block = |rel_ms: i16, keyframe: bool| {
+            let mut body = Vec::with_capacity(4 + 128 * 1024);
+            body.push(0x81); // track 1
+            body.extend_from_slice(&rel_ms.to_be_bytes());
+            body.push(if keyframe { 0x80 } else { 0x00 });
+            body.resize(4 + 128 * 1024, if keyframe { 0xAA } else { 0x55 });
+            elem(0xA3, &body)
+        };
+        let cluster = elem(
+            0x1F43_B675,
+            &[
+                elem_uint(0xE7, 0),
+                make_block(0, true),
+                make_block(1000, false),
+                make_block(2000, false),
+                make_block(3000, true),
+                make_block(4000, false),
+            ]
+            .concat(),
+        );
+
+        let build_cues = |cluster_rel: u32| {
+            let tp = elem(
+                0xB7,
+                &[elem_uint(0xF7, 1), elem(0xF1, &cluster_rel.to_be_bytes())].concat(),
+            );
+            let cp = elem(0xBB, &[elem_uint(0xB3, 0), tp].concat());
+            elem(0x1C53_BB6B, &cp)
+        };
+        let cues_len = build_cues(0).len();
+        let cluster_rel = (info.len() + tracks.len() + cues_len) as u32;
+        let cues = build_cues(cluster_rel);
+        assert_eq!(cues.len(), cues_len);
+
+        let segment = elem(0x1853_8067, &[info, tracks, cues, cluster].concat());
+        let mkv_bytes = [ebml_hdr, segment].concat();
+
+        let seeks = Arc::new(AtomicUsize::new(0));
+        let input = CountingReadSeek {
+            inner: Cursor::new(mkv_bytes),
+            seeks: Arc::clone(&seeks),
+        };
+        let mut ctx = RuntimeContext::new();
+        oxideav_h265::__oxideav_entry(&mut ctx);
+        let (mut dmx, _) =
+            open_mkv_enriched(Box::new(input), &ctx.codecs).expect("open enriched");
+
+        // Advance past the first packet, then reset the seek counter before seeking.
+        let _ = dmx.next_packet().expect("initial packet");
+        seeks.store(0, Ordering::SeqCst);
+
+        let landed = dmx.seek_to(0, 3500).expect("seek to 3500 ms");
+        let pkt = dmx.next_packet().expect("packet after seek");
+
+        assert_eq!(
+            landed, 0,
+            "SeekPrecision::Index should land on CueTime 0 without scanning forward"
+        );
+        assert_eq!(pkt.pts, Some(0));
+        assert!(pkt.flags.keyframe);
+        assert!(
+            seeks.load(Ordering::SeqCst) <= 1,
+            "index-precision seek must not issue per-block seeks across large frames (got {})",
+            seeks.load(Ordering::SeqCst)
+        );
     }
 }

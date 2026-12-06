@@ -2,7 +2,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
@@ -12,6 +12,19 @@ const CHUNK_SIZE: usize = 512 * 1024; // 512 KiB per read (matches Hyperblobs bl
 /// full: resume reading as soon as the consumer advances by 1 MiB instead of
 /// idling until `keep + CHUNK_SIZE` (8.5 MiB, ~34 s at 2 Mbps) is consumed.
 const REFILL_HYSTERESIS: usize = 1024 * 1024; // 1 MiB (2 chunks)
+/// Maximum forward distance past `head_pos` that `ReadAheadSource::seek` will
+/// wait to drain on the active read-ahead stream instead of wiping the ring and
+/// tearing down/re-handshaking the underlying HTTP/HTTPS connection.
+const FORWARD_DRAIN_MAX: u64 = 2 * 1024 * 1024; // 2 MiB
+/// Maximum idle time without forward `head_pos` progress during a forward-drain
+/// seek before falling back to an explicit underlying `seek()`.
+const FORWARD_DRAIN_IDLE_TIMEOUT: Duration = Duration::from_millis(250);
+/// Hard cap on total time spent draining forward before falling back to an
+/// explicit underlying `seek()`.
+const FORWARD_DRAIN_TOTAL_TIMEOUT: Duration = Duration::from_millis(750);
+/// Longest forward seek `oxideav-http` drains on its live response body before
+/// tearing down the TCP/TLS connection for a fresh `Range` GET.
+const HTTP_SEEK_DRAIN_MAX: u64 = 2 * 1024 * 1024; // 2 MiB
 /// TCP/TLS connect timeout for HTTP sources so dead hosts fail fast instead of
 /// blocking `open_source` or reconnects indefinitely.
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -109,6 +122,12 @@ struct RingState {
     fatal_error: Option<String>,
     seek_req: Option<SeekFrom>,
     seek_res: Option<std::io::Result<u64>>,
+    /// Consumer is waiting for the active stream to read forward to this offset
+    /// without resetting the ring or re-seeking the underlying reader.
+    forward_target: Option<u64>,
+    /// Incremented whenever the worker encounters a read error so a waiting
+    /// forward-drain seek immediately falls back to an explicit seek.
+    read_error_gen: u64,
     suspended: bool,
     stop: bool,
     /// `false` for unbounded/live HTTP streams: in-ring rewinds still succeed
@@ -189,6 +208,7 @@ impl SourceMonitor {
         let mut state = self.shared.state.lock();
         state.suspended = true;
         self.shared.worker_cv.notify_all();
+        self.shared.consumer_cv.notify_all();
     }
 
     pub fn resume(&self) {
@@ -251,6 +271,8 @@ impl ReadAheadSource {
                 fatal_error: None,
                 seek_req: None,
                 seek_res: None,
+                forward_target: None,
+                read_error_gen: 0,
                 suspended: false,
                 stop: false,
                 seekable,
@@ -403,6 +425,66 @@ impl Seek for ReadAheadSource {
             ));
         }
 
+        // For a modest forward jump ahead of `head_pos` that still fits inside
+        // the ring without evicting past `cur_pos`, wait briefly for the active
+        // read-ahead stream to deliver those bytes rather than resetting the
+        // ring and forcing a fresh HTTP/TLS reconnect.
+        if let Some(target_pos) = target
+            && target_pos > state.head_pos
+            && target_pos - state.head_pos <= FORWARD_DRAIN_MAX
+            && target_pos.saturating_sub(state.tail_pos) <= state.capacity as u64
+            && !state.eof
+            && !state.suspended
+            && state.fatal_error.is_none()
+        {
+            state.forward_target = Some(target_pos);
+            self.shared.worker_cv.notify_one();
+            let start = Instant::now();
+            let mut last_progress = start;
+            let mut last_head = state.head_pos;
+            let err_gen = state.read_error_gen;
+            let drained = loop {
+                if state.stop {
+                    break false;
+                }
+                if target_pos >= state.tail_pos && target_pos <= state.head_pos {
+                    state.cur_pos = target_pos;
+                    break true;
+                }
+                if state.eof
+                    || state.suspended
+                    || state.fatal_error.is_some()
+                    || state.read_error_gen != err_gen
+                {
+                    break false;
+                }
+                if state.head_pos > last_head {
+                    last_head = state.head_pos;
+                    last_progress = Instant::now();
+                }
+                let now = Instant::now();
+                let deadline = (last_progress + FORWARD_DRAIN_IDLE_TIMEOUT)
+                    .min(start + FORWARD_DRAIN_TOTAL_TIMEOUT);
+                if now >= deadline {
+                    break false;
+                }
+                if !state.starved {
+                    self.shared.set_starved(&mut state, true);
+                    continue;
+                }
+                self.shared.consumer_cv.wait_until(&mut state, deadline);
+            };
+            state.forward_target = None;
+            self.shared.set_starved(&mut state, false);
+            if drained {
+                self.shared.worker_cv.notify_one();
+                return Ok(target_pos);
+            }
+            if state.stop {
+                return Err(stopped_error());
+            }
+        }
+
         // Relative seeks use the consumer cursor, not the worker's read-ahead
         // cursor. Only end-relative seeks depend on the underlying source.
         state.seek_req = Some(target.map(SeekFrom::Start).unwrap_or(pos));
@@ -492,7 +574,13 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
         let max_ahead = (state.capacity as u64).saturating_sub(keep);
         let refill = (REFILL_HYSTERESIS as u64).min(max_ahead);
         let ahead = state.head_pos.saturating_sub(state.cur_pos);
-        if ahead >= max_ahead {
+        let forward_need = state
+            .forward_target
+            .and_then(|t| t.checked_sub(state.head_pos))
+            .unwrap_or(0);
+        if forward_need > 0 {
+            refilling = true;
+        } else if ahead >= max_ahead {
             refilling = false;
         } else if !refilling && max_ahead.saturating_sub(ahead) >= refill {
             refilling = true;
@@ -512,7 +600,7 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
             continue;
         }
 
-        let ahead_room = (max_ahead - ahead) as usize;
+        let ahead_room = (max_ahead.saturating_sub(ahead) as usize).max(forward_need as usize);
         let write_room = (state.capacity - buffered).min(ahead_room);
         let read_amount = temp_buf.len().min(write_room);
         let ring_write_offset = ((state.ring_start as u64 + (state.head_pos - state.tail_pos))
@@ -549,6 +637,8 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
                 shared.consumer_cv.notify_all();
             }
             Err(e) => {
+                state.read_error_gen = state.read_error_gen.wrapping_add(1);
+                shared.consumer_cv.notify_all();
                 let is_suspended = state.suspended;
                 if failure_start.is_none() {
                     failure_start = Some(std::time::Instant::now());
@@ -907,17 +997,26 @@ fn should_try_streaming_http_fallback(url: &str, err: &oxideav_core::error::Erro
         || msg.contains("Accept-Ranges")
 }
 
+fn http_source_config() -> oxideav_http::HttpConfig {
+    oxideav_http::HttpConfig::builder()
+        .range_probe(true)
+        .seek_drain_max(HTTP_SEEK_DRAIN_MAX)
+        // `ReadAheadSource::worker_loop` owns reconnect backoff and checks
+        // `seek_req` between attempts; disabling inner retries avoids stalling
+        // a pending seek for 10-30 s behind old-offset retries.
+        .read_retries(0)
+        .timeout_connect(Some(HTTP_CONNECT_TIMEOUT))
+        .timeout_send_request(Some(HTTP_HEADER_TIMEOUT))
+        .timeout_recv_response(Some(HTTP_HEADER_TIMEOUT))
+        .timeout_per_read(Some(HTTP_PER_READ_TIMEOUT))
+        .build()
+}
+
 /// Opens a URL (http, https with the `https` feature, or file) with
 /// read-ahead ring buffering.
 pub fn open_source(url: &str) -> std::io::Result<ReadAheadSource> {
     if url.starts_with("http://") || url.starts_with("https://") {
-        let cfg = oxideav_http::HttpConfig::builder()
-            .range_probe(true)
-            .timeout_connect(Some(HTTP_CONNECT_TIMEOUT))
-            .timeout_send_request(Some(HTTP_HEADER_TIMEOUT))
-            .timeout_recv_response(Some(HTTP_HEADER_TIMEOUT))
-            .timeout_per_read(Some(HTTP_PER_READ_TIMEOUT))
-            .build();
+        let cfg = http_source_config();
         match oxideav_http::HttpSource::open_with_config(url, &cfg) {
             Ok(http) => Ok(ReadAheadSource::new(Box::new(http))),
             Err(e) if should_try_streaming_http_fallback(url, &e) => {
@@ -1408,5 +1507,297 @@ mod tests {
             src.state.lock().2,
             "worker thread must have exited and been joined before Drop returned"
         );
+    }
+
+    #[test]
+    fn http_source_config_uses_large_drain_window_and_zero_inner_retries() {
+        let cfg = http_source_config();
+        assert!(cfg.range_probe());
+        assert_eq!(cfg.seek_drain_max(), 2 * 1024 * 1024);
+        assert_eq!(cfg.read_retries(), 0);
+        assert_eq!(cfg.timeout_connect(), Some(HTTP_CONNECT_TIMEOUT));
+        assert_eq!(cfg.timeout_send_request(), Some(HTTP_HEADER_TIMEOUT));
+        assert_eq!(cfg.timeout_recv_response(), Some(HTTP_HEADER_TIMEOUT));
+        assert_eq!(cfg.timeout_per_read(), Some(HTTP_PER_READ_TIMEOUT));
+    }
+
+    #[test]
+    fn modest_forward_seek_drains_active_stream_without_reseeking() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct GatedChunkReader {
+            bytes: Cursor<Vec<u8>>,
+            reads: usize,
+            entered: Option<mpsc::Sender<()>>,
+            release: Option<mpsc::Receiver<()>>,
+            seeks: Arc<AtomicUsize>,
+        }
+
+        impl Read for GatedChunkReader {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                if self.reads == 2 {
+                    if let Some(tx) = self.entered.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release.take() {
+                        rx.recv_timeout(Duration::from_secs(5))
+                            .map_err(std::io::Error::other)?;
+                    }
+                }
+                let take = out.len().min(16 * 1024);
+                self.bytes.read(&mut out[..take])
+            }
+        }
+
+        impl Seek for GatedChunkReader {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.seeks.fetch_add(1, Ordering::SeqCst);
+                self.bytes.seek(pos)
+            }
+        }
+
+        let total = 4 * 1024 * 1024;
+        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let seeks = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut source = ReadAheadSource::new(Box::new(GatedChunkReader {
+            bytes: Cursor::new(payload.clone()),
+            reads: 0,
+            entered: Some(entered_tx),
+            release: Some(release_rx),
+            seeks: Arc::clone(&seeks),
+        }));
+        let shared = Arc::clone(&source.shared);
+
+        // Read 1 byte after the initial 16 KiB TLS-record-sized chunk arrives.
+        let mut first = [0u8; 1];
+        source.read_exact(&mut first).unwrap();
+        assert_eq!(first[0], payload[0]);
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let target: u64 = 512 * 1024;
+        let seeker = std::thread::spawn(move || {
+            let pos = source.seek(SeekFrom::Start(target)).unwrap();
+            let mut got = [0u8; 16];
+            source.read_exact(&mut got).unwrap();
+            // Tail was preserved during forward drain, so rewinding to 0 stays in RAM.
+            let back = source.seek(SeekFrom::Start(0)).unwrap();
+            (pos, got, back)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        {
+            let mut st = shared.state.lock();
+            while st.forward_target != Some(target) {
+                assert!(Instant::now() < deadline, "forward_target was not set");
+                shared.worker_cv.wait_until(&mut st, deadline);
+            }
+        }
+        // Release the active stream so it delivers up to `target` without seeking.
+        release_tx.send(()).unwrap();
+
+        let (pos, got, back) = seeker.join().unwrap();
+        assert_eq!(pos, target);
+        assert_eq!(&got, &payload[target as usize..target as usize + 16]);
+        assert_eq!(back, 0);
+        assert_eq!(
+            seeks.load(Ordering::SeqCst),
+            0,
+            "modest forward seek must drain on the active stream without calling underlying seek()"
+        );
+    }
+
+    #[test]
+    fn large_forward_and_backward_out_of_ring_seeks_reseek_underlying_reader() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingCursor {
+            bytes: Cursor<Vec<u8>>,
+            seeks: Arc<AtomicUsize>,
+        }
+
+        impl Read for CountingCursor {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let take = out.len().min(64 * 1024);
+                self.bytes.read(&mut out[..take])
+            }
+        }
+
+        impl Seek for CountingCursor {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.seeks.fetch_add(1, Ordering::SeqCst);
+                self.bytes.seek(pos)
+            }
+        }
+
+        // Large enough to exceed FORWARD_DRAIN_MAX (2 MiB) plus initial read-ahead.
+        let total = RING_CAPACITY + (FORWARD_DRAIN_MAX as usize) + 512 * 1024;
+        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let seeks = Arc::new(AtomicUsize::new(0));
+        let mut source = ReadAheadSource::new(Box::new(CountingCursor {
+            bytes: Cursor::new(payload.clone()),
+            seeks: Arc::clone(&seeks),
+        }));
+
+        let far_target = (total - 64 * 1024) as u64;
+        assert_eq!(
+            source.seek(SeekFrom::Start(far_target)).unwrap(),
+            far_target
+        );
+        assert!(
+            seeks.load(Ordering::SeqCst) >= 1,
+            "large forward seek beyond FORWARD_DRAIN_MAX must issue an underlying seek"
+        );
+        let mut got = [0u8; 8];
+        source.read_exact(&mut got).unwrap();
+        assert_eq!(&got, &payload[far_target as usize..far_target as usize + 8]);
+
+        let before_back = seeks.load(Ordering::SeqCst);
+        assert_eq!(source.seek(SeekFrom::Start(128)).unwrap(), 128);
+        assert!(
+            seeks.load(Ordering::SeqCst) > before_back,
+            "backward seek behind tail_pos must issue an underlying seek"
+        );
+        source.read_exact(&mut got).unwrap();
+        assert_eq!(&got, &payload[128..136]);
+    }
+
+    #[test]
+    fn forward_drain_exits_promptly_on_stop_and_eof() {
+        // Case 1: stop() unblocks a pending forward-drain seek immediately.
+        {
+            struct BlockedReader {
+                reads: usize,
+                entered: Option<mpsc::Sender<()>>,
+                release: mpsc::Receiver<()>,
+            }
+            impl Read for BlockedReader {
+                fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                    self.reads += 1;
+                    if self.reads == 1 {
+                        let n = out.len().min(16);
+                        out[..n].fill(1);
+                        return Ok(n);
+                    }
+                    if let Some(tx) = self.entered.take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = self.release.recv_timeout(Duration::from_secs(5));
+                    Ok(0)
+                }
+            }
+            impl Seek for BlockedReader {
+                fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                    match pos {
+                        SeekFrom::Start(n) => Ok(n),
+                        _ => Ok(0),
+                    }
+                }
+            }
+
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let mut source = ReadAheadSource::new(Box::new(BlockedReader {
+                reads: 0,
+                entered: Some(entered_tx),
+                release: release_rx,
+            }));
+            let monitor = source.monitor();
+            let shared = Arc::clone(&source.shared);
+            let mut b = [0u8; 1];
+            source.read_exact(&mut b).unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let seeker = std::thread::spawn(move || source.seek(SeekFrom::Start(256 * 1024)));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            {
+                let mut st = shared.state.lock();
+                while st.forward_target != Some(256 * 1024) {
+                    assert!(Instant::now() < deadline, "forward_target was not set");
+                    shared.worker_cv.wait_until(&mut st, deadline);
+                }
+            }
+            let t0 = Instant::now();
+            monitor.stop();
+            let res = seeker.join().unwrap();
+            assert!(res.is_err(), "stopped forward-drain seek must return Err");
+            assert!(
+                t0.elapsed() < Duration::from_millis(200),
+                "stop() must wake forward-drain seek immediately"
+            );
+            let _ = release_tx.send(());
+        }
+
+        // Case 2: reaching EOF during forward drain falls back cleanly without hanging.
+        {
+            struct BoundedEofReader {
+                bytes: Cursor<Vec<u8>>,
+                reads: usize,
+                entered: Option<mpsc::Sender<()>>,
+                release: Option<mpsc::Receiver<()>>,
+            }
+            impl Read for BoundedEofReader {
+                fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                    self.reads += 1;
+                    if self.reads == 2 {
+                        if let Some(tx) = self.entered.take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = self.release.take() {
+                            let _ = rx.recv_timeout(Duration::from_secs(5));
+                        }
+                    }
+                    let n = out.len().min(16 * 1024);
+                    self.bytes.read(&mut out[..n])
+                }
+            }
+            impl Seek for BoundedEofReader {
+                fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                    let len = self.bytes.get_ref().len() as u64;
+                    if let SeekFrom::Start(n) = pos
+                        && n > len
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "seek past end",
+                        ));
+                    }
+                    self.bytes.seek(pos)
+                }
+            }
+
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let mut source = ReadAheadSource::new(Box::new(BoundedEofReader {
+                bytes: Cursor::new(vec![7u8; 64 * 1024]),
+                reads: 0,
+                entered: Some(entered_tx),
+                release: Some(release_rx),
+            }));
+            let shared = Arc::clone(&source.shared);
+            let mut b = [0u8; 1];
+            source.read_exact(&mut b).unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let seeker = std::thread::spawn(move || source.seek(SeekFrom::Start(256 * 1024)));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            {
+                let mut st = shared.state.lock();
+                while st.forward_target != Some(256 * 1024) {
+                    assert!(Instant::now() < deadline, "forward_target was not set");
+                    shared.worker_cv.wait_until(&mut st, deadline);
+                }
+            }
+            let t0 = Instant::now();
+            release_tx.send(()).unwrap();
+            let err = seeker.join().unwrap().unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(
+                t0.elapsed() < FORWARD_DRAIN_IDLE_TIMEOUT,
+                "EOF must exit forward drain immediately instead of waiting for timeout"
+            );
+        }
     }
 }
