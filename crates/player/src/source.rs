@@ -34,6 +34,9 @@ const HTTP_PER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const LIVE_HTTP_PER_READ_TIMEOUT: Duration = Duration::from_secs(20);
 /// Timeout for sending HTTP request headers and receiving response headers.
 const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Cumulative retry window across transient read/realign failures before
+/// surfacing a fatal error and parking the worker until a new user seek or stop.
+const READ_RETRY_BUDGET: Duration = Duration::from_secs(30);
 
 pub trait ReadSeekSend: Read + Seek + Send + 'static {}
 impl<T: Read + Seek + Send + 'static> ReadSeekSend for T {}
@@ -234,7 +237,12 @@ pub struct ReadAheadSource {
 
 impl ReadAheadSource {
     pub fn new(reader: Box<dyn ReadSeekSend>) -> Self {
-        Self::new_inner(reader, true, None, false)
+        Self::new_inner(reader, true, None, false, READ_RETRY_BUDGET)
+    }
+
+    #[cfg(test)]
+    fn with_retry_budget(reader: Box<dyn ReadSeekSend>, retry_budget: Duration) -> Self {
+        Self::new_inner(reader, true, None, false, retry_budget)
     }
 
     /// Wraps a host-provided [`ByteSource`] with read-ahead buffering and wires
@@ -244,11 +252,11 @@ impl ReadAheadSource {
         let cancel_target = Arc::clone(&source);
         let on_stop: StopHook = Arc::new(move || cancel_target.cancel());
         let reader: Box<dyn ReadSeekSend> = Box::new(ByteSourceReader { source, pos: 0 });
-        Self::new_inner(reader, seekable, Some(on_stop), true)
+        Self::new_inner(reader, seekable, Some(on_stop), true, READ_RETRY_BUDGET)
     }
 
     fn new_live(reader: Box<dyn ReadSeekSend>, on_stop: StopHook) -> Self {
-        Self::new_inner(reader, false, Some(on_stop), false)
+        Self::new_inner(reader, false, Some(on_stop), false, READ_RETRY_BUDGET)
     }
 
     fn new_inner(
@@ -256,6 +264,7 @@ impl ReadAheadSource {
         seekable: bool,
         on_stop: Option<StopHook>,
         join_on_stop: bool,
+        retry_budget: Duration,
     ) -> Self {
         let shared = Arc::new(SharedRing {
             state: Mutex::new(RingState {
@@ -290,7 +299,7 @@ impl ReadAheadSource {
             .spawn(move || {
                 #[cfg(target_os = "macos")]
                 crate::clock::pin_ecore();
-                worker_loop(reader, shared_clone);
+                worker_loop(reader, shared_clone, retry_budget);
             })
             .expect("failed to spawn source read-ahead thread");
 
@@ -524,7 +533,11 @@ impl Seek for ReadAheadSource {
     }
 }
 
-fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
+fn worker_loop(
+    mut reader: Box<dyn ReadSeekSend>,
+    shared: Arc<SharedRing>,
+    retry_budget: Duration,
+) {
     let mut failure_start: Option<std::time::Instant> = None;
     let mut backoff = Duration::from_millis(50);
     let mut temp_buf = vec![0u8; CHUNK_SIZE];
@@ -586,6 +599,13 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
             continue;
         }
 
+        if state.fatal_error.is_some() {
+            // Fatal error stands until a new user seek or stop; park cleanly
+            // instead of spinning on failing reads or realigns.
+            shared.worker_cv.wait(&mut state);
+            continue;
+        }
+
         // Keep 1/8 of the ring (~8 MiB) warm behind the consumer's tongue so
         // Cluster CRC probes and MP4 chunk interleaves never fall off the tail,
         // and reserve that 1/8 ahead-cap (`max_ahead = capacity - keep`) so the
@@ -641,9 +661,11 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
             }
             let err_msg = match realign_res {
                 Ok(pos) if pos == resume_pos => {
+                    // Do not reset `failure_start` or `backoff` here:
+                    // `HttpSource::seek` only updates the offset without
+                    // delivering bytes, so retry budget resets only once
+                    // bytes arrive or a new user seek succeeds.
                     needs_realign = false;
-                    failure_start = None;
-                    backoff = Duration::from_millis(50);
                     None
                 }
                 Ok(other_pos) => Some(format!(
@@ -658,7 +680,7 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
                 if failure_start.is_none() {
                     failure_start = Some(std::time::Instant::now());
                 }
-                if !is_suspended && failure_start.unwrap().elapsed() > Duration::from_secs(30) {
+                if !is_suspended && failure_start.unwrap().elapsed() >= retry_budget {
                     state.fatal_error = Some(msg);
                     shared.consumer_cv.notify_all();
                 } else {
@@ -685,6 +707,7 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
             Ok(0) => {
                 state.eof = true;
                 failure_start = None;
+                backoff = Duration::from_millis(50);
                 shared.consumer_cv.notify_all();
             }
             Ok(n) => {
@@ -711,7 +734,7 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
                     failure_start = Some(std::time::Instant::now());
                 }
                 let elapsed = failure_start.unwrap().elapsed();
-                if !is_suspended && elapsed > Duration::from_secs(30) {
+                if !is_suspended && elapsed >= retry_budget {
                     state.fatal_error = Some(e.to_string());
                     shared.consumer_cv.notify_all();
                 } else {
@@ -2281,6 +2304,180 @@ mod tests {
         assert!(
             realigns.len() >= 2 && realigns.iter().all(|&off| off == initial_cap as u64),
             "expected worker to retry realignment seek at head_pos=64 KiB, got {realigns:?}"
+        );
+    }
+
+    #[test]
+    fn persistent_read_and_realign_errors_exhaust_retry_budget_once_and_park() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // Case 1: Realignment `seek()` succeeds immediately (like
+        // `HttpSource::seek` setting `self.pos`), while `read()` fails
+        // persistently. Realignment must NOT reset the retry budget: the
+        // budget must exhaust once, surface a fatal error, park cleanly
+        // with zero further reads/seeks, and unpark on a fresh user seek.
+        struct PersistentReadFailureReader {
+            read_calls: Arc<AtomicUsize>,
+            seek_calls: Arc<AtomicUsize>,
+            allow_reads: Arc<AtomicBool>,
+            pos: u64,
+        }
+
+        impl Read for PersistentReadFailureReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.read_calls.fetch_add(1, Ordering::SeqCst);
+                if self.allow_reads.load(Ordering::Acquire) {
+                    let n = buf.len().min(16);
+                    buf[..n].fill(0x5A);
+                    self.pos += n as u64;
+                    return Ok(n);
+                }
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "persistent body error",
+                ))
+            }
+        }
+
+        impl Seek for PersistentReadFailureReader {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.seek_calls.fetch_add(1, Ordering::SeqCst);
+                let target = match pos {
+                    SeekFrom::Start(n) => n,
+                    SeekFrom::Current(d) => self.pos.saturating_add_signed(d),
+                    SeekFrom::End(_) => 0,
+                };
+                self.pos = target;
+                Ok(self.pos)
+            }
+        }
+
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let seek_calls = Arc::new(AtomicUsize::new(0));
+        let allow_reads = Arc::new(AtomicBool::new(false));
+        let mut source = ReadAheadSource::with_retry_budget(
+            Box::new(PersistentReadFailureReader {
+                read_calls: Arc::clone(&read_calls),
+                seek_calls: Arc::clone(&seek_calls),
+                allow_reads: Arc::clone(&allow_reads),
+                pos: 0,
+            }),
+            Duration::from_millis(120),
+        );
+
+        let t0 = Instant::now();
+        let mut buf = [0u8; 8];
+        let err = source
+            .read(&mut buf)
+            .expect_err("persistent post-realign read errors must exhaust retry budget");
+        assert!(
+            err.to_string().contains("persistent body error"),
+            "unexpected fatal error: {err}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "retry budget must exhaust promptly without being reset by realign seek"
+        );
+
+        // Give any in-flight wake a moment to settle into the parked wait,
+        // then confirm zero further reads or seeks occur while parked.
+        std::thread::sleep(Duration::from_millis(30));
+        let reads_at_park = read_calls.load(Ordering::SeqCst);
+        let seeks_at_park = seek_calls.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            read_calls.load(Ordering::SeqCst),
+            reads_at_park,
+            "worker must stay parked after fatal read error"
+        );
+        assert_eq!(
+            seek_calls.load(Ordering::SeqCst),
+            seeks_at_park,
+            "worker must not keep realigning while parked after fatal error"
+        );
+
+        // A brand-new user seek unparks the worker and clears the fatal error.
+        allow_reads.store(true, Ordering::Release);
+        assert_eq!(source.seek(SeekFrom::Start(64)).expect("recovery seek"), 64);
+        source
+            .read_exact(&mut buf)
+            .expect("read after unparking seek");
+        assert_eq!(buf, [0x5A; 8]);
+        drop(source);
+
+        // Case 2: Persistent realignment `seek()` failure after a failed read
+        // must also exhaust the retry budget once and park cleanly.
+        struct PersistentRealignFailureReader {
+            seek_calls: Arc<AtomicUsize>,
+            fail_seeks: Arc<AtomicBool>,
+            pos: u64,
+        }
+
+        impl Read for PersistentRealignFailureReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= 16 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "stream dropped",
+                    ));
+                }
+                let n = buf.len().min((16 - self.pos) as usize);
+                buf[..n].fill(0xA5);
+                self.pos += n as u64;
+                Ok(n)
+            }
+        }
+
+        impl Seek for PersistentRealignFailureReader {
+            fn seek(&mut self, _pos: SeekFrom) -> std::io::Result<u64> {
+                self.seek_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_seeks.load(Ordering::Acquire) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "persistent realign error",
+                    ));
+                }
+                Ok(self.pos)
+            }
+        }
+
+        let realign_seek_calls = Arc::new(AtomicUsize::new(0));
+        let fail_seeks = Arc::new(AtomicBool::new(true));
+        let mut source2 = ReadAheadSource::with_retry_budget(
+            Box::new(PersistentRealignFailureReader {
+                seek_calls: Arc::clone(&realign_seek_calls),
+                fail_seeks: Arc::clone(&fail_seeks),
+                pos: 0,
+            }),
+            Duration::from_millis(120),
+        );
+
+        // Consume the initial 16 bytes; next read hits the fatal realign error.
+        let mut initial = [0u8; 16];
+        source2.read_exact(&mut initial).expect("initial 16 bytes");
+        assert_eq!(initial, [0xA5; 16]);
+
+        let t1 = Instant::now();
+        let err2 = source2
+            .read(&mut buf)
+            .expect_err("persistent realign seek failure must exhaust retry budget");
+        assert!(
+            err2.to_string().contains("persistent realign error"),
+            "unexpected realign fatal error: {err2}"
+        );
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "realign failure retry budget must exhaust promptly"
+        );
+
+        std::thread::sleep(Duration::from_millis(30));
+        let realign_at_park = realign_seek_calls.load(Ordering::SeqCst);
+        assert!(realign_at_park >= 1, "expected at least one realign seek");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            realign_seek_calls.load(Ordering::SeqCst),
+            realign_at_park,
+            "worker must park cleanly after fatal realign error instead of retrying at 50 ms"
         );
     }
 }

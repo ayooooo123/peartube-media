@@ -39,6 +39,10 @@ const MAX_INDEX_CUE_GAP_NS: u64 = 15_000_000_000;
 /// Maximum interleaved packets peeked after an index-level seek to confirm the
 /// landed cue delivers a keyframe of the sought track at or before the target.
 const MAX_CUE_VERIFY_PACKETS: usize = 64;
+/// Maximum aggregate packet bytes retained while verifying an index-level seek
+/// landing (safe on 32-bit Android TV). Exceeding this cap drops the peek
+/// buffer and falls back cleanly to `SeekPrecision::KeyFrame`.
+const MAX_CUE_VERIFY_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -202,6 +206,8 @@ struct MkvRichDemuxer {
     /// Packets peeked while verifying an index-level seek landing so valid
     /// keyframe cues incur zero extra seeks and lose zero packets.
     buffered: VecDeque<(Packet, PacketMetadata)>,
+    /// Aggregate byte cap for `self.buffered` during index-landing verification.
+    max_cue_verify_bytes: usize,
     /// Metadata for the most recent packet returned by [`Demuxer::next_packet`].
     last_metadata: PacketMetadata,
 }
@@ -285,11 +291,19 @@ impl MkvRichDemuxer {
     /// Peeks forward on the already-open stream after a `SeekPrecision::Index`
     /// seek to confirm the first packet of `stream_index` is a keyframe at or
     /// before `timestamp`. Peeked packets stay queued in `self.buffered` so
-    /// valid keyframe cues cost zero extra seeks.
+    /// valid keyframe cues cost zero extra seeks, bounded by both
+    /// [`MAX_CUE_VERIFY_PACKETS`] and `self.max_cue_verify_bytes`.
     fn verify_index_landing(&mut self, stream_index: u32, timestamp: i64) -> Result<bool> {
+        let mut buffered_bytes: usize = 0;
         for _ in 0..MAX_CUE_VERIFY_PACKETS {
             match self.read_enriched_packet(Some(stream_index)) {
                 Ok((pkt, meta)) => {
+                    let next_bytes = buffered_bytes.saturating_add(pkt.data.len());
+                    if next_bytes > self.max_cue_verify_bytes {
+                        self.buffered.clear();
+                        return Ok(false);
+                    }
+                    buffered_bytes = next_bytes;
                     let is_target_stream = pkt.stream_index == stream_index;
                     let is_valid_keyframe = is_target_stream
                         && (pkt.flags.keyframe || meta.container_keyframe)
@@ -426,6 +440,24 @@ pub fn open_mkv_enriched(
     input: Box<dyn ReadSeek>,
     codecs: &dyn CodecResolver,
 ) -> Result<(Box<dyn Demuxer>, Vec<Chapter>)> {
+    let (demuxer, chapters) = open_mkv_enriched_inner(input, codecs, MAX_CUE_VERIFY_BYTES)?;
+    Ok((Box::new(demuxer), chapters))
+}
+
+#[cfg(test)]
+fn open_mkv_enriched_with_verify_byte_cap(
+    input: Box<dyn ReadSeek>,
+    codecs: &dyn CodecResolver,
+    max_cue_verify_bytes: usize,
+) -> Result<(MkvRichDemuxer, Vec<Chapter>)> {
+    open_mkv_enriched_inner(input, codecs, max_cue_verify_bytes)
+}
+
+fn open_mkv_enriched_inner(
+    input: Box<dyn ReadSeek>,
+    codecs: &dyn CodecResolver,
+    max_cue_verify_bytes: usize,
+) -> Result<(MkvRichDemuxer, Vec<Chapter>)> {
     let inner = oxideav_mkv::demux::open_typed(input, codecs)?;
     let mut streams = inner.streams().to_vec();
     let mut t35_add_ids = vec![None; streams.len()];
@@ -481,7 +513,7 @@ pub fn open_mkv_enriched(
     let duration_ns = duration.map(|d| d.as_nanos().min(u64::MAX as u128) as u64);
 
     Ok((
-        Box::new(MkvRichDemuxer {
+        MkvRichDemuxer {
             inner,
             streams,
             t35_add_ids,
@@ -489,8 +521,9 @@ pub fn open_mkv_enriched(
             duration_ns,
             active_streams: None,
             buffered: VecDeque::new(),
+            max_cue_verify_bytes,
             last_metadata: PacketMetadata::default(),
-        }),
+        },
         chapters,
     ))
 }
@@ -1103,5 +1136,176 @@ mod tests {
         let pkt = dmx.next_packet().expect("first packet after seek");
         assert_eq!(pkt.pts, Some(8000));
         assert!(pkt.flags.keyframe);
+    }
+
+    #[test]
+    fn open_mkv_enriched_falls_back_to_keyframe_when_cue_verify_exceeds_byte_cap() {
+        let ebml_hdr = elem(
+            0x1A45_DFA3,
+            &[
+                elem_uint(0x4286, 1),
+                elem_uint(0x42F7, 1),
+                elem_uint(0x42F2, 4),
+                elem_uint(0x42F3, 8),
+                elem(0x4282, b"webm"),
+                elem_uint(0x4287, 4),
+                elem_uint(0x4285, 2),
+            ]
+            .concat(),
+        );
+        let info = elem(
+            0x1549_A966,
+            &[elem_uint(0x2AD7B1, 1_000_000), elem_f64(0x4489, 10_000.0)].concat(),
+        );
+        let vp9_track = elem(
+            0xAE,
+            &[
+                elem_uint(0xD7, 1),
+                elem_uint(0x73C5, 1),
+                elem_uint(0x83, 1),
+                elem(0x86, b"V_VP9"),
+                elem(
+                    0xE0,
+                    &[elem_uint(0xB0, 1920), elem_uint(0xBA, 1080)].concat(),
+                ),
+            ]
+            .concat(),
+        );
+        let audio_track = elem(
+            0xAE,
+            &[
+                elem_uint(0xD7, 2),
+                elem_uint(0x73C5, 2),
+                elem_uint(0x83, 2),
+                elem(0x86, b"A_OPUS"),
+                elem(0xE1, &[elem_f64(0xB5, 48_000.0), elem_uint(0x9F, 2)].concat()),
+            ]
+            .concat(),
+        );
+        let tracks = elem(0x1654_AE6B, &[vp9_track, audio_track].concat());
+
+        let make_video_kf = |rel_ms: i16| {
+            let mut body = Vec::with_capacity(12);
+            body.push(0x81); // track 1
+            body.extend_from_slice(&rel_ms.to_be_bytes());
+            body.push(0x80); // keyframe
+            body.extend_from_slice(&[0x82, 0x49, 0x83, 0x42, 0x00, 0x01]);
+            elem(0xA3, &body)
+        };
+        let make_audio_pkt = |rel_ms: i16, payload_len: usize, tag: u8| {
+            let mut body = Vec::with_capacity(4 + payload_len);
+            body.push(0x82); // track 2
+            body.extend_from_slice(&rel_ms.to_be_bytes());
+            body.push(0x80);
+            body.resize(4 + payload_len, tag);
+            elem(0xA3, &body)
+        };
+
+        // Cluster 0 at 0 ms, Cluster 1 at 3000 ms with four 512-byte audio
+        // packets (2048 B total) interleaved ahead of the 3000 ms video keyframe.
+        let cluster0 = elem(
+            0x1F43_B675,
+            &[elem_uint(0xE7, 0), make_video_kf(0)].concat(),
+        );
+        let cluster1 = elem(
+            0x1F43_B675,
+            &[
+                elem_uint(0xE7, 3000),
+                make_audio_pkt(0, 512, 0x11),
+                make_audio_pkt(20, 512, 0x22),
+                make_audio_pkt(40, 512, 0x33),
+                make_audio_pkt(60, 512, 0x44),
+                make_video_kf(0),
+            ]
+            .concat(),
+        );
+
+        let build_cues = |c0: u32, c1: u32| {
+            let mk_cp = |time_ms: u64, off: u32| {
+                elem(
+                    0xBB,
+                    &[
+                        elem_uint(0xB3, time_ms),
+                        elem(
+                            0xB7,
+                            &[elem_uint(0xF7, 1), elem(0xF1, &off.to_be_bytes())].concat(),
+                        ),
+                    ]
+                    .concat(),
+                )
+            };
+            elem(0x1C53_BB6B, &[mk_cp(0, c0), mk_cp(3000, c1)].concat())
+        };
+        let cues_len = build_cues(0, 0).len();
+        let c0 = (info.len() + tracks.len() + cues_len) as u32;
+        let c1 = c0 + cluster0.len() as u32;
+        let cues = build_cues(c0, c1);
+        assert_eq!(cues.len(), cues_len);
+
+        let segment = elem(
+            0x1853_8067,
+            &[info, tracks, cues, cluster0, cluster1].concat(),
+        );
+        let mkv_bytes = [ebml_hdr, segment].concat();
+
+        let ctx = RuntimeContext::new();
+
+        // Tight 1024-byte cap: 4 x 512 B interleaved audio packets exceed the
+        // peek-queue byte cap, so verification must drop `buffered` and fall
+        // back cleanly to `SeekPrecision::KeyFrame`.
+        let (mut dmx_tight, _) = open_mkv_enriched_with_verify_byte_cap(
+            Box::new(Cursor::new(mkv_bytes.clone())),
+            &ctx.codecs,
+            1024,
+        )
+        .expect("open tight");
+        let video_idx = dmx_tight
+            .streams()
+            .iter()
+            .find(|s| s.params.media_type == MediaType::Video)
+            .unwrap()
+            .index;
+        let landed_tight = dmx_tight.seek_to(video_idx, 3500).expect("seek tight");
+        assert_eq!(landed_tight, 3000);
+        assert!(
+            dmx_tight.buffered.is_empty(),
+            "byte-cap overflow must drop peek buffer and fall back to KeyFrame precision"
+        );
+        let pkt_tight = loop {
+            let p = dmx_tight.next_packet().expect("next packet tight");
+            if p.stream_index == video_idx {
+                break p;
+            }
+        };
+        assert_eq!(pkt_tight.pts, Some(3000));
+        assert!(pkt_tight.flags.keyframe);
+
+        // Generous 4096-byte cap: verification fits within the byte cap and
+        // stays on `SeekPrecision::Index`, retaining all 4 buffered audio
+        // packets plus the video keyframe for FIFO replay.
+        let (mut dmx_wide, _) = open_mkv_enriched_with_verify_byte_cap(
+            Box::new(Cursor::new(mkv_bytes)),
+            &ctx.codecs,
+            4096,
+        )
+        .expect("open wide");
+        let landed_wide = dmx_wide.seek_to(video_idx, 3500).expect("seek wide");
+        assert_eq!(landed_wide, 3000);
+        assert_eq!(
+            dmx_wide.buffered.len(),
+            5,
+            "valid cue under byte cap must retain 4 audio packets + 1 video keyframe without fallback"
+        );
+        let mut audio_seen = 0usize;
+        let pkt_wide = loop {
+            let p = dmx_wide.next_packet().expect("next packet wide");
+            if p.stream_index == video_idx {
+                break p;
+            }
+            audio_seen += 1;
+        };
+        assert_eq!(audio_seen, 4, "valid buffered audio packets must replay in FIFO order");
+        assert_eq!(pkt_wide.pts, Some(3000));
+        assert!(pkt_wide.flags.keyframe);
     }
 }
