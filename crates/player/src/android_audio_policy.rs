@@ -7,6 +7,7 @@
 
 use crate::backend::{AudioOutputMode, PcmFormat};
 use crate::iec61937::Iec61937Codec;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 // android.media.AudioFormat.ENCODING_* constants (verified with javap against API 36 android.jar).
 pub(crate) const ENCODING_PCM_16BIT: i32 = 2;
@@ -376,6 +377,27 @@ pub(crate) fn check_live_iec_stream(
         return LiveIecCheck::RefreshCapabilities;
     }
     LiveIecCheck::Ok
+}
+
+/// Monotonic stream generation counter so stream replacement detection never
+/// relies on `Arc::as_ptr` pointer identity (which can suffer allocator ABA reuse
+/// when the old `Arc` is dropped before allocating its replacement).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+static NEXT_STREAM_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a fresh, strictly monotonic non-zero generation ID for each
+/// installed AAudio stream.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn next_stream_generation() -> u64 {
+    NEXT_STREAM_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Returns `true` when a live capability refresh installed a new stream (even if
+/// its backing allocation reused the old stream's memory address) so the caller
+/// must call `play()` on the replacement stream.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn stream_reopened(prev_gen: Option<u64>, next_gen: Option<u64>) -> bool {
+    next_gen.is_some() && next_gen != prev_gen
 }
 
 /// Returns `true` ONLY when `opened_device_id` is a valid positive `AudioDeviceInfo` ID
@@ -1637,5 +1659,26 @@ mod tests {
             decide_iec61937_passthrough(AudioOutputMode::Auto, Iec61937Codec::Eac3, 48_000, &probe),
             PassthroughDecision::FallbackToPcm(PassthroughDeclineReason::NoPassthroughCapableSink),
         );
+    }
+
+    #[test]
+    fn stream_generation_reopen_check_always_starts_newly_installed_stream() {
+        let g1 = next_stream_generation();
+        let g2 = next_stream_generation();
+        let g3 = next_stream_generation();
+        assert!(g1 > 0 && g1 < g2 && g2 < g3, "stream generations must be strictly monotonic");
+
+        // Unchanged stream (LiveKeepPlaying kept existing stream): do not redundantly restart.
+        assert!(!stream_reopened(Some(g1), Some(g1)));
+
+        // Reopened stream (close + install): generation always advances, immune to Arc::as_ptr ABA reuse.
+        assert!(stream_reopened(Some(g1), Some(g2)));
+
+        // Stream installed when none was previously active: must start.
+        assert!(stream_reopened(None, Some(g3)));
+
+        // Stream closed with no replacement installed: nothing to start.
+        assert!(!stream_reopened(Some(g2), None));
+        assert!(!stream_reopened(None, None));
     }
 }

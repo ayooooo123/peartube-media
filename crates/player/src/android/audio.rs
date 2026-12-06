@@ -2,9 +2,9 @@ use super::clock::{AudioClock, AudioClockState, SendAudioStream};
 use crate::android_audio_policy::{
     check_live_iec_stream, decide_iec61937_passthrough, decide_iec61937_reopen,
     iec61937_candidates, java_bitstream_encoding, java_channel_mask, java_pcm_encoding,
-    verify_opened_iec_stream_device, IecReopenAction, LiveIecCheck, OutputDeviceSnapshot,
-    PassthroughDecision, PassthroughProbe, RouteQuerySource, SinkAudioDescriptor, SinkAudioProfile,
-    ENCODING_IEC61937,
+    next_stream_generation, stream_reopened, verify_opened_iec_stream_device, IecReopenAction,
+    LiveIecCheck, OutputDeviceSnapshot, PassthroughDecision, PassthroughProbe, RouteQuerySource,
+    SinkAudioDescriptor, SinkAudioProfile, ENCODING_IEC61937,
 };
 use crate::audio_mix::{StereoMix, android_surround_order};
 use crate::channel_order::reorder_interleaved;
@@ -379,6 +379,7 @@ pub struct AndroidAudioSink {
     iec_buf: Vec<u8>,
     iec_carrier_rate: u32,
     iec_carrier_channels: u16,
+    iec_first_pts: Option<Duration>,
     iec_authorized_device_ids: Vec<i32>,
     iec_last_verified_ns: i64,
     suspended: bool,
@@ -411,6 +412,7 @@ impl AndroidAudioSink {
                 iec_buf: Vec::new(),
                 iec_carrier_rate: 0,
                 iec_carrier_channels: 0,
+                iec_first_pts: None,
                 iec_authorized_device_ids: Vec::new(),
                 iec_last_verified_ns: 0,
                 suspended: false,
@@ -428,6 +430,7 @@ impl AndroidAudioSink {
                 state.observe();
             }
             state.tracker.clear_anchors();
+            state.stream_generation = None;
             state.stream.take()
         };
         self.suspended = true;
@@ -460,10 +463,16 @@ impl AndroidAudioSink {
 
     /// Stops and drops the active `AAudioStream` so exclusive HDMI IEC61937
     /// ALSA outputs (`card 0, device 0`) are released before opening a replacement.
+    /// Snapshots `held_frames` before clearing the stream so fallback callers can
+    /// read the exact last heard position from `clock().now()`.
     fn close_stream(&self) {
         let old = {
             let mut state = self.clock.inner.lock();
+            if state.tracker.playing {
+                state.observe();
+            }
             let old = state.stream.take();
+            state.stream_generation = None;
             state.tracker.clear_anchors();
             old
         };
@@ -505,10 +514,12 @@ impl AndroidAudioSink {
         if ok {
             let mut state = self.clock.inner.lock();
             let keep_stream = state.stream.take();
+            let keep_gen = state.stream_generation;
             let keep_rate = state.tracker.rate;
             *state = AudioClockState::new();
             state.tracker.rate = keep_rate;
             state.stream = keep_stream;
+            state.stream_generation = keep_gen;
             route_log(&format!("iec flush in-place ok (prev_state={st:?})"));
         } else {
             route_log(&format!("iec flush in-place fell back (state={st:?})"));
@@ -523,6 +534,7 @@ impl AndroidAudioSink {
             *state = AudioClockState::new();
             state.tracker.rate = clock_rate;
             state.stream = Some(Arc::new(SendAudioStream(stream)));
+            state.stream_generation = Some(next_stream_generation());
             old
         };
         if let Some(stream) = old {
@@ -679,6 +691,7 @@ impl AndroidAudioSink {
         self.close_stream();
         self.iec = None;
         self.iec_buf.clear();
+        self.iec_first_pts = None;
         self.iec_authorized_device_ids.clear();
         self.iec_last_verified_ns = 0;
         self.sample_rate = 0;
@@ -803,6 +816,7 @@ impl AndroidAudioSink {
         }
         self.iec_carrier_rate = carrier_rate;
         self.iec_carrier_channels = carrier_ch;
+        self.iec_first_pts = None;
         self.iec_authorized_device_ids = authorized_device_ids.to_vec();
         self.iec_last_verified_ns = current_monotonic_ns();
         self.install_stream(stream, carrier_rate);
@@ -837,15 +851,15 @@ impl AndroidAudioSink {
         match check {
             LiveIecCheck::Ok => Ok(()),
             LiveIecCheck::RefreshCapabilities => {
-                let prev_stream = self.clock.inner.lock().stream.as_ref().map(Arc::as_ptr);
+                let prev_gen = self.clock.inner.lock().stream_generation;
                 if !self.reopen_iec_if_authorized(IecRevalidateMode::LiveKeepPlaying)? {
                     self.iec_fallback_to_pcm = false;
                     return Err(SinkError::Fallback(
                         "AAudio IEC61937 live capability refresh declined".into(),
                     ));
                 }
-                let next_stream = self.clock.inner.lock().stream.as_ref().map(Arc::as_ptr);
-                if next_stream != prev_stream {
+                let next_gen = self.clock.inner.lock().stream_generation;
+                if stream_reopened(prev_gen, next_gen) {
                     self.play();
                     if self.needs_reopen {
                         self.mark_iec_fallback_to_pcm("reopened IEC61937 stream failed to start");
@@ -922,7 +936,7 @@ impl AndroidAudioSink {
         let mut state = self.clock.inner.lock();
         let now_ns = current_monotonic_ns();
         if state.tracker.base.is_none() {
-            state.tracker.base = Some(pts);
+            state.tracker.base = Some(self.iec_first_pts.take().unwrap_or(pts));
             state.base_frame = before;
             state.base_read_frame = stream.0.frames_read();
             state.tracker.started_ns = now_ns;
@@ -967,6 +981,7 @@ impl AudioSink for AndroidAudioSink {
         }
         self.iec = None;
         self.iec_buf.clear();
+        self.iec_first_pts = None;
         self.iec_authorized_device_ids.clear();
         self.iec_last_verified_ns = 0;
         self.needs_reopen = false;
@@ -1131,6 +1146,7 @@ impl AudioSink for AndroidAudioSink {
         self.mode = mode;
         self.iec = Some(Iec61937Packetizer::new(chosen));
         self.iec_buf.clear();
+        self.iec_first_pts = None;
         self.needs_reopen = false;
         self.iec_fallback_to_pcm = false;
         Ok(true)
@@ -1147,6 +1163,9 @@ impl AudioSink for AndroidAudioSink {
         let Some(pktzr) = &mut self.iec else {
             return Err(SinkError::Fallback("AAudio IEC61937 sink not open".into()));
         };
+        if self.iec_first_pts.is_none() {
+            self.iec_first_pts = Some(pts);
+        }
         pktzr
             .push_packet(packet, &mut self.iec_buf)
             .map_err(|e| SinkError::Fatal(e.to_string()))?;
@@ -1243,6 +1262,7 @@ impl AudioSink for AndroidAudioSink {
 
     fn flush(&mut self) {
         self.iec_buf.clear();
+        self.iec_first_pts = None;
         self.needs_reopen = false;
         if let Some(pktzr) = &mut self.iec {
             pktzr.reset();

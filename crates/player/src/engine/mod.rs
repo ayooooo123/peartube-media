@@ -2385,7 +2385,7 @@ fn run_audio_thread(
             } => (pending, at_eof, seek_gen),
         }
     } else {
-        (None, false, shared.seek_gen.load(Ordering::SeqCst))
+        (VecDeque::new(), false, shared.seek_gen.load(Ordering::SeqCst))
     };
     let decoder_delay = audio_trim::take_decoder_delay(&mut decoder_params);
     let mut decoder = match make_decoder(&shared.ctx, &decoder_params) {
@@ -2466,7 +2466,7 @@ fn run_audio_thread(
         let gen_now = shared.seek_gen.load(Ordering::SeqCst);
         if gen_now != seen_seek {
             seen_seek = gen_now;
-            pending = None;
+            pending.clear();
             pending_eof = false;
             sink.flush();
             out.written.running = None;
@@ -2494,7 +2494,7 @@ fn run_audio_thread(
         let report = |dry| shared.pipe_starved(Pipe::Audio, dry);
         let popped = if let Some(replayed) = preseek_replay.pop_front() {
             Pop::Packet(replayed)
-        } else if let Some(packet) = pending.take() {
+        } else if let Some(packet) = pending.pop_front() {
             Pop::Packet(packet)
         } else if pending_eof {
             pending_eof = false;
@@ -2698,14 +2698,32 @@ fn run_audio_thread(
 enum Passthrough {
     /// The stream played through to its end, a stop, or a retirement.
     Played,
-    /// The output plays PCM: decode, starting with `pending` if any, and if `at_eof`
+    /// The output plays PCM: decode `pending` packets in order, and if `at_eof`
     /// is set, synthesize EOF after draining `pending` because `play_compressed`
     /// already consumed the lane's single EOF sentinel for `seek_gen`.
     Declined {
-        pending: Option<QueuedPacket>,
+        pending: VecDeque<QueuedPacket>,
         at_eof: bool,
         seek_gen: u64,
     },
+}
+
+struct InFlightPacket {
+    packet: QueuedPacket,
+    /// Presentation end time (`at + span`) of this compressed packet.
+    end: Duration,
+}
+
+/// Bounds unplayed compressed packet retention when a sink clock never advances.
+/// Covers a full 6-slot Dolby MAT ring (~144 TrueHD AUs) plus hardware DMA tail.
+const MAX_IN_FLIGHT_PACKETS: usize = 256;
+
+fn prune_heard_in_flight(in_flight: &mut VecDeque<InFlightPacket>, sink: &dyn AudioSink) {
+    if let Some(heard) = sink.clock().now() {
+        while in_flight.front().is_some_and(|p| p.end <= heard) {
+            in_flight.pop_front();
+        }
+    }
 }
 
 /// Plays `stream` compressed through `sink`, packet by packet, with the
@@ -2729,7 +2747,7 @@ fn play_compressed(
     let mut seen_seek_target = 0;
     let mut starved = false;
     let mut opened = false;
-    let mut last_packet: Option<QueuedPacket> = None;
+    let mut in_flight: VecDeque<InFlightPacket> = VecDeque::new();
     sink.flush();
     'packets: while !quit() {
         if !realtime {
@@ -2747,7 +2765,7 @@ fn play_compressed(
         let gen_now = shared.seek_gen.load(Ordering::SeqCst);
         if gen_now != seen_seek {
             seen_seek = gen_now;
-            last_packet = None;
+            in_flight.clear();
             sink.flush();
             written.running = None;
             written.end = None;
@@ -2769,9 +2787,22 @@ fn play_compressed(
                     match sink.drain() {
                         Ok(true) => break,
                         Err(SinkError::Fallback(_)) => {
+                            prune_heard_in_flight(&mut in_flight, sink);
                             written.reopen(shared);
+                            if in_flight.is_empty() {
+                                // Every packet was already heard before EOF drain fell back:
+                                // finish cleanly without replaying already-heard audio to PCM.
+                                if shared.seek_gen.load(Ordering::SeqCst) != seen_seek {
+                                    return Passthrough::Declined {
+                                        pending: VecDeque::new(),
+                                        at_eof: false,
+                                        seek_gen: seen_seek,
+                                    };
+                                }
+                                return Passthrough::Played;
+                            }
                             return Passthrough::Declined {
-                                pending: last_packet,
+                                pending: in_flight.into_iter().map(|p| p.packet).collect(),
                                 at_eof: true,
                                 seek_gen: seen_seek,
                             };
@@ -2829,8 +2860,10 @@ fn play_compressed(
                     }
                 }
                 _ => {
+                    let mut pending = VecDeque::with_capacity(1);
+                    pending.push_back(queued);
                     return Passthrough::Declined {
-                        pending: Some(queued),
+                        pending,
                         at_eof: false,
                         seek_gen: seen_seek,
                     };
@@ -2882,14 +2915,19 @@ fn play_compressed(
             }
             match sink.write_packet(&packet.data, at, frames) {
                 Ok(true) => {
-                    written.end = Some(at + Duration::from_secs_f64(span));
+                    let end = at + Duration::from_secs_f64(span);
+                    written.end = Some(end);
                     start_at = None;
                     if written.leads != Some(seen_seek) {
                         written.leads = Some(seen_seek);
                         shared.master.follow_audio(sink.clock(), seen_seek);
                         shared.pipe_primed(Pipe::Audio, seen_seek);
                     }
-                    last_packet = Some(queued);
+                    if in_flight.len() >= MAX_IN_FLIGHT_PACKETS {
+                        in_flight.pop_front();
+                    }
+                    in_flight.push_back(InFlightPacket { packet: queued, end });
+                    prune_heard_in_flight(&mut in_flight, sink);
                     break;
                 }
                 Ok(false) => {
@@ -2910,11 +2948,19 @@ fn play_compressed(
                     }
                 }
                 Err(SinkError::Fallback(_)) => {
-                    // Passthrough route declined or lost: preserve the untouched packet
-                    // so software PCM decoding resumes with zero dropped audio packets.
+                    // Passthrough route declined or lost: preserve any still-unplayed
+                    // sink-buffered packets (in realtime mode) plus the triggering packet
+                    // so software PCM decoding resumes without dropping buffered tail audio.
+                    prune_heard_in_flight(&mut in_flight, sink);
+                    let mut pending: VecDeque<QueuedPacket> = if realtime {
+                        in_flight.into_iter().map(|p| p.packet).collect()
+                    } else {
+                        VecDeque::with_capacity(1)
+                    };
+                    pending.push_back(queued);
                     written.reopen(shared);
                     return Passthrough::Declined {
-                        pending: Some(queued),
+                        pending,
                         at_eof: false,
                         seek_gen: seen_seek,
                     };
@@ -2923,7 +2969,7 @@ fn play_compressed(
                     // The output stopped taking packets: decode from the next one.
                     written.reopen(shared);
                     return Passthrough::Declined {
-                        pending: None,
+                        pending: VecDeque::new(),
                         at_eof: false,
                         seek_gen: seen_seek,
                     };
@@ -6245,104 +6291,114 @@ mod passthrough_fallback_tests {
         );
     }
 
+    /// Clock that reports a fixed compressed heard position (e.g. 0 ms when nothing
+    /// has played, 32 ms after packet 1 played, or 100 ms after all packets played)
+    /// while compressed passthrough is active, then switches to a live FreeRunningClock
+    /// once PCM opens.
+    struct SwitchableClock {
+        compressed_active: AtomicBool,
+        compressed_heard_ms: AtomicU64,
+        live: FreeRunningClock,
+    }
+
+    impl Clock for SwitchableClock {
+        fn now(&self) -> Option<Duration> {
+            if self.compressed_active.load(Ordering::SeqCst) {
+                Some(Duration::from_millis(self.compressed_heard_ms.load(Ordering::SeqCst)))
+            } else {
+                self.live.now()
+            }
+        }
+        fn monotonic_ns_at(&self, at: Duration) -> Option<i64> {
+            if self.compressed_active.load(Ordering::SeqCst) {
+                None
+            } else {
+                self.live.monotonic_ns_at(at)
+            }
+        }
+    }
+
+    struct EofDrainFallbackSink {
+        clock: Arc<SwitchableClock>,
+        compressed_drain_calls: usize,
+        pcm_opens: usize,
+        pcm_tags: Vec<i16>,
+    }
+
+    impl AudioSink for EofDrainFallbackSink {
+        fn open(&mut self, _: u32, _: ChannelLayout) -> Result<(), SinkError> {
+            self.pcm_opens += 1;
+            self.clock.compressed_active.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+        fn open_pcm(
+            &mut self,
+            _: u32,
+            _: ChannelLayout,
+            _: PcmFormat,
+            _: AudioOutputMode,
+        ) -> Result<(), SinkError> {
+            self.pcm_opens += 1;
+            self.clock.compressed_active.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+        fn write(&mut self, pcm: &[f32], _: Duration) -> Result<usize, SinkError> {
+            Ok(pcm.len() / 2)
+        }
+        fn write_pcm(&mut self, pcm: PcmSlice<'_>, _: Duration) -> Result<usize, SinkError> {
+            if pcm.format == PcmFormat::S16 && pcm.data.len() >= 2 {
+                self.pcm_tags
+                    .push(i16::from_le_bytes([pcm.data[0], pcm.data[1]]));
+            }
+            Ok(pcm.frames())
+        }
+        fn open_compressed_with_mode(
+            &mut self,
+            _: &CodecParameters,
+            _: &[u8],
+            _: AudioOutputMode,
+        ) -> Result<bool, SinkError> {
+            Ok(true)
+        }
+        fn write_packet(&mut self, _: &[u8], _: Duration, _: u32) -> Result<bool, SinkError> {
+            Ok(true)
+        }
+        fn drain(&mut self) -> Result<bool, SinkError> {
+            if self.pcm_opens == 0 {
+                self.compressed_drain_calls += 1;
+                return Err(SinkError::Fallback("route lost on EOF drain".into()));
+            }
+            Ok(true)
+        }
+        fn play(&mut self) {
+            self.clock.live.play();
+        }
+        fn pause(&mut self) {
+            self.clock.live.pause();
+        }
+        fn flush(&mut self) {}
+        fn clock(&self) -> Arc<dyn Clock> {
+            Arc::clone(&self.clock) as Arc<dyn Clock>
+        }
+    }
+
     #[test]
-    fn passthrough_fallback_on_eof_drain_finishes_via_pcm_without_wedging() {
-        /// Clock that is frozen at 0 while the dead passthrough stream is active,
-        /// then switches to a live FreeRunningClock once PCM opens.
-        struct SwitchableClock {
-            dead_compressed: AtomicBool,
-            live: FreeRunningClock,
-        }
-        impl Clock for SwitchableClock {
-            fn now(&self) -> Option<Duration> {
-                if self.dead_compressed.load(Ordering::SeqCst) {
-                    Some(Duration::ZERO)
-                } else {
-                    self.live.now()
-                }
-            }
-            fn monotonic_ns_at(&self, at: Duration) -> Option<i64> {
-                if self.dead_compressed.load(Ordering::SeqCst) {
-                    None
-                } else {
-                    self.live.monotonic_ns_at(at)
-                }
-            }
-        }
-
-        struct EofDrainFallbackSink {
-            clock: Arc<SwitchableClock>,
-            compressed_drain_calls: usize,
-            pcm_opens: usize,
-            pcm_tags: Vec<i16>,
-        }
-        impl AudioSink for EofDrainFallbackSink {
-            fn open(&mut self, _: u32, _: ChannelLayout) -> Result<(), SinkError> {
-                self.pcm_opens += 1;
-                self.clock.dead_compressed.store(false, Ordering::SeqCst);
-                Ok(())
-            }
-            fn open_pcm(
-                &mut self,
-                _: u32,
-                _: ChannelLayout,
-                _: PcmFormat,
-                _: AudioOutputMode,
-            ) -> Result<(), SinkError> {
-                self.pcm_opens += 1;
-                self.clock.dead_compressed.store(false, Ordering::SeqCst);
-                Ok(())
-            }
-            fn write(&mut self, pcm: &[f32], _: Duration) -> Result<usize, SinkError> {
-                Ok(pcm.len() / 2)
-            }
-            fn write_pcm(&mut self, pcm: PcmSlice<'_>, _: Duration) -> Result<usize, SinkError> {
-                if pcm.format == PcmFormat::S16 && pcm.data.len() >= 2 {
-                    self.pcm_tags
-                        .push(i16::from_le_bytes([pcm.data[0], pcm.data[1]]));
-                }
-                Ok(pcm.frames())
-            }
-            fn open_compressed_with_mode(
-                &mut self,
-                _: &CodecParameters,
-                _: &[u8],
-                _: AudioOutputMode,
-            ) -> Result<bool, SinkError> {
-                Ok(true)
-            }
-            fn write_packet(&mut self, _: &[u8], _: Duration, _: u32) -> Result<bool, SinkError> {
-                Ok(true)
-            }
-            fn drain(&mut self) -> Result<bool, SinkError> {
-                if self.pcm_opens == 0 {
-                    self.compressed_drain_calls += 1;
-                    return Err(SinkError::Fallback("route lost on EOF drain".into()));
-                }
-                Ok(true)
-            }
-            fn play(&mut self) {
-                self.clock.live.play();
-            }
-            fn pause(&mut self) {
-                self.clock.live.pause();
-            }
-            fn flush(&mut self) {}
-            fn clock(&self) -> Arc<dyn Clock> {
-                Arc::clone(&self.clock) as Arc<dyn Clock>
-            }
-        }
-
+    fn passthrough_fallback_on_eof_drain_preserves_multi_packet_unplayed_tail_without_wedging() {
+        // Case A: 3 packets buffered before EOF (none heard yet: heard = 0 ms).
+        // All 3 packets must decode to PCM in order before clean synthesized EOF exit.
         let (stream, shared) = make_eac3_stream_and_shared();
         let lane = Lane::new();
         let demux_cv = Arc::new(Condvar::new());
         let _consumer = Consumer::new(&lane, &demux_cv);
         lane.push(make_tagged_packet(10, 0));
+        lane.push(make_tagged_packet(20, 32));
+        lane.push(make_tagged_packet(30, 64));
         lane.push_eof();
 
         let mut sink = EofDrainFallbackSink {
             clock: Arc::new(SwitchableClock {
-                dead_compressed: AtomicBool::new(true),
+                compressed_active: AtomicBool::new(true),
+                compressed_heard_ms: AtomicU64::new(0),
                 live: FreeRunningClock::new(),
             }),
             compressed_drain_calls: 0,
@@ -6350,39 +6406,96 @@ mod passthrough_fallback_tests {
             pcm_tags: Vec::new(),
         };
         let retired = Arc::new(AtomicBool::new(false));
-
         let started = Instant::now();
-        // End-to-end `run_audio_thread` with `realtime = true`:
-        // 1) `play_compressed` pops the lane's only EOF sentinel and hits `SinkError::Fallback` on `drain()`.
-        // 2) It must NOT stall in `wait_heard` on the dead passthrough clock.
-        // 3) `run_audio_thread` must open PCM, decode the preserved tail packet (tag 10),
-        //    and terminate cleanly at synthesized EOF without wedging on the emptied lane.
-        run_audio_thread(
-            stream,
-            &mut sink,
-            lane,
-            demux_cv,
-            shared,
-            true,
-            retired,
-            None,
-        );
-        assert_eq!(
-            sink.compressed_drain_calls, 1,
-            "compressed EOF path must invoke sink.drain() once before falling back"
-        );
-        assert!(
-            sink.pcm_opens >= 1,
-            "run_audio_thread must open PCM after compressed EOF drain fallback"
-        );
+        run_audio_thread(stream, &mut sink, lane, demux_cv, shared, true, retired, None);
+        assert_eq!(sink.compressed_drain_calls, 1);
+        assert!(sink.pcm_opens >= 1);
         assert_eq!(
             sink.pcm_tags,
-            vec![10],
-            "preserved tail packet (tag 10) must decode to PCM before clean EOF exit"
+            vec![10, 20, 30],
+            "all unplayed buffered tail packets must decode to PCM in order without dropping earlier packets"
         );
         assert!(
             started.elapsed() < Duration::from_secs(2),
-            "EOF drain fallback must finish promptly via PCM without wedging on the emptied lane"
+            "multi-packet EOF fallback must finish promptly via PCM without wedging on the emptied lane"
+        );
+
+        // Case B: packet 10 (0..32 ms) already played (heard = 32 ms), while packets 20 (32..64 ms)
+        // and 30 (64..96 ms) are still buffered/unplayed when EOF drain falls back.
+        // Only [20, 30] must replay to PCM (packet 10 must not duplicate).
+        let (stream, shared) = make_eac3_stream_and_shared();
+        let lane = Lane::new();
+        let demux_cv = Arc::new(Condvar::new());
+        let _consumer = Consumer::new(&lane, &demux_cv);
+        lane.push(make_tagged_packet(10, 0));
+        lane.push(make_tagged_packet(20, 32));
+        lane.push(make_tagged_packet(30, 64));
+        lane.push_eof();
+
+        let mut sink = EofDrainFallbackSink {
+            clock: Arc::new(SwitchableClock {
+                compressed_active: AtomicBool::new(true),
+                compressed_heard_ms: AtomicU64::new(32),
+                live: FreeRunningClock::new(),
+            }),
+            compressed_drain_calls: 0,
+            pcm_opens: 0,
+            pcm_tags: Vec::new(),
+        };
+        let retired = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        run_audio_thread(stream, &mut sink, lane, demux_cv, shared, true, retired, None);
+        assert_eq!(sink.compressed_drain_calls, 1);
+        assert!(sink.pcm_opens >= 1);
+        assert_eq!(
+            sink.pcm_tags,
+            vec![20, 30],
+            "only unplayed tail packets (20, 30) must decode to PCM; already-heard packet 10 must not replay"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn passthrough_fallback_on_eof_drain_after_final_packet_heard_does_not_replay_to_pcm() {
+        let (stream, shared) = make_eac3_stream_and_shared();
+        let lane = Lane::new();
+        let demux_cv = Arc::new(Condvar::new());
+        let _consumer = Consumer::new(&lane, &demux_cv);
+        lane.push(make_tagged_packet(10, 0));
+        lane.push(make_tagged_packet(20, 32));
+        lane.push_eof();
+
+        // Compressed clock has already advanced past packet 20's end (64 ms -> heard = 100 ms)
+        // when EOF drain triggers SinkError::Fallback.
+        let mut sink = EofDrainFallbackSink {
+            clock: Arc::new(SwitchableClock {
+                compressed_active: AtomicBool::new(true),
+                compressed_heard_ms: AtomicU64::new(100),
+                live: FreeRunningClock::new(),
+            }),
+            compressed_drain_calls: 0,
+            pcm_opens: 0,
+            pcm_tags: Vec::new(),
+        };
+        let retired = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        run_audio_thread(stream, &mut sink, lane, demux_cv, shared, true, retired, None);
+
+        assert_eq!(
+            sink.compressed_drain_calls, 1,
+            "compressed EOF path must invoke sink.drain() once"
+        );
+        assert_eq!(
+            sink.pcm_opens, 0,
+            "already-heard final packet must not open PCM just to replay duplicate audio"
+        );
+        assert!(
+            sink.pcm_tags.is_empty(),
+            "already-heard packets must not be replayed to PCM on EOF drain fallback"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "already-heard EOF drain fallback must terminate cleanly without wedging"
         );
     }
 }
