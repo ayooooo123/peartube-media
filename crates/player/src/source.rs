@@ -22,9 +22,6 @@ const FORWARD_DRAIN_IDLE_TIMEOUT: Duration = Duration::from_millis(250);
 /// Hard cap on total time spent draining forward before falling back to an
 /// explicit underlying `seek()`.
 const FORWARD_DRAIN_TOTAL_TIMEOUT: Duration = Duration::from_millis(750);
-/// Longest forward seek `oxideav-http` drains on its live response body before
-/// tearing down the TCP/TLS connection for a fresh `Range` GET.
-const HTTP_SEEK_DRAIN_MAX: u64 = 2 * 1024 * 1024; // 2 MiB
 /// TCP/TLS connect timeout for HTTP sources so dead hosts fail fast instead of
 /// blocking `open_source` or reconnects indefinitely.
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1000,7 +997,11 @@ fn should_try_streaming_http_fallback(url: &str, err: &oxideav_core::error::Erro
 fn http_source_config() -> oxideav_http::HttpConfig {
     oxideav_http::HttpConfig::builder()
         .range_probe(true)
-        .seek_drain_max(HTTP_SEEK_DRAIN_MAX)
+        // `ReadAheadSource::seek` owns the deadline-bounded, cancellable 2 MiB
+        // forward drain. Setting `seek_drain_max(0)` ensures any fallback to
+        // `HttpSource::seek` drops the slow body immediately and issues a fresh
+        // `Range` GET instead of starting a second unbounded drain.
+        .seek_drain_max(0)
         // `ReadAheadSource::worker_loop` owns reconnect backoff and checks
         // `seek_req` between attempts; disabling inner retries avoids stalling
         // a pending seek for 10-30 s behind old-offset retries.
@@ -1510,10 +1511,10 @@ mod tests {
     }
 
     #[test]
-    fn http_source_config_uses_large_drain_window_and_zero_inner_retries() {
+    fn http_source_config_disables_inner_drain_and_inner_retries() {
         let cfg = http_source_config();
         assert!(cfg.range_probe());
-        assert_eq!(cfg.seek_drain_max(), 2 * 1024 * 1024);
+        assert_eq!(cfg.seek_drain_max(), 0);
         assert_eq!(cfg.read_retries(), 0);
         assert_eq!(cfg.timeout_connect(), Some(HTTP_CONNECT_TIMEOUT));
         assert_eq!(cfg.timeout_send_request(), Some(HTTP_HEADER_TIMEOUT));
@@ -1799,5 +1800,264 @@ mod tests {
                 "EOF must exit forward drain immediately instead of waiting for timeout"
             );
         }
+    }
+
+    #[test]
+    fn trickle_stream_forward_drain_aborts_at_deadline_and_issues_clean_range_seek() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let total: usize = 3 * 1024 * 1024;
+        let payload: Arc<Vec<u8>> = Arc::new((0..total).map(|i| (i % 251) as u8).collect());
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let seen_ranges: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let server_payload = Arc::clone(&payload);
+        let server_stop = Arc::clone(&stop_server);
+        let server_ranges = Arc::clone(&seen_ranges);
+        let server = std::thread::spawn(move || {
+            let mut get_index = 0usize;
+            while !server_stop.load(Ordering::Acquire) {
+                let (mut sock, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                if server_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut req_buf = [0u8; 4096];
+                let n = sock.read(&mut req_buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+                if req.starts_with("HEAD ") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         Content-Length: {total}\r\n\
+                         Accept-Ranges: bytes\r\n\
+                         Connection: close\r\n\
+                         \r\n"
+                    );
+                    let _ = sock.write_all(hdr.as_bytes());
+                    let _ = sock.flush();
+                    continue;
+                }
+                let range_hdr = req
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("range").then(|| v.trim().to_owned())
+                    })
+                    .unwrap_or_default();
+                server_ranges.lock().push(range_hdr.clone());
+                let start: usize = range_hdr
+                    .strip_prefix("bytes=")
+                    .and_then(|s| s.split('-').next())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let remaining = total.saturating_sub(start);
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\n\
+                     Content-Range: bytes {start}-{}/{total}\r\n\
+                     Content-Length: {remaining}\r\n\
+                     Connection: close\r\n\
+                     \r\n",
+                    total - 1
+                );
+                if sock.write_all(hdr.as_bytes()).is_err() {
+                    continue;
+                }
+                let this_get = get_index;
+                get_index += 1;
+                if this_get == 0 {
+                    // Initial response trickles 4 KiB every 80 ms so the idle
+                    // timer keeps resetting while total elapsed time exceeds
+                    // FORWARD_DRAIN_TOTAL_TIMEOUT (750 ms). A second 2 MiB drain
+                    // inside HttpSource would stall here for >10 s.
+                    let payload_bg = Arc::clone(&server_payload);
+                    let stop_bg = Arc::clone(&server_stop);
+                    std::thread::spawn(move || {
+                        let mut at = start;
+                        let first = (16 * 1024).min(total - at);
+                        if sock.write_all(&payload_bg[at..at + first]).is_err() {
+                            return;
+                        }
+                        let _ = sock.flush();
+                        at += first;
+                        while at < total && !stop_bg.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(80));
+                            let chunk = (4 * 1024).min(total - at);
+                            if sock.write_all(&payload_bg[at..at + chunk]).is_err() {
+                                break;
+                            }
+                            let _ = sock.flush();
+                            at += chunk;
+                        }
+                    });
+                } else {
+                    // Post-seek Range responses stream immediately in a background
+                    // thread so the server loop stays ready for the newer seek.
+                    let payload_bg = Arc::clone(&server_payload);
+                    let stop_bg = Arc::clone(&server_stop);
+                    std::thread::spawn(move || {
+                        let mut at = start;
+                        while at < total && !stop_bg.load(Ordering::Acquire) {
+                            let chunk = (64 * 1024).min(total - at);
+                            if sock.write_all(&payload_bg[at..at + chunk]).is_err() {
+                                break;
+                            }
+                            at += chunk;
+                        }
+                        let _ = sock.flush();
+                    });
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/movie.mkv");
+        let http = oxideav_http::HttpSource::open_with_config(&url, &http_source_config())
+            .expect("open http");
+        let mut source = ReadAheadSource::new(Box::new(http));
+
+        let mut first_byte = [0u8; 1];
+        source
+            .read_exact(&mut first_byte)
+            .expect("read initial byte");
+        assert_eq!(first_byte[0], payload[0]);
+
+        // Modest 512 KiB forward seek on the trickle stream must hit
+        // FORWARD_DRAIN_TOTAL_TIMEOUT (~750 ms), drop the trickle socket with
+        // no second drain in HttpSource, and open a clean Range GET.
+        let target1: u64 = 512 * 1024;
+        let t0 = Instant::now();
+        assert_eq!(
+            source.seek(SeekFrom::Start(target1)).expect("seek 1"),
+            target1
+        );
+        let mut got1 = [0u8; 16];
+        source.read_exact(&mut got1).expect("read after seek 1");
+        let elapsed1 = t0.elapsed();
+        assert_eq!(&got1, &payload[target1 as usize..target1 as usize + 16]);
+        assert!(
+            elapsed1 < Duration::from_secs(2),
+            "trickle seek must abort at drain deadline instead of double-draining (took {elapsed1:?})"
+        );
+
+        // A newer out-of-ring seek (backward behind tail_pos=512 KiB) must
+        // complete promptly without blocking behind any leftover drain.
+        let target2: u64 = 64 * 1024;
+        let t1 = Instant::now();
+        assert_eq!(
+            source.seek(SeekFrom::Start(target2)).expect("seek 2"),
+            target2
+        );
+        let mut got2 = [0u8; 16];
+        source.read_exact(&mut got2).expect("read after seek 2");
+        let elapsed2 = t1.elapsed();
+        assert_eq!(&got2, &payload[target2 as usize..target2 as usize + 16]);
+        assert!(
+            elapsed2 < Duration::from_secs(1),
+            "newer seek must not block behind previous trickle drain (took {elapsed2:?})"
+        );
+
+        stop_server.store(true, Ordering::Release);
+        drop(source);
+        // Unblock `listener.accept()` cleanly.
+        let _ = TcpStream::connect(addr);
+        server.join().expect("server");
+
+        let ranges = seen_ranges.lock().clone();
+        assert!(
+            ranges.iter().any(|r| r == "bytes=524288-"),
+            "expected clean Range GET at 512 KiB after drain deadline, got {ranges:?}"
+        );
+        assert!(
+            ranges.iter().any(|r| r == "bytes=65536-"),
+            "expected clean Range GET for newer seek at 64 KiB, got {ranges:?}"
+        );
+    }
+
+    #[test]
+    fn read_ahead_recovers_transient_error_with_zero_http_retries() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let payload: Vec<u8> = (0..32u8).map(|i| b'A' + (i % 26)).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen_ranges: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let server_payload = payload.clone();
+        let server_ranges = Arc::clone(&seen_ranges);
+        let server = std::thread::spawn(move || {
+            for step in 0..3 {
+                let (mut sock, _) = listener.accept().expect("accept");
+                let mut req_buf = [0u8; 4096];
+                let n = sock.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+                if step == 0 {
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 200 OK\r\n\
+                          Content-Length: 32\r\n\
+                          Accept-Ranges: bytes\r\n\
+                          Connection: close\r\n\
+                          \r\n",
+                    );
+                    let _ = sock.flush();
+                    continue;
+                }
+                if let Some(range_hdr) = req.lines().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("range").then(|| v.trim().to_owned())
+                }) {
+                    server_ranges.lock().push(range_hdr);
+                }
+                if step == 1 {
+                    // Send only the first half of the promised 32-byte span and
+                    // drop the socket immediately to simulate a mid-stream reset.
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 206 Partial Content\r\n\
+                          Content-Range: bytes 0-31/32\r\n\
+                          Content-Length: 32\r\n\
+                          Connection: close\r\n\
+                          \r\n",
+                    );
+                    let _ = sock.write_all(&server_payload[..16]);
+                    let _ = sock.flush();
+                } else {
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 206 Partial Content\r\n\
+                          Content-Range: bytes 16-31/32\r\n\
+                          Content-Length: 16\r\n\
+                          Connection: close\r\n\
+                          \r\n",
+                    );
+                    let _ = sock.write_all(&server_payload[16..]);
+                    let _ = sock.flush();
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/clip.mkv");
+        let cfg = http_source_config();
+        assert_eq!(cfg.read_retries(), 0);
+        let http = oxideav_http::HttpSource::open_with_config(&url, &cfg).expect("open");
+        let mut source = ReadAheadSource::new(Box::new(http));
+
+        let mut out = [0u8; 32];
+        source
+            .read_exact(&mut out)
+            .expect("worker_loop must recover mid-stream drop when HttpConfig read_retries == 0");
+        assert_eq!(out, payload.as_slice());
+
+        drop(source);
+        server.join().expect("server");
+
+        let ranges = seen_ranges.lock().clone();
+        assert_eq!(ranges, vec!["bytes=0-".to_owned(), "bytes=16-".to_owned()]);
     }
 }

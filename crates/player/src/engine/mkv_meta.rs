@@ -29,6 +29,12 @@ pub const OPT_CONTAINER_CLLI: &str = "container.hdr_clli";
 const ADD_ID_TYPE_DVCC: u64 = 0x6476_6343; // "dvcC"
 const ADD_ID_TYPE_DVVC: u64 = 0x6476_7643; // "dvvC"
 const ADD_ID_TYPE_ITU_T_T35: u64 = 4; // Matroska IANA ITU-T T.35 (HDR10+ ST 2094-40)
+/// Maximum gap between a track's nearest preceding `CuePoint` and the seek
+/// target for `SeekPrecision::Index` to be used. Real remuxes write video cues
+/// at every Cluster/keyframe (typically 1-10 s); larger gaps indicate sparse or
+/// truncated cues where `SeekPrecision::KeyFrame` should refine to the nearest
+/// preceding keyframe.
+const MAX_INDEX_CUE_GAP_NS: u64 = 15_000_000_000;
 
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -182,7 +188,81 @@ struct MkvRichDemuxer {
     streams: Vec<StreamInfo>,
     /// Per-stream BlockAddID carrying ITU-T T.35 (HDR10+) dynamic metadata, if any.
     t35_add_ids: Vec<Option<u64>>,
+    /// Sorted, deduplicated `CueTime` timestamps (in nanoseconds) per stream
+    /// index for tracks that have direct, non-virtual `CueClusterPosition`
+    /// entries. Empty when the track has no usable cues of its own.
+    track_cue_times_ns: Vec<Vec<u64>>,
+    /// Segment duration in nanoseconds, when declared.
+    duration_ns: Option<u64>,
     active_streams: Option<Vec<u32>>,
+}
+
+impl MkvRichDemuxer {
+    /// Returns true only when `stream_index` has a usable `CuePoint` of its own
+    /// at or before `timestamp` within [`MAX_INDEX_CUE_GAP_NS`], so index-level
+    /// seeking lands on a nearby indexed keyframe instead of falling back to
+    /// another track's cues or a sparse/missing index.
+    fn has_usable_cue_for(&self, stream_index: u32, timestamp: i64) -> bool {
+        let Some(stream) = self.streams.get(stream_index as usize) else {
+            return false;
+        };
+        let Some(times) = self.track_cue_times_ns.get(stream_index as usize) else {
+            return false;
+        };
+        if times.is_empty() {
+            return false;
+        }
+        // A long file with only a single cue (e.g. a lone cue at t=0) is sparse;
+        // retain KeyFrame precision so seeks find intermediate keyframes.
+        if times.len() < 2
+            && self
+                .duration_ns
+                .is_some_and(|dur| dur > MAX_INDEX_CUE_GAP_NS)
+        {
+            return false;
+        }
+        let target_secs = stream.time_base.seconds_of(timestamp).max(0.0);
+        let target_ns = (target_secs * 1_000_000_000.0).round() as u64;
+        let at = times.partition_point(|&t| t <= target_ns);
+        let Some(&cue_ns) = at.checked_sub(1).and_then(|i| times.get(i)) else {
+            return false;
+        };
+        target_ns.saturating_sub(cue_ns) <= MAX_INDEX_CUE_GAP_NS
+    }
+}
+
+fn collect_track_cue_times_ns(dmx: &MkvDemuxer, stream_count: usize) -> Vec<Vec<u64>> {
+    let mut per_stream = vec![Vec::new(); stream_count];
+    let Some(first_seg) = dmx.segments().first() else {
+        return per_stream;
+    };
+    let scale_ns = first_seg.timestamp_scale_ns().max(1);
+    let track_map = first_seg.track_map();
+    for cp in dmx.cue_points() {
+        let time_ns = cp.time.saturating_mul(scale_ns);
+        for tp in &cp.track_positions {
+            if tp.cluster_position.is_none() {
+                continue;
+            }
+            let Some(stream_idx) = track_map
+                .iter()
+                .find_map(|&(track_num, idx)| (track_num == tp.track).then_some(idx)?)
+            else {
+                continue;
+            };
+            if dmx.track_operation(stream_idx).is_some() {
+                continue;
+            }
+            if let Some(slot) = per_stream.get_mut(stream_idx as usize) {
+                slot.push(time_ns);
+            }
+        }
+    }
+    for times in &mut per_stream {
+        times.sort_unstable();
+        times.dedup();
+    }
+    per_stream
 }
 
 impl Demuxer for MkvRichDemuxer {
@@ -241,6 +321,12 @@ impl Demuxer for MkvRichDemuxer {
     }
 
     fn seek_to(&mut self, stream_index: u32, timestamp: i64) -> Result<i64> {
+        let precision = if self.has_usable_cue_for(stream_index, timestamp) {
+            SeekPrecision::Index
+        } else {
+            SeekPrecision::KeyFrame
+        };
+        self.inner.set_seek_precision(precision);
         self.inner.seek_to(stream_index, timestamp)
     }
 
@@ -286,14 +372,10 @@ pub fn open_mkv_enriched(
     input: Box<dyn ReadSeek>,
     codecs: &dyn CodecResolver,
 ) -> Result<(Box<dyn Demuxer>, Vec<Chapter>)> {
-    let mut inner = oxideav_mkv::demux::open_typed(input, codecs)?;
-    // Use index-level seeks rather than `SeekPrecision::KeyFrame`'s per-block
-    // forward scan: `engine::do_seek` already runs `enter_video` and
-    // `present_from` to land cleanly on a decodable random-access frame without
-    // issuing positioned seeks over every block payload on HTTP/HTTPS streams.
-    inner.set_seek_precision(SeekPrecision::Index);
+    let inner = oxideav_mkv::demux::open_typed(input, codecs)?;
     let mut streams = inner.streams().to_vec();
     let mut t35_add_ids = vec![None; streams.len()];
+    let track_cue_times_ns = collect_track_cue_times_ns(&inner, streams.len());
 
     for s in &mut streams {
         let idx = s.index;
@@ -342,11 +424,15 @@ pub fn open_mkv_enriched(
         }
     }
 
+    let duration_ns = duration.map(|d| d.as_nanos().min(u64::MAX as u128) as u64);
+
     Ok((
         Box::new(MkvRichDemuxer {
             inner,
             streams,
             t35_add_ids,
+            track_cue_times_ns,
+            duration_ns,
             active_streams: None,
         }),
         chapters,
@@ -645,6 +731,197 @@ mod tests {
             seeks.load(Ordering::SeqCst) <= 1,
             "index-precision seek must not issue per-block seeks across large frames (got {})",
             seeks.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn open_mkv_enriched_retains_keyframe_precision_when_video_track_lacks_usable_cues() {
+        let ebml_hdr = elem(
+            0x1A45_DFA3,
+            &[
+                elem_uint(0x4286, 1),
+                elem_uint(0x42F7, 1),
+                elem_uint(0x42F2, 4),
+                elem_uint(0x42F3, 8),
+                elem(0x4282, b"matroska"),
+                elem_uint(0x4287, 4),
+                elem_uint(0x4285, 2),
+            ]
+            .concat(),
+        );
+        let info = elem(
+            0x1549_A966,
+            &[elem_uint(0x2AD7B1, 1_000_000), elem_f64(0x4489, 60_000.0)].concat(),
+        );
+        // Track 1: video (H.265). Track 2: audio (AAC).
+        let video_track = elem(
+            0xAE,
+            &[
+                elem_uint(0xD7, 1),
+                elem_uint(0x73C5, 1),
+                elem_uint(0x83, 1),
+                elem(0x86, b"V_MPEGH/ISO/HEVC"),
+                elem(
+                    0xE0,
+                    &[elem_uint(0xB0, 1920), elem_uint(0xBA, 1080)].concat(),
+                ),
+            ]
+            .concat(),
+        );
+        let audio_track = elem(
+            0xAE,
+            &[
+                elem_uint(0xD7, 2),
+                elem_uint(0x73C5, 2),
+                elem_uint(0x83, 2),
+                elem(0x86, b"A_AAC"),
+                elem(
+                    0xE1,
+                    &[elem_f64(0xB5, 48_000.0), elem_uint(0x9F, 2)].concat(),
+                ),
+            ]
+            .concat(),
+        );
+        let tracks = elem(0x1654_AE6B, &[video_track, audio_track].concat());
+
+        let make_block = |track_vint: u8, rel_ms: i16, keyframe: bool| {
+            let mut body = Vec::with_capacity(16);
+            body.push(track_vint);
+            body.extend_from_slice(&rel_ms.to_be_bytes());
+            body.push(if keyframe { 0x80 } else { 0x00 });
+            body.extend_from_slice(&[0x00, 0x00, 0x00, 0x02, 0x40, 0x01]);
+            elem(0xA3, &body)
+        };
+        // Cluster 0 starts at 0 ms with a video keyframe; Cluster 1 starts at
+        // 2000 ms with an audio block and a non-keyframe video block, followed
+        // by a video keyframe at 3000 ms and a non-keyframe at 3500 ms.
+        let cluster0 = elem(
+            0x1F43_B675,
+            &[
+                elem_uint(0xE7, 0),
+                make_block(0x81, 0, true),
+                make_block(0x82, 0, true),
+            ]
+            .concat(),
+        );
+        let cluster1 = elem(
+            0x1F43_B675,
+            &[
+                elem_uint(0xE7, 2000),
+                make_block(0x82, 0, true),
+                make_block(0x81, 0, false),
+                make_block(0x81, 1000, true),
+                make_block(0x81, 1500, false),
+            ]
+            .concat(),
+        );
+
+        // Case 1: Cues exist ONLY for track 2 (audio), pointing to Cluster 1 at
+        // 2000 ms (where video starts on a non-keyframe). Seeking video to 3500 ms
+        // must keep KeyFrame precision and land on the video keyframe at 3000 ms.
+        let build_audio_only_cues = |c0_rel: u32, c1_rel: u32| {
+            let cp0 = elem(
+                0xBB,
+                &[
+                    elem_uint(0xB3, 0),
+                    elem(
+                        0xB7,
+                        &[elem_uint(0xF7, 2), elem(0xF1, &c0_rel.to_be_bytes())].concat(),
+                    ),
+                ]
+                .concat(),
+            );
+            let cp1 = elem(
+                0xBB,
+                &[
+                    elem_uint(0xB3, 2000),
+                    elem(
+                        0xB7,
+                        &[elem_uint(0xF7, 2), elem(0xF1, &c1_rel.to_be_bytes())].concat(),
+                    ),
+                ]
+                .concat(),
+            );
+            elem(0x1C53_BB6B, &[cp0, cp1].concat())
+        };
+        let cues_len = build_audio_only_cues(0, 0).len();
+        let c0_rel = (info.len() + tracks.len() + cues_len) as u32;
+        let c1_rel = c0_rel + cluster0.len() as u32;
+        let cues_audio_only = build_audio_only_cues(c0_rel, c1_rel);
+        assert_eq!(cues_audio_only.len(), cues_len);
+
+        let segment_audio_cues = elem(
+            0x1853_8067,
+            &[
+                info.clone(),
+                tracks.clone(),
+                cues_audio_only,
+                cluster0.clone(),
+                cluster1.clone(),
+            ]
+            .concat(),
+        );
+        let mkv_audio_cues = [ebml_hdr.clone(), segment_audio_cues].concat();
+
+        let mut ctx = RuntimeContext::new();
+        oxideav_h265::__oxideav_entry(&mut ctx);
+        let (mut dmx, _) =
+            open_mkv_enriched(Box::new(Cursor::new(mkv_audio_cues)), &ctx.codecs).expect("open");
+        let video_idx = dmx
+            .streams()
+            .iter()
+            .find(|s| s.params.media_type == MediaType::Video)
+            .unwrap()
+            .index;
+
+        let landed = dmx.seek_to(video_idx, 3500).expect("seek video");
+        assert_eq!(
+            landed, 3000,
+            "video track without cues must retain KeyFrame precision and land on preceding keyframe"
+        );
+        let pkt = loop {
+            let p = dmx.next_packet().expect("next packet");
+            if p.stream_index == video_idx {
+                break p;
+            }
+        };
+        assert_eq!(pkt.pts, Some(3000));
+        assert!(pkt.flags.keyframe);
+
+        // Case 2: Sparse cues on a 60 s video track (single cue at t=0 only).
+        // Seeking to 3500 ms must still retain KeyFrame precision and land on
+        // the preceding keyframe at 3000 ms rather than jumping back to t=0.
+        let build_sparse_video_cue = |c0_rel: u32| {
+            let cp0 = elem(
+                0xBB,
+                &[
+                    elem_uint(0xB3, 0),
+                    elem(
+                        0xB7,
+                        &[elem_uint(0xF7, 1), elem(0xF1, &c0_rel.to_be_bytes())].concat(),
+                    ),
+                ]
+                .concat(),
+            );
+            elem(0x1C53_BB6B, &cp0)
+        };
+        let sparse_len = build_sparse_video_cue(0).len();
+        let sparse_c0_rel = (info.len() + tracks.len() + sparse_len) as u32;
+        let sparse_cues = build_sparse_video_cue(sparse_c0_rel);
+        let segment_sparse = elem(
+            0x1853_8067,
+            &[info, tracks, sparse_cues, cluster0, cluster1].concat(),
+        );
+        let mkv_sparse = [ebml_hdr, segment_sparse].concat();
+
+        let (mut dmx_sparse, _) =
+            open_mkv_enriched(Box::new(Cursor::new(mkv_sparse)), &ctx.codecs).expect("open sparse");
+        let landed_sparse = dmx_sparse
+            .seek_to(video_idx, 3500)
+            .expect("seek sparse video");
+        assert_eq!(
+            landed_sparse, 3000,
+            "sparse single-cue 60 s video track must retain KeyFrame precision"
         );
     }
 }
