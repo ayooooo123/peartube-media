@@ -73,9 +73,6 @@ pub struct PlayerOptions {
     /// Uses the 128-tap 4-term Blackman-Harris 64-bit `f64` linear-phase ultrasonic DSD
     /// filter (`>95 dB` stopband attenuation above 28 kHz) instead of 48-tap `dsd2pcm`.
     pub steep_dsd_filter: bool,
-    /// Starts the player paused before spawning the pipeline thread so restoring a
-    /// user-paused session never autoplays audio or advances frames before pause applies.
-    pub start_paused: bool,
 }
 
 impl Default for PlayerOptions {
@@ -91,7 +88,6 @@ impl Default for PlayerOptions {
             frame_rate_mode: FrameRateMode::Seamless,
             prefer_fel_12bit: false,
             steep_dsd_filter: false,
-            start_paused: false,
         }
     }
 }
@@ -671,11 +667,10 @@ impl Player {
         on_event_arc: Arc<dyn Fn(Event) + Send + Sync>,
     ) -> Player {
         let backend = backend.player_scope().unwrap_or(backend);
-        // Playing is the intent unless `options.start_paused` requested a paused
-        // open; the clock holds at the start (buffering) until the first
-        // audio/video is ready.
+        // Playing is the intent; the clock holds at the start (buffering)
+        // until the first audio/video is ready.
         let initial_state = State {
-            playing: !options.start_paused,
+            playing: true,
             buffering: true,
             ..State::default()
         };
@@ -702,7 +697,7 @@ impl Player {
             backend,
             master: Arc::new(MasterClock::new()),
             audio_sink: Mutex::new(None),
-            transport: Mutex::new(Transport::new_with_paused(options.start_paused)),
+            transport: Mutex::new(Transport::new()),
             transport_cv: Condvar::new(),
             running: AtomicBool::new(false),
             lanes: Mutex::new(Vec::new()),

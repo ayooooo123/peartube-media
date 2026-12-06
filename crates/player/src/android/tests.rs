@@ -975,28 +975,32 @@ fn suspended_subtitle_owner_does_not_contend_with_replacement_lease() {
         .and_then(|w| w.upgrade())
         .expect("sub1 registered");
 
-    // Drain the initial capacity wake registered when `scope1.subtitles()` spawned its owner.
-    let _ = live.0.take_capacity_wake();
+    // `scope1.subtitles()` registers an initial capacity wake on `live.0`, and
+    // `take_capacity_wake()` clones rather than clears it. Snapshot callback identity
+    // before holding the replacement lease so we can prove `scope1.suspend()` neither
+    // attempts `try_acquire_lease()` nor replaces the registered capacity wake.
+    let initial_wake = live
+        .0
+        .take_capacity_wake()
+        .expect("subtitle startup registers initial capacity wake");
 
     // Hold the exclusive lease on behalf of a replacement player BEFORE suspending scope1.
     // `scope1.suspend()` invokes `on_surface_lost()`, which queues a clear overlay and wakes
-    // `run_subtitle_owner`. Without the early suspension check in `run_subtitle_owner`, the
-    // owner attempts `try_acquire_lease()`, hits `AlreadyLeased`, registers a `capacity_wake`
+    // `run_subtitle_owner`. Without the early suspension check in `prepare_overlay_lease`,
+    // the owner attempts `try_acquire_lease()`, hits `AlreadyLeased`, replaces `capacity_wake`
     // on `live.0`, and re-queues the overlay in a spin loop.
     let lease = live
         .try_acquire_lease()
         .expect("replacement player acquires lease");
-    assert!(
-        live.0.take_capacity_wake().is_none(),
-        "precondition: no capacity wake registered before suspend"
-    );
-
+    let attempts_before = live.0.lease_acquire_attempts_for_test();
     let before_handled = sub1_arc.lock().handled_overlays_for_test();
+
     scope1.suspend();
 
     // Wait for `run_subtitle_owner` to complete at least one full pass over the queued clear
     // overlay. `HandledGuard` increments `handled_overlays` on loop-body exit, strictly after
-    // `Err(_)` would have called `register_capacity_wake` and re-queued the overlay.
+    // `RetryBusy` would have called `try_acquire_lease`, replaced `capacity_wake`, and
+    // re-queued the overlay.
     let deadline = Instant::now() + Duration::from_secs(1);
     while sub1_arc.lock().handled_overlays_for_test() <= before_handled && Instant::now() < deadline
     {
@@ -1007,9 +1011,18 @@ fn suspended_subtitle_owner_does_not_contend_with_replacement_lease() {
         sub1_arc.lock().handled_overlays_for_test() > before_handled,
         "subtitle owner must wake and handle the suspend clear overlay within 1s"
     );
+    assert_eq!(
+        live.0.lease_acquire_attempts_for_test(),
+        attempts_before,
+        "suspended subtitle owner must not attempt try_acquire_lease under a held replacement lease"
+    );
+    let wake_after = live
+        .0
+        .take_capacity_wake()
+        .expect("initial capacity wake remains registered");
     assert!(
-        live.0.take_capacity_wake().is_none(),
-        "suspended subtitle owner must not contend with or register capacity wake on replacement lease"
+        Arc::ptr_eq(&initial_wake, &wake_after),
+        "suspended subtitle owner must not replace capacity wake on replacement lease"
     );
     assert!(
         !sub1_arc.lock().has_pending_overlay_for_test(),

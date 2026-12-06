@@ -2,6 +2,8 @@ use super::backend::{BackendShared, BackendView};
 use super::surface::owner_capacity_changed;
 use crate::backend::{SubtitleImage, SubtitleSink};
 use crate::subtitle_compose::{compose_straight_uninit, fit_canvas};
+#[cfg(target_os = "android")]
+use crate::suspend_scope::{prepare_overlay_lease, OverlayLeaseStep};
 use crate::video_owner::{try_spawn, OwnerError, OwnerTicket};
 #[cfg(target_os = "android")]
 use ndk::hardware_buffer_format::HardwareBufferFormat;
@@ -267,164 +269,153 @@ fn run_subtitle_owner(
 
             // Check suspension before acquiring or retrying a replacement lease so a
             // suspended old owner never contends with or spins on a replacement player's lease.
-            if backend.is_suspended() {
+            // Observe surface loss/replacement around native work (C3).
+            let binding = backend.subtitle_surface_binding();
+            let surface_id = binding.as_ref().map(|b| b.id());
+            match prepare_overlay_lease(
+                backend.is_suspended(),
+                surface_id,
+                &mut active_lease,
+                &mut leased_id,
+                |lease| lease.release_healthy(),
+                || {
+                    binding
+                        .as_ref()
+                        .expect("surface_id present implies binding")
+                        .try_acquire_lease()
+                },
+            ) {
+                OverlayLeaseStep::DropOverlay => continue,
+                OverlayLeaseStep::RetryBusy => {
+                    if let Some(binding) = binding {
+                        // Capacity/lease busy: register wake and retry via capacity seam.
+                        let shared_c = shared.clone();
+                        binding.0.register_capacity_wake(Arc::new(move || {
+                            shared_c.wake_owner.notify_all();
+                        }));
+                        owner_capacity_changed();
+                    }
+                    // Put overlay back as latest desired.
+                    let mut guard = shared.desired_overlay.lock();
+                    if guard.is_none() {
+                        *guard = Some(overlay);
+                    }
+                    continue;
+                }
+                OverlayLeaseStep::Ready => {}
+            }
+
+            let lease = match active_lease.as_ref() {
+                Some(l) => l,
+                None => continue,
+            };
+
+            // Cancellation/loss check before native (C3).
+            if backend.is_suspended()
+                || backend.subtitle_surface_binding().map(|b| b.id()) != leased_id
+            {
                 if let Some(lease) = active_lease.take() {
                     lease.release_healthy();
                 }
                 leased_id = None;
                 continue;
             }
-            // Observe surface loss/replacement around native work (C3).
-            let binding = backend.subtitle_surface_binding();
-            match binding {
-                None => {
-                    if let Some(lease) = active_lease.take() {
-                        lease.release_healthy();
-                    }
-                    leased_id = None;
+
+            let window = match backend.import_window_for_lease(lease) {
+                Ok(w) => w,
+                Err(e) => return Err(e),
+            };
+
+            // The surface's own size: ANativeWindow_getWidth reports the
+            // consumer's default size, whatever geometry was set.
+            let surface_w = window.width().max(0) as u32;
+            let surface_h = window.height().max(0) as u32;
+            let (geom_w, geom_h, clear_only) = if overlay.clear_with_surface_geometry
+                || overlay.video_width == 0
+                || overlay.video_height == 0
+            {
+                // Actual current surface geometry for empty clear (C15).
+                if surface_w == 0 || surface_h == 0 {
                     continue;
                 }
-                Some(binding) => {
-                    if leased_id != Some(binding.id()) {
-                        if let Some(lease) = active_lease.take() {
-                            lease.release_healthy();
-                        }
-                        leased_id = None;
-                        match binding.try_acquire_lease() {
-                            Ok(lease) => {
-                                leased_id = Some(binding.id());
-                                active_lease = Some(lease);
-                            }
-                            Err(_) => {
-                                // Capacity/lease busy: register wake and retry via capacity seam.
-                                let shared_c = shared.clone();
-                                binding.0.register_capacity_wake(Arc::new(move || {
-                                    shared_c.wake_owner.notify_all();
-                                }));
-                                owner_capacity_changed();
-                                // Put overlay back as latest desired.
-                                let mut guard = shared.desired_overlay.lock();
-                                if guard.is_none() {
-                                    *guard = Some(overlay);
-                                }
-                                continue;
-                            }
-                        }
-                    }
+                (surface_w, surface_h, true)
+            } else {
+                (overlay.video_width, overlay.video_height, false)
+            };
+            // A caption buffer takes the surface's shape with the canvas
+            // centred in it. The surface scales it evenly, so captions
+            // keep their shape and sit on the letterboxed picture.
+            let (buf_w, buf_h, canvas_x, canvas_y) = if clear_only {
+                (geom_w, geom_h, 0, 0)
+            } else {
+                fit_canvas(geom_w, geom_h, surface_w, surface_h, MAX_BUFFER_PIXELS)
+                    .unwrap_or((geom_w, geom_h, 0, 0))
+            };
 
-                    let lease = match active_lease.as_ref() {
-                        Some(l) => l,
-                        None => continue,
-                    };
+            // Propagate geometry failure (C4).
+            window
+                .set_buffers_geometry(
+                    buf_w as i32,
+                    buf_h as i32,
+                    Some(HardwareBufferFormat::R8G8B8A8_UNORM),
+                )
+                .map_err(|e| format!("subtitle geometry: {e:?}"))?;
 
-                    // Cancellation/loss check before native (C3).
-                    if backend.is_suspended()
-                        || backend.subtitle_surface_binding().map(|b| b.id()) != leased_id
-                    {
-                        if let Some(lease) = active_lease.take() {
-                            lease.release_healthy();
-                        }
-                        leased_id = None;
-                        continue;
-                    }
-
-                    let window = match backend.import_window_for_lease(lease) {
-                        Ok(w) => w,
-                        Err(e) => return Err(e),
-                    };
-
-                    // The surface's own size: ANativeWindow_getWidth reports the
-                    // consumer's default size, whatever geometry was set.
-                    let surface_w = window.width().max(0) as u32;
-                    let surface_h = window.height().max(0) as u32;
-                    let (geom_w, geom_h, clear_only) = if overlay.clear_with_surface_geometry
-                        || overlay.video_width == 0
-                        || overlay.video_height == 0
-                    {
-                        // Actual current surface geometry for empty clear (C15).
-                        if surface_w == 0 || surface_h == 0 {
-                            continue;
-                        }
-                        (surface_w, surface_h, true)
-                    } else {
-                        (overlay.video_width, overlay.video_height, false)
-                    };
-                    // A caption buffer takes the surface's shape with the canvas
-                    // centred in it. The surface scales it evenly, so captions
-                    // keep their shape and sit on the letterboxed picture.
-                    let (buf_w, buf_h, canvas_x, canvas_y) = if clear_only {
-                        (geom_w, geom_h, 0, 0)
-                    } else {
-                        fit_canvas(geom_w, geom_h, surface_w, surface_h, MAX_BUFFER_PIXELS)
-                            .unwrap_or((geom_w, geom_h, 0, 0))
-                    };
-
-                    // Propagate geometry failure (C4).
-                    window
-                        .set_buffers_geometry(
-                            buf_w as i32,
-                            buf_h as i32,
-                            Some(HardwareBufferFormat::R8G8B8A8_UNORM),
-                        )
-                        .map_err(|e| format!("subtitle geometry: {e:?}"))?;
-
-                    // Recheck after geometry.
-                    if backend.is_suspended()
-                        || backend.subtitle_surface_binding().map(|b| b.id()) != leased_id
-                    {
-                        continue;
-                    }
-
-                    let mut guard = window
-                        .lock(None)
-                        .map_err(|e| format!("subtitle lock: {e:?}"))?;
-
-                    // Use actual locked buffer format/dims/pitch/bounded length (C4).
-                    let Some(bpp) = guard.format().bytes_per_pixel() else {
-                        return Err("subtitle locked buffer format has no bytes_per_pixel".into());
-                    };
-                    let dst_stride = guard.stride();
-                    let dst_height = guard.height();
-                    let dst_width = guard.width();
-                    let Some(dst) = guard.bytes() else {
-                        return Err("subtitle locked buffer has no writable bytes".into());
-                    };
-                    let expected = dst_stride
-                        .checked_mul(dst_height)
-                        .and_then(|n| n.checked_mul(bpp))
-                        .ok_or_else(|| "subtitle buffer size overflow".to_string())?;
-                    if dst.len() < expected {
-                        return Err("subtitle locked buffer shorter than stride*height*bpp".into());
-                    }
-
-                    // Clear.
-                    for b in dst.iter_mut() {
-                        b.write(0);
-                    }
-
-                    if !clear_only && !overlay.images.is_empty() {
-                        // Pitch in pixels for compose; feed the locked uninit slice straight into the scanline compositor.
-                        let pitch_px = if bpp == 0 { 0 } else { dst_stride };
-                        let (x, y) = if dst_width == buf_w as usize && dst_height == buf_h as usize {
-                            (canvas_x as usize, canvas_y as usize)
-                        } else {
-                            (0, 0)
-                        };
-                        let init = &mut dst[..expected];
-                        let start = ((y * pitch_px + x) * bpp).min(init.len());
-                        compose_straight_uninit(
-                            &mut init[start..],
-                            pitch_px,
-                            (dst_height - y).min(geom_h as usize),
-                            &overlay.images,
-                            overlay.video_width.max(1),
-                            &mut row_scratch,
-                        );
-                    }
-                    drop(guard);
-                    // NativeWindowBufferLockGuard drop posts.
-                }
+            // Recheck after geometry.
+            if backend.is_suspended()
+                || backend.subtitle_surface_binding().map(|b| b.id()) != leased_id
+            {
+                continue;
             }
+
+            let mut guard = window
+                .lock(None)
+                .map_err(|e| format!("subtitle lock: {e:?}"))?;
+
+            // Use actual locked buffer format/dims/pitch/bounded length (C4).
+            let Some(bpp) = guard.format().bytes_per_pixel() else {
+                return Err("subtitle locked buffer format has no bytes_per_pixel".into());
+            };
+            let dst_stride = guard.stride();
+            let dst_height = guard.height();
+            let dst_width = guard.width();
+            let Some(dst) = guard.bytes() else {
+                return Err("subtitle locked buffer has no writable bytes".into());
+            };
+            let expected = dst_stride
+                .checked_mul(dst_height)
+                .and_then(|n| n.checked_mul(bpp))
+                .ok_or_else(|| "subtitle buffer size overflow".to_string())?;
+            if dst.len() < expected {
+                return Err("subtitle locked buffer shorter than stride*height*bpp".into());
+            }
+
+            // Clear.
+            for b in dst.iter_mut() {
+                b.write(0);
+            }
+
+            if !clear_only && !overlay.images.is_empty() {
+                // Pitch in pixels for compose; feed the locked uninit slice straight into the scanline compositor.
+                let pitch_px = if bpp == 0 { 0 } else { dst_stride };
+                let (x, y) = if dst_width == buf_w as usize && dst_height == buf_h as usize {
+                    (canvas_x as usize, canvas_y as usize)
+                } else {
+                    (0, 0)
+                };
+                let init = &mut dst[..expected];
+                let start = ((y * pitch_px + x) * bpp).min(init.len());
+                compose_straight_uninit(
+                    &mut init[start..],
+                    pitch_px,
+                    (dst_height - y).min(geom_h as usize),
+                    &overlay.images,
+                    overlay.video_width.max(1),
+                    &mut row_scratch,
+                );
+            }
+            drop(guard);
+            // NativeWindowBufferLockGuard drop posts.
         }
 
         #[cfg(not(target_os = "android"))]

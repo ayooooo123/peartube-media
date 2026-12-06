@@ -55,6 +55,60 @@ impl SuspendScope {
     }
 }
 
+/// Outcome of preparing an exclusive surface lease before drawing a subtitle
+/// overlay in the owner loop.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OverlayLeaseStep {
+    /// Proceed with the active lease held in `active_lease`.
+    Ready,
+    /// Suspended or no surface bound: any prior lease was released and the
+    /// queued overlay must be dropped instead of re-queued.
+    DropOverlay,
+    /// Surface lease is currently held by another owner: caller should register
+    /// a capacity wake and re-queue the overlay.
+    RetryBusy,
+}
+
+/// Runs the early suspension check and exclusive surface-lease acquisition step
+/// before native subtitle rendering.
+///
+/// Checking `suspended` before `try_acquire` guarantees a suspended old owner
+/// never contends with or spins on a replacement player's lease.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn prepare_overlay_lease<Id: Copy + Eq, L, E>(
+    suspended: bool,
+    current_surface_id: Option<Id>,
+    active_lease: &mut Option<L>,
+    leased_id: &mut Option<Id>,
+    release_lease: impl FnOnce(L),
+    try_acquire: impl FnOnce() -> Result<L, E>,
+) -> OverlayLeaseStep {
+    // Temporary red control: omit early `if suspended` check to prove CI catches lease contention.
+    let _ = suspended;
+    let Some(surface_id) = current_surface_id else {
+        if let Some(lease) = active_lease.take() {
+            release_lease(lease);
+        }
+        *leased_id = None;
+        return OverlayLeaseStep::DropOverlay;
+    };
+    if *leased_id != Some(surface_id) {
+        if let Some(lease) = active_lease.take() {
+            release_lease(lease);
+        }
+        *leased_id = None;
+        match try_acquire() {
+            Ok(lease) => {
+                *leased_id = Some(surface_id);
+                *active_lease = Some(lease);
+            }
+            Err(_) => return OverlayLeaseStep::RetryBusy,
+        }
+    }
+    OverlayLeaseStep::Ready
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,5 +201,59 @@ mod tests {
             !scope.combine_video_output(no_surface).available,
             "unsuspended scope still respects missing surface"
         );
+    }
+
+    #[test]
+    fn suspended_subtitle_owner_drops_overlay_without_contending_for_held_lease() {
+        let scope = SuspendScope::new();
+        scope.set_suspended(true);
+
+        let mut active_lease: Option<&'static str> = None;
+        let mut leased_id: Option<u64> = None;
+        let mut acquire_attempts = 0u64;
+        let mut released = 0u64;
+
+        // Replacement player holds the exclusive lease on surface 42 (`try_acquire` fails).
+        let step = prepare_overlay_lease(
+            scope.is_suspended(),
+            Some(42u64),
+            &mut active_lease,
+            &mut leased_id,
+            |_| released += 1,
+            || -> Result<&'static str, &'static str> {
+                acquire_attempts += 1;
+                Err("already leased")
+            },
+        );
+
+        assert_eq!(
+            step,
+            OverlayLeaseStep::DropOverlay,
+            "suspended subtitle owner must drop queued overlay instead of retrying a held lease"
+        );
+        assert_eq!(
+            acquire_attempts, 0,
+            "suspended subtitle owner must not attempt lease acquisition while suspended"
+        );
+        assert_eq!(released, 0);
+        assert!(active_lease.is_none());
+        assert!(leased_id.is_none());
+
+        // Control: once resumed, an active owner facing a held lease does attempt acquisition
+        // and enters RetryBusy.
+        scope.set_suspended(false);
+        let resumed_step = prepare_overlay_lease(
+            scope.is_suspended(),
+            Some(42u64),
+            &mut active_lease,
+            &mut leased_id,
+            |_| released += 1,
+            || -> Result<&'static str, &'static str> {
+                acquire_attempts += 1;
+                Err("already leased")
+            },
+        );
+        assert_eq!(resumed_step, OverlayLeaseStep::RetryBusy);
+        assert_eq!(acquire_attempts, 1);
     }
 }

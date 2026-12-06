@@ -23,7 +23,7 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
       - uses: Swatinem/rust-cache@v2
-      - name: Run target-agnostic suspend_scope, resume_paused, and start_paused tests
+      - name: Run target-agnostic suspend_scope, subtitle lease, and resume_paused tests
         run: cargo test -p player --lib -- suspend_scope
       - name: Check Android arm64 player tests compile
         run: cargo check -p player --lib --tests --target aarch64-linux-android

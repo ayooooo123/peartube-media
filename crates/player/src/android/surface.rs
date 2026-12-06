@@ -144,6 +144,9 @@ pub(crate) struct SurfaceBindingInner {
     pending_dup_slots: Mutex<[Option<SurfaceId>; TOTAL_SURFACE_CREDITS]>,
     /// Test/host marker that native ownership remains.
     handles_retained: AtomicBool,
+    /// Number of `try_acquire_lease` attempts on this binding (test hook).
+    #[cfg(test)]
+    lease_acquire_attempts: AtomicU64,
 }
 
 impl SurfaceBindingInner {
@@ -165,6 +168,11 @@ impl SurfaceBindingInner {
     pub(crate) fn mark_native_handles_retained_for_test(&self) {
         self.handles_retained.store(true, Ordering::SeqCst);
         self.handles.lock().retained_marker = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lease_acquire_attempts_for_test(&self) -> u64 {
+        self.lease_acquire_attempts.load(Ordering::SeqCst)
     }
 
     /// Complete retirement only when native ownership is gone. Errors quarantine.
@@ -548,6 +556,8 @@ impl SurfaceBinding {
     }
 
     pub fn try_acquire_lease(&self) -> Result<SurfaceBindingLease, SurfaceBindError> {
+        #[cfg(test)]
+        self.0.lease_acquire_attempts.fetch_add(1, Ordering::SeqCst);
         let mut state = self.0.state.lock();
         match &mut *state {
             BindingPhase::Active { lease_holder } => {
@@ -856,6 +866,8 @@ impl SurfaceRegistry {
             capacity_wake: Mutex::new(None),
             pending_dup_slots: Mutex::new([None; TOTAL_SURFACE_CREDITS]),
             handles_retained: AtomicBool::new(false),
+            #[cfg(test)]
+            lease_acquire_attempts: AtomicU64::new(0),
         });
         inner.slots[slot] = SlotState::Committed(binding_inner);
         Ok(slot)
@@ -883,6 +895,8 @@ impl SurfaceRegistry {
             capacity_wake: Mutex::new(None),
             pending_dup_slots: Mutex::new([None; TOTAL_SURFACE_CREDITS]),
             handles_retained: AtomicBool::new(false),
+            #[cfg(test)]
+            lease_acquire_attempts: AtomicU64::new(0),
         });
         inner.slots[slot] = SlotState::Committed(binding_inner);
         Ok(())
@@ -1356,6 +1370,8 @@ impl JavaSurfaceReservation {
             capacity_wake: Mutex::new(None),
             pending_dup_slots: Mutex::new([None; TOTAL_SURFACE_CREDITS]),
             handles_retained: AtomicBool::new(false),
+            #[cfg(test)]
+            lease_acquire_attempts: AtomicU64::new(0),
         });
 
         inner.slots[self.slot_index] = SlotState::Committed(binding_inner.clone());
@@ -1475,6 +1491,8 @@ impl NativeSurfaceReservation {
             capacity_wake: Mutex::new(None),
             pending_dup_slots: Mutex::new([None; TOTAL_SURFACE_CREDITS]),
             handles_retained: AtomicBool::new(false),
+            #[cfg(test)]
+            lease_acquire_attempts: AtomicU64::new(0),
         });
 
         inner.slots[self.slot_index] = SlotState::Committed(binding_inner.clone());
