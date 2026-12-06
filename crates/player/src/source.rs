@@ -2,7 +2,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
@@ -12,6 +12,16 @@ const CHUNK_SIZE: usize = 512 * 1024; // 512 KiB per read (matches Hyperblobs bl
 /// full: resume reading as soon as the consumer advances by 1 MiB instead of
 /// idling until `keep + CHUNK_SIZE` (8.5 MiB, ~34 s at 2 Mbps) is consumed.
 const REFILL_HYSTERESIS: usize = 1024 * 1024; // 1 MiB (2 chunks)
+/// Maximum forward distance past `head_pos` that `ReadAheadSource::seek` will
+/// wait to drain on the active read-ahead stream instead of wiping the ring and
+/// tearing down/re-handshaking the underlying HTTP/HTTPS connection.
+const FORWARD_DRAIN_MAX: u64 = 2 * 1024 * 1024; // 2 MiB
+/// Maximum idle time without forward `head_pos` progress during a forward-drain
+/// seek before falling back to an explicit underlying `seek()`.
+const FORWARD_DRAIN_IDLE_TIMEOUT: Duration = Duration::from_millis(250);
+/// Hard cap on total time spent draining forward before falling back to an
+/// explicit underlying `seek()`.
+const FORWARD_DRAIN_TOTAL_TIMEOUT: Duration = Duration::from_millis(750);
 /// TCP/TLS connect timeout for HTTP sources so dead hosts fail fast instead of
 /// blocking `open_source` or reconnects indefinitely.
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -24,6 +34,9 @@ const HTTP_PER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const LIVE_HTTP_PER_READ_TIMEOUT: Duration = Duration::from_secs(20);
 /// Timeout for sending HTTP request headers and receiving response headers.
 const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Cumulative retry window across transient read/realign failures before
+/// surfacing a fatal error and parking the worker until a new user seek or stop.
+const READ_RETRY_BUDGET: Duration = Duration::from_secs(30);
 
 pub trait ReadSeekSend: Read + Seek + Send + 'static {}
 impl<T: Read + Seek + Send + 'static> ReadSeekSend for T {}
@@ -107,8 +120,15 @@ struct RingState {
     ring_start: usize,
     eof: bool,
     fatal_error: Option<String>,
-    seek_req: Option<SeekFrom>,
+    seek_req: Option<(u64, SeekFrom)>,
+    seek_req_id: u64,
     seek_res: Option<std::io::Result<u64>>,
+    /// Consumer is waiting for the active stream to read forward to this offset
+    /// without resetting the ring or re-seeking the underlying reader.
+    forward_target: Option<u64>,
+    /// Incremented whenever the worker encounters a read error so a waiting
+    /// forward-drain seek immediately falls back to an explicit seek.
+    read_error_gen: u64,
     suspended: bool,
     stop: bool,
     /// `false` for unbounded/live HTTP streams: in-ring rewinds still succeed
@@ -189,6 +209,7 @@ impl SourceMonitor {
         let mut state = self.shared.state.lock();
         state.suspended = true;
         self.shared.worker_cv.notify_all();
+        self.shared.consumer_cv.notify_all();
     }
 
     pub fn resume(&self) {
@@ -216,7 +237,12 @@ pub struct ReadAheadSource {
 
 impl ReadAheadSource {
     pub fn new(reader: Box<dyn ReadSeekSend>) -> Self {
-        Self::new_inner(reader, true, None, false)
+        Self::new_inner(reader, true, None, false, READ_RETRY_BUDGET)
+    }
+
+    #[cfg(test)]
+    fn with_retry_budget(reader: Box<dyn ReadSeekSend>, retry_budget: Duration) -> Self {
+        Self::new_inner(reader, true, None, false, retry_budget)
     }
 
     /// Wraps a host-provided [`ByteSource`] with read-ahead buffering and wires
@@ -226,11 +252,11 @@ impl ReadAheadSource {
         let cancel_target = Arc::clone(&source);
         let on_stop: StopHook = Arc::new(move || cancel_target.cancel());
         let reader: Box<dyn ReadSeekSend> = Box::new(ByteSourceReader { source, pos: 0 });
-        Self::new_inner(reader, seekable, Some(on_stop), true)
+        Self::new_inner(reader, seekable, Some(on_stop), true, READ_RETRY_BUDGET)
     }
 
     fn new_live(reader: Box<dyn ReadSeekSend>, on_stop: StopHook) -> Self {
-        Self::new_inner(reader, false, Some(on_stop), false)
+        Self::new_inner(reader, false, Some(on_stop), false, READ_RETRY_BUDGET)
     }
 
     fn new_inner(
@@ -238,6 +264,7 @@ impl ReadAheadSource {
         seekable: bool,
         on_stop: Option<StopHook>,
         join_on_stop: bool,
+        retry_budget: Duration,
     ) -> Self {
         let shared = Arc::new(SharedRing {
             state: Mutex::new(RingState {
@@ -250,7 +277,10 @@ impl ReadAheadSource {
                 eof: false,
                 fatal_error: None,
                 seek_req: None,
+                seek_req_id: 0,
                 seek_res: None,
+                forward_target: None,
+                read_error_gen: 0,
                 suspended: false,
                 stop: false,
                 seekable,
@@ -269,7 +299,7 @@ impl ReadAheadSource {
             .spawn(move || {
                 #[cfg(target_os = "macos")]
                 crate::clock::pin_ecore();
-                worker_loop(reader, shared_clone);
+                worker_loop(reader, shared_clone, retry_budget);
             })
             .expect("failed to spawn source read-ahead thread");
 
@@ -387,13 +417,21 @@ impl Seek for ReadAheadSource {
             SeekFrom::End(_) => None,
         };
 
-        if let Some(target_pos) = target {
-            if target_pos >= state.tail_pos && target_pos <= state.head_pos {
-                // Free in-buffer seek!
-                state.cur_pos = target_pos;
+        let is_position_query = matches!(pos, SeekFrom::Current(0));
+        if let Some(target_pos) = target
+            && target_pos >= state.tail_pos
+            && target_pos <= state.head_pos
+            && (is_position_query || state.fatal_error.is_none() || !state.seekable)
+        {
+            // Free in-buffer seek (or pure `SeekFrom::Current(0)` position
+            // query). When a seekable source is parked on `fatal_error`, route
+            // real seeks through the worker so `fatal_error` clears and
+            // reading resumes cleanly.
+            state.cur_pos = target_pos;
+            if !is_position_query {
                 self.shared.worker_cv.notify_one();
-                return Ok(target_pos);
             }
+            return Ok(target_pos);
         }
 
         if !state.seekable {
@@ -403,15 +441,82 @@ impl Seek for ReadAheadSource {
             ));
         }
 
+        // For a modest forward jump ahead of `head_pos` that still fits inside
+        // the ring without evicting past `cur_pos`, wait briefly for the active
+        // read-ahead stream to deliver those bytes rather than resetting the
+        // ring and forcing a fresh HTTP/TLS reconnect.
+        if let Some(target_pos) = target
+            && target_pos > state.head_pos
+            && target_pos - state.head_pos <= FORWARD_DRAIN_MAX
+            && target_pos.saturating_sub(state.tail_pos) <= state.capacity as u64
+            && !state.eof
+            && !state.suspended
+            && state.fatal_error.is_none()
+        {
+            state.forward_target = Some(target_pos);
+            self.shared.worker_cv.notify_one();
+            let start = Instant::now();
+            let mut last_progress = start;
+            let mut last_head = state.head_pos;
+            let err_gen = state.read_error_gen;
+            let drained = loop {
+                if state.stop {
+                    break false;
+                }
+                if target_pos >= state.tail_pos && target_pos <= state.head_pos {
+                    state.cur_pos = target_pos;
+                    break true;
+                }
+                if state.eof
+                    || state.suspended
+                    || state.fatal_error.is_some()
+                    || state.read_error_gen != err_gen
+                {
+                    break false;
+                }
+                if state.head_pos > last_head {
+                    last_head = state.head_pos;
+                    last_progress = Instant::now();
+                }
+                let now = Instant::now();
+                let deadline = (last_progress + FORWARD_DRAIN_IDLE_TIMEOUT)
+                    .min(start + FORWARD_DRAIN_TOTAL_TIMEOUT);
+                if now >= deadline {
+                    break false;
+                }
+                if !state.starved {
+                    self.shared.set_starved(&mut state, true);
+                    continue;
+                }
+                self.shared.consumer_cv.wait_until(&mut state, deadline);
+            };
+            state.forward_target = None;
+            self.shared.set_starved(&mut state, false);
+            if drained {
+                self.shared.worker_cv.notify_one();
+                return Ok(target_pos);
+            }
+            if state.stop {
+                return Err(stopped_error());
+            }
+            if target_pos >= state.tail_pos && target_pos <= state.head_pos {
+                state.cur_pos = target_pos;
+                self.shared.worker_cv.notify_one();
+                return Ok(target_pos);
+            }
+        }
+
         // Relative seeks use the consumer cursor, not the worker's read-ahead
         // cursor. Only end-relative seeks depend on the underlying source.
-        state.seek_req = Some(target.map(SeekFrom::Start).unwrap_or(pos));
+        state.seek_req_id = state.seek_req_id.wrapping_add(1);
+        let req_id = state.seek_req_id;
+        state.seek_req = Some((req_id, target.map(SeekFrom::Start).unwrap_or(pos)));
         state.seek_res = None;
         self.shared.worker_cv.notify_one();
 
         // The worker may sit in a network read that has not returned: the
         // seek waits for bytes like a read does.
-        while state.seek_req.is_some() && !state.stop {
+        while state.seek_req.is_some_and(|(id, _)| id == req_id) && !state.stop {
             if !state.starved {
                 self.shared.set_starved(&mut state, true);
                 continue;
@@ -419,6 +524,13 @@ impl Seek for ReadAheadSource {
             self.shared.consumer_cv.wait(&mut state);
         }
         self.shared.set_starved(&mut state, false);
+
+        if state.stop {
+            if state.seek_req.is_some_and(|(id, _)| id == req_id) {
+                state.seek_req = None;
+            }
+            return Err(stopped_error());
+        }
 
         match state.seek_res.take() {
             Some(Ok(new_pos)) => Ok(new_pos),
@@ -429,11 +541,16 @@ impl Seek for ReadAheadSource {
     }
 }
 
-fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
+fn worker_loop(
+    mut reader: Box<dyn ReadSeekSend>,
+    shared: Arc<SharedRing>,
+    retry_budget: Duration,
+) {
     let mut failure_start: Option<std::time::Instant> = None;
     let mut backoff = Duration::from_millis(50);
     let mut temp_buf = vec![0u8; CHUNK_SIZE];
     let mut refilling = true;
+    let mut needs_realign = false;
 
     let mut state = shared.state.lock();
     loop {
@@ -441,14 +558,16 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
             break;
         }
 
-        if let Some(seek_from) = state.seek_req {
-            // An HTTP source drains a short forward hop from its open
-            // response, which blocks while the peer withholds bytes: seek
-            // with the ring unlocked so a stop never waits behind it. The
-            // request stays posted until its result is in.
+        if let Some((req_id, seek_from)) = state.seek_req {
+            // Seek with the ring unlocked so a stop never waits behind it.
+            // The request stays posted until its result is in.
             let res = source_io(&mut state, || reader.seek(seek_from));
             if state.stop {
                 break;
+            }
+            if state.seek_req.is_none_or(|(id, _)| id != req_id) {
+                needs_realign = true;
+                continue;
             }
             match res {
                 Ok(new_pos) => {
@@ -461,9 +580,14 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
                     failure_start = None;
                     backoff = Duration::from_millis(50);
                     refilling = true;
+                    needs_realign = false;
                     state.seek_res = Some(Ok(new_pos));
                 }
                 Err(e) => {
+                    // Underlying reader position may have moved or reset on
+                    // failure; preserve the existing ring/cursor and realign
+                    // back to `state.head_pos` before appending new bytes.
+                    needs_realign = true;
                     state.seek_res = Some(Err(e));
                 }
             }
@@ -483,6 +607,13 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
             continue;
         }
 
+        if state.fatal_error.is_some() {
+            // Fatal error stands until a new user seek or stop; park cleanly
+            // instead of spinning on failing reads or realigns.
+            shared.worker_cv.wait(&mut state);
+            continue;
+        }
+
         // Keep 1/8 of the ring (~8 MiB) warm behind the consumer's tongue so
         // Cluster CRC probes and MP4 chunk interleaves never fall off the tail,
         // and reserve that 1/8 ahead-cap (`max_ahead = capacity - keep`) so the
@@ -492,7 +623,13 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
         let max_ahead = (state.capacity as u64).saturating_sub(keep);
         let refill = (REFILL_HYSTERESIS as u64).min(max_ahead);
         let ahead = state.head_pos.saturating_sub(state.cur_pos);
-        if ahead >= max_ahead {
+        let forward_need = state
+            .forward_target
+            .and_then(|t| t.checked_sub(state.head_pos))
+            .unwrap_or(0);
+        if forward_need > 0 {
+            refilling = true;
+        } else if ahead >= max_ahead {
             refilling = false;
         } else if !refilling && max_ahead.saturating_sub(ahead) >= refill {
             refilling = true;
@@ -512,7 +649,7 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
             continue;
         }
 
-        let ahead_room = (max_ahead - ahead) as usize;
+        let ahead_room = (max_ahead.saturating_sub(ahead) as usize).max(forward_need as usize);
         let write_room = (state.capacity - buffered).min(ahead_room);
         let read_amount = temp_buf.len().min(write_room);
         let ring_write_offset = ((state.ring_start as u64 + (state.head_pos - state.tail_pos))
@@ -521,11 +658,56 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
             continue;
         }
 
+        if needs_realign && state.seekable {
+            let resume_pos = state.head_pos;
+            let realign_res = source_io(&mut state, || reader.seek(SeekFrom::Start(resume_pos)));
+            if state.stop {
+                break;
+            }
+            if state.seek_req.is_some() {
+                continue;
+            }
+            let err_msg = match realign_res {
+                Ok(pos) if pos == resume_pos => {
+                    // Do not reset `failure_start` or `backoff` here:
+                    // `HttpSource::seek` only updates the offset without
+                    // delivering bytes, so retry budget resets only once
+                    // bytes arrive or a new user seek succeeds.
+                    needs_realign = false;
+                    None
+                }
+                Ok(other_pos) => Some(format!(
+                    "realign seek landed at {other_pos}, expected {resume_pos}"
+                )),
+                Err(e) => Some(e.to_string()),
+            };
+            if let Some(msg) = err_msg {
+                state.read_error_gen = state.read_error_gen.wrapping_add(1);
+                shared.consumer_cv.notify_all();
+                let is_suspended = state.suspended;
+                if failure_start.is_none() {
+                    failure_start = Some(std::time::Instant::now());
+                }
+                if !is_suspended && failure_start.unwrap().elapsed() >= retry_budget {
+                    state.fatal_error = Some(msg);
+                    shared.consumer_cv.notify_all();
+                } else {
+                    let retry_in = backoff;
+                    backoff = (backoff * 2).min(Duration::from_millis(1000));
+                    shared.worker_cv.wait_for(&mut state, retry_in);
+                }
+            }
+            continue;
+        }
+
         let read_result = source_io(&mut state, || reader.read(&mut temp_buf[..read_amount]));
         if state.stop {
             break;
         }
         if state.seek_req.is_some() {
+            if state.seekable {
+                needs_realign = true;
+            }
             continue;
         }
 
@@ -533,6 +715,7 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
             Ok(0) => {
                 state.eof = true;
                 failure_start = None;
+                backoff = Duration::from_millis(50);
                 shared.consumer_cv.notify_all();
             }
             Ok(n) => {
@@ -549,27 +732,26 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
                 shared.consumer_cv.notify_all();
             }
             Err(e) => {
+                state.read_error_gen = state.read_error_gen.wrapping_add(1);
+                shared.consumer_cv.notify_all();
+                if state.seekable {
+                    needs_realign = true;
+                }
                 let is_suspended = state.suspended;
                 if failure_start.is_none() {
                     failure_start = Some(std::time::Instant::now());
                 }
                 let elapsed = failure_start.unwrap().elapsed();
-                if !is_suspended && elapsed > Duration::from_secs(30) {
+                if !is_suspended && elapsed >= retry_budget {
                     state.fatal_error = Some(e.to_string());
                     shared.consumer_cv.notify_all();
                 } else {
                     let retry_in = backoff;
                     backoff = (backoff * 2).min(Duration::from_millis(1000));
-                    let resume_pos = state.head_pos;
                     // Back off before reconnecting; a stop or a seek ends the
-                    // wait early.
+                    // wait early. Next iteration realigns to `state.head_pos`
+                    // before reading again.
                     shared.worker_cv.wait_for(&mut state, retry_in);
-                    if state.stop {
-                        break;
-                    }
-                    if state.seek_req.is_none() {
-                        let _ = source_io(&mut state, || reader.seek(SeekFrom::Start(resume_pos)));
-                    }
                 }
             }
         }
@@ -907,17 +1089,30 @@ fn should_try_streaming_http_fallback(url: &str, err: &oxideav_core::error::Erro
         || msg.contains("Accept-Ranges")
 }
 
+fn http_source_config() -> oxideav_http::HttpConfig {
+    oxideav_http::HttpConfig::builder()
+        .range_probe(true)
+        // `ReadAheadSource::seek` owns the deadline-bounded, cancellable 2 MiB
+        // forward drain. Setting `seek_drain_max(0)` ensures any fallback to
+        // `HttpSource::seek` drops the slow body immediately and issues a fresh
+        // `Range` GET instead of starting a second unbounded drain.
+        .seek_drain_max(0)
+        // `ReadAheadSource::worker_loop` owns reconnect backoff and checks
+        // `seek_req` between attempts; disabling inner retries avoids stalling
+        // a pending seek for 10-30 s behind old-offset retries.
+        .read_retries(0)
+        .timeout_connect(Some(HTTP_CONNECT_TIMEOUT))
+        .timeout_send_request(Some(HTTP_HEADER_TIMEOUT))
+        .timeout_recv_response(Some(HTTP_HEADER_TIMEOUT))
+        .timeout_per_read(Some(HTTP_PER_READ_TIMEOUT))
+        .build()
+}
+
 /// Opens a URL (http, https with the `https` feature, or file) with
 /// read-ahead ring buffering.
 pub fn open_source(url: &str) -> std::io::Result<ReadAheadSource> {
     if url.starts_with("http://") || url.starts_with("https://") {
-        let cfg = oxideav_http::HttpConfig::builder()
-            .range_probe(true)
-            .timeout_connect(Some(HTTP_CONNECT_TIMEOUT))
-            .timeout_send_request(Some(HTTP_HEADER_TIMEOUT))
-            .timeout_recv_response(Some(HTTP_HEADER_TIMEOUT))
-            .timeout_per_read(Some(HTTP_PER_READ_TIMEOUT))
-            .build();
+        let cfg = http_source_config();
         match oxideav_http::HttpSource::open_with_config(url, &cfg) {
             Ok(http) => Ok(ReadAheadSource::new(Box::new(http))),
             Err(e) if should_try_streaming_http_fallback(url, &e) => {
@@ -1408,5 +1603,993 @@ mod tests {
             src.state.lock().2,
             "worker thread must have exited and been joined before Drop returned"
         );
+    }
+
+    #[test]
+    fn http_source_config_disables_inner_drain_and_inner_retries() {
+        let cfg = http_source_config();
+        assert!(cfg.range_probe());
+        assert_eq!(cfg.seek_drain_max(), 0);
+        assert_eq!(cfg.read_retries(), 0);
+        assert_eq!(cfg.timeout_connect(), Some(HTTP_CONNECT_TIMEOUT));
+        assert_eq!(cfg.timeout_send_request(), Some(HTTP_HEADER_TIMEOUT));
+        assert_eq!(cfg.timeout_recv_response(), Some(HTTP_HEADER_TIMEOUT));
+        assert_eq!(cfg.timeout_per_read(), Some(HTTP_PER_READ_TIMEOUT));
+    }
+
+    #[test]
+    fn modest_forward_seek_drains_active_stream_without_reseeking() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct GatedChunkReader {
+            bytes: Cursor<Vec<u8>>,
+            reads: usize,
+            entered: Option<mpsc::Sender<()>>,
+            release: Option<mpsc::Receiver<()>>,
+            seeks: Arc<AtomicUsize>,
+        }
+
+        impl Read for GatedChunkReader {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                if self.reads == 2 {
+                    if let Some(tx) = self.entered.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release.take() {
+                        rx.recv_timeout(Duration::from_secs(5))
+                            .map_err(std::io::Error::other)?;
+                    }
+                }
+                let take = out.len().min(16 * 1024);
+                self.bytes.read(&mut out[..take])
+            }
+        }
+
+        impl Seek for GatedChunkReader {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.seeks.fetch_add(1, Ordering::SeqCst);
+                self.bytes.seek(pos)
+            }
+        }
+
+        let total = 4 * 1024 * 1024;
+        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let seeks = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut source = ReadAheadSource::new(Box::new(GatedChunkReader {
+            bytes: Cursor::new(payload.clone()),
+            reads: 0,
+            entered: Some(entered_tx),
+            release: Some(release_rx),
+            seeks: Arc::clone(&seeks),
+        }));
+        let shared = Arc::clone(&source.shared);
+
+        // Read 1 byte after the initial 16 KiB TLS-record-sized chunk arrives.
+        let mut first = [0u8; 1];
+        source.read_exact(&mut first).unwrap();
+        assert_eq!(first[0], payload[0]);
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let target: u64 = 512 * 1024;
+        let seeker = std::thread::spawn(move || {
+            let pos = source.seek(SeekFrom::Start(target)).unwrap();
+            let mut got = [0u8; 16];
+            source.read_exact(&mut got).unwrap();
+            // Tail was preserved during forward drain, so rewinding to 0 stays in RAM.
+            let back = source.seek(SeekFrom::Start(0)).unwrap();
+            (pos, got, back)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        {
+            let mut st = shared.state.lock();
+            while st.forward_target != Some(target) {
+                assert!(Instant::now() < deadline, "forward_target was not set");
+                shared.worker_cv.wait_until(&mut st, deadline);
+            }
+        }
+        // Release the active stream so it delivers up to `target` without seeking.
+        release_tx.send(()).unwrap();
+
+        let (pos, got, back) = seeker.join().unwrap();
+        assert_eq!(pos, target);
+        assert_eq!(&got, &payload[target as usize..target as usize + 16]);
+        assert_eq!(back, 0);
+        assert_eq!(
+            seeks.load(Ordering::SeqCst),
+            0,
+            "modest forward seek must drain on the active stream without calling underlying seek()"
+        );
+    }
+
+    #[test]
+    fn large_forward_and_backward_out_of_ring_seeks_reseek_underlying_reader() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingCursor {
+            bytes: Cursor<Vec<u8>>,
+            seeks: Arc<AtomicUsize>,
+        }
+
+        impl Read for CountingCursor {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let take = out.len().min(64 * 1024);
+                self.bytes.read(&mut out[..take])
+            }
+        }
+
+        impl Seek for CountingCursor {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.seeks.fetch_add(1, Ordering::SeqCst);
+                self.bytes.seek(pos)
+            }
+        }
+
+        // Large enough to exceed FORWARD_DRAIN_MAX (2 MiB) plus initial read-ahead.
+        let total = RING_CAPACITY + (FORWARD_DRAIN_MAX as usize) + 512 * 1024;
+        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let seeks = Arc::new(AtomicUsize::new(0));
+        let mut source = ReadAheadSource::new(Box::new(CountingCursor {
+            bytes: Cursor::new(payload.clone()),
+            seeks: Arc::clone(&seeks),
+        }));
+
+        let far_target = (total - 64 * 1024) as u64;
+        assert_eq!(
+            source.seek(SeekFrom::Start(far_target)).unwrap(),
+            far_target
+        );
+        assert!(
+            seeks.load(Ordering::SeqCst) >= 1,
+            "large forward seek beyond FORWARD_DRAIN_MAX must issue an underlying seek"
+        );
+        let mut got = [0u8; 8];
+        source.read_exact(&mut got).unwrap();
+        assert_eq!(&got, &payload[far_target as usize..far_target as usize + 8]);
+
+        let before_back = seeks.load(Ordering::SeqCst);
+        assert_eq!(source.seek(SeekFrom::Start(128)).unwrap(), 128);
+        assert!(
+            seeks.load(Ordering::SeqCst) > before_back,
+            "backward seek behind tail_pos must issue an underlying seek"
+        );
+        source.read_exact(&mut got).unwrap();
+        assert_eq!(&got, &payload[128..136]);
+    }
+
+    #[test]
+    fn forward_drain_exits_promptly_on_stop_and_eof() {
+        // Case 1: stop() unblocks a pending forward-drain seek immediately.
+        {
+            struct BlockedReader {
+                reads: usize,
+                entered: Option<mpsc::Sender<()>>,
+                release: mpsc::Receiver<()>,
+            }
+            impl Read for BlockedReader {
+                fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                    self.reads += 1;
+                    if self.reads == 1 {
+                        let n = out.len().min(16);
+                        out[..n].fill(1);
+                        return Ok(n);
+                    }
+                    if let Some(tx) = self.entered.take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = self.release.recv_timeout(Duration::from_secs(5));
+                    Ok(0)
+                }
+            }
+            impl Seek for BlockedReader {
+                fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                    match pos {
+                        SeekFrom::Start(n) => Ok(n),
+                        _ => Ok(0),
+                    }
+                }
+            }
+
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let mut source = ReadAheadSource::new(Box::new(BlockedReader {
+                reads: 0,
+                entered: Some(entered_tx),
+                release: release_rx,
+            }));
+            let monitor = source.monitor();
+            let shared = Arc::clone(&source.shared);
+            let mut b = [0u8; 1];
+            source.read_exact(&mut b).unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let seeker = std::thread::spawn(move || source.seek(SeekFrom::Start(256 * 1024)));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            {
+                let mut st = shared.state.lock();
+                while st.forward_target != Some(256 * 1024) {
+                    assert!(Instant::now() < deadline, "forward_target was not set");
+                    shared.worker_cv.wait_until(&mut st, deadline);
+                }
+            }
+            let t0 = Instant::now();
+            monitor.stop();
+            let res = seeker.join().unwrap();
+            assert!(res.is_err(), "stopped forward-drain seek must return Err");
+            assert!(
+                t0.elapsed() < Duration::from_millis(200),
+                "stop() must wake forward-drain seek immediately"
+            );
+            let _ = release_tx.send(());
+        }
+
+        // Case 2: reaching EOF during forward drain falls back cleanly without hanging.
+        {
+            struct BoundedEofReader {
+                bytes: Cursor<Vec<u8>>,
+                reads: usize,
+                entered: Option<mpsc::Sender<()>>,
+                release: Option<mpsc::Receiver<()>>,
+            }
+            impl Read for BoundedEofReader {
+                fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                    self.reads += 1;
+                    if self.reads == 2 {
+                        if let Some(tx) = self.entered.take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = self.release.take() {
+                            let _ = rx.recv_timeout(Duration::from_secs(5));
+                        }
+                    }
+                    let n = out.len().min(16 * 1024);
+                    self.bytes.read(&mut out[..n])
+                }
+            }
+            impl Seek for BoundedEofReader {
+                fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                    let len = self.bytes.get_ref().len() as u64;
+                    if let SeekFrom::Start(n) = pos
+                        && n > len
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "seek past end",
+                        ));
+                    }
+                    self.bytes.seek(pos)
+                }
+            }
+
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let mut source = ReadAheadSource::new(Box::new(BoundedEofReader {
+                bytes: Cursor::new(vec![7u8; 64 * 1024]),
+                reads: 0,
+                entered: Some(entered_tx),
+                release: Some(release_rx),
+            }));
+            let shared = Arc::clone(&source.shared);
+            let mut b = [0u8; 1];
+            source.read_exact(&mut b).unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let seeker = std::thread::spawn(move || source.seek(SeekFrom::Start(256 * 1024)));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            {
+                let mut st = shared.state.lock();
+                while st.forward_target != Some(256 * 1024) {
+                    assert!(Instant::now() < deadline, "forward_target was not set");
+                    shared.worker_cv.wait_until(&mut st, deadline);
+                }
+            }
+            let t0 = Instant::now();
+            release_tx.send(()).unwrap();
+            let err = seeker.join().unwrap().unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(
+                t0.elapsed() < FORWARD_DRAIN_IDLE_TIMEOUT,
+                "EOF must exit forward drain immediately instead of waiting for timeout"
+            );
+        }
+    }
+
+    #[test]
+    fn trickle_stream_forward_drain_aborts_at_deadline_and_issues_clean_range_seek() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let total: usize = 3 * 1024 * 1024;
+        let payload: Arc<Vec<u8>> = Arc::new((0..total).map(|i| (i % 251) as u8).collect());
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let seen_ranges: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let server_payload = Arc::clone(&payload);
+        let server_stop = Arc::clone(&stop_server);
+        let server_ranges = Arc::clone(&seen_ranges);
+        let server = std::thread::spawn(move || {
+            let mut get_index = 0usize;
+            while !server_stop.load(Ordering::Acquire) {
+                let (mut sock, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                if server_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut req_buf = [0u8; 4096];
+                let n = sock.read(&mut req_buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+                if req.starts_with("HEAD ") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         Content-Length: {total}\r\n\
+                         Accept-Ranges: bytes\r\n\
+                         Connection: close\r\n\
+                         \r\n"
+                    );
+                    let _ = sock.write_all(hdr.as_bytes());
+                    let _ = sock.flush();
+                    continue;
+                }
+                let range_hdr = req
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("range").then(|| v.trim().to_owned())
+                    })
+                    .unwrap_or_default();
+                server_ranges.lock().push(range_hdr.clone());
+                let start: usize = range_hdr
+                    .strip_prefix("bytes=")
+                    .and_then(|s| s.split('-').next())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let remaining = total.saturating_sub(start);
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\n\
+                     Content-Range: bytes {start}-{}/{total}\r\n\
+                     Content-Length: {remaining}\r\n\
+                     Connection: close\r\n\
+                     \r\n",
+                    total - 1
+                );
+                if sock.write_all(hdr.as_bytes()).is_err() {
+                    continue;
+                }
+                let this_get = get_index;
+                get_index += 1;
+                if this_get == 0 {
+                    // Initial response trickles 4 KiB every 80 ms so the idle
+                    // timer keeps resetting while total elapsed time exceeds
+                    // FORWARD_DRAIN_TOTAL_TIMEOUT (750 ms). A second 2 MiB drain
+                    // inside HttpSource would stall here for >10 s.
+                    let payload_bg = Arc::clone(&server_payload);
+                    let stop_bg = Arc::clone(&server_stop);
+                    std::thread::spawn(move || {
+                        let mut at = start;
+                        let first = (16 * 1024).min(total - at);
+                        if sock.write_all(&payload_bg[at..at + first]).is_err() {
+                            return;
+                        }
+                        let _ = sock.flush();
+                        at += first;
+                        while at < total && !stop_bg.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(80));
+                            let chunk = (4 * 1024).min(total - at);
+                            if sock.write_all(&payload_bg[at..at + chunk]).is_err() {
+                                break;
+                            }
+                            let _ = sock.flush();
+                            at += chunk;
+                        }
+                    });
+                } else {
+                    // Post-seek Range responses stream immediately in a background
+                    // thread so the server loop stays ready for the newer seek.
+                    let payload_bg = Arc::clone(&server_payload);
+                    let stop_bg = Arc::clone(&server_stop);
+                    std::thread::spawn(move || {
+                        let mut at = start;
+                        while at < total && !stop_bg.load(Ordering::Acquire) {
+                            let chunk = (64 * 1024).min(total - at);
+                            if sock.write_all(&payload_bg[at..at + chunk]).is_err() {
+                                break;
+                            }
+                            at += chunk;
+                        }
+                        let _ = sock.flush();
+                    });
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/movie.mkv");
+        let http = oxideav_http::HttpSource::open_with_config(&url, &http_source_config())
+            .expect("open http");
+        let mut source = ReadAheadSource::new(Box::new(http));
+
+        let mut first_byte = [0u8; 1];
+        source
+            .read_exact(&mut first_byte)
+            .expect("read initial byte");
+        assert_eq!(first_byte[0], payload[0]);
+
+        // Modest 512 KiB forward seek on the trickle stream must hit
+        // FORWARD_DRAIN_TOTAL_TIMEOUT (~750 ms), drop the trickle socket with
+        // no second drain in HttpSource, and open a clean Range GET.
+        let target1: u64 = 512 * 1024;
+        let t0 = Instant::now();
+        assert_eq!(
+            source.seek(SeekFrom::Start(target1)).expect("seek 1"),
+            target1
+        );
+        let mut got1 = [0u8; 16];
+        source.read_exact(&mut got1).expect("read after seek 1");
+        let elapsed1 = t0.elapsed();
+        assert_eq!(&got1, &payload[target1 as usize..target1 as usize + 16]);
+        assert!(
+            elapsed1 < Duration::from_secs(2),
+            "trickle seek must abort at drain deadline instead of double-draining (took {elapsed1:?})"
+        );
+
+        // A newer out-of-ring seek (backward behind tail_pos=512 KiB) must
+        // complete promptly without blocking behind any leftover drain.
+        let target2: u64 = 64 * 1024;
+        let t1 = Instant::now();
+        assert_eq!(
+            source.seek(SeekFrom::Start(target2)).expect("seek 2"),
+            target2
+        );
+        let mut got2 = [0u8; 16];
+        source.read_exact(&mut got2).expect("read after seek 2");
+        let elapsed2 = t1.elapsed();
+        assert_eq!(&got2, &payload[target2 as usize..target2 as usize + 16]);
+        assert!(
+            elapsed2 < Duration::from_secs(1),
+            "newer seek must not block behind previous trickle drain (took {elapsed2:?})"
+        );
+
+        stop_server.store(true, Ordering::Release);
+        drop(source);
+        // Unblock `listener.accept()` cleanly.
+        let _ = TcpStream::connect(addr);
+        server.join().expect("server");
+
+        let ranges = seen_ranges.lock().clone();
+        assert!(
+            ranges.iter().any(|r| r == "bytes=524288-"),
+            "expected clean Range GET at 512 KiB after drain deadline, got {ranges:?}"
+        );
+        assert!(
+            ranges.iter().any(|r| r == "bytes=65536-"),
+            "expected clean Range GET for newer seek at 64 KiB, got {ranges:?}"
+        );
+    }
+
+    #[test]
+    fn read_ahead_recovers_transient_error_with_zero_http_retries() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let payload: Vec<u8> = (0..32u8).map(|i| b'A' + (i % 26)).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen_ranges: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let server_payload = payload.clone();
+        let server_ranges = Arc::clone(&seen_ranges);
+        let server = std::thread::spawn(move || {
+            for step in 0..3 {
+                let (mut sock, _) = listener.accept().expect("accept");
+                let mut req_buf = [0u8; 4096];
+                let n = sock.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+                if step == 0 {
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 200 OK\r\n\
+                          Content-Length: 32\r\n\
+                          Accept-Ranges: bytes\r\n\
+                          Connection: close\r\n\
+                          \r\n",
+                    );
+                    let _ = sock.flush();
+                    continue;
+                }
+                if let Some(range_hdr) = req.lines().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("range").then(|| v.trim().to_owned())
+                }) {
+                    server_ranges.lock().push(range_hdr);
+                }
+                if step == 1 {
+                    // Send only the first half of the promised 32-byte span and
+                    // drop the socket immediately to simulate a mid-stream reset.
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 206 Partial Content\r\n\
+                          Content-Range: bytes 0-31/32\r\n\
+                          Content-Length: 32\r\n\
+                          Connection: close\r\n\
+                          \r\n",
+                    );
+                    let _ = sock.write_all(&server_payload[..16]);
+                    let _ = sock.flush();
+                } else {
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 206 Partial Content\r\n\
+                          Content-Range: bytes 16-31/32\r\n\
+                          Content-Length: 16\r\n\
+                          Connection: close\r\n\
+                          \r\n",
+                    );
+                    let _ = sock.write_all(&server_payload[16..]);
+                    let _ = sock.flush();
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/clip.mkv");
+        let cfg = http_source_config();
+        assert_eq!(cfg.read_retries(), 0);
+        let http = oxideav_http::HttpSource::open_with_config(&url, &cfg).expect("open");
+        let mut source = ReadAheadSource::new(Box::new(http));
+
+        let mut out = [0u8; 32];
+        source
+            .read_exact(&mut out)
+            .expect("worker_loop must recover mid-stream drop when HttpConfig read_retries == 0");
+        assert_eq!(out, payload.as_slice());
+
+        drop(source);
+        server.join().expect("server");
+
+        let ranges = seen_ranges.lock().clone();
+        assert_eq!(ranges, vec!["bytes=0-".to_owned(), "bytes=16-".to_owned()]);
+    }
+
+    #[test]
+    fn failed_seek_preserves_in_ring_cursor_and_realigns_before_appending() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Every 4-byte word encodes its exact byte offset so any byte-zero
+        // append or cursor mismatch fails immediately.
+        let total = 256 * 1024usize;
+        let mut payload = Vec::with_capacity(total);
+        for off in (0..total).step_by(4) {
+            payload.extend_from_slice(&(off as u32).to_le_bytes());
+        }
+
+        struct SeekErrorReader {
+            data: Vec<u8>,
+            pos: usize,
+            initial_cap: usize,
+            release_reads: Arc<AtomicBool>,
+            fail_target_seek: bool,
+            fail_first_realign: bool,
+            realign_seeks: Arc<Mutex<Vec<u64>>>,
+            read_while_misaligned: Arc<AtomicBool>,
+            misaligned: bool,
+        }
+
+        impl Read for SeekErrorReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.misaligned {
+                    self.read_while_misaligned.store(true, Ordering::SeqCst);
+                }
+                if !self.release_reads.load(Ordering::Acquire) && self.pos >= self.initial_cap {
+                    std::thread::sleep(Duration::from_millis(5));
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "gated",
+                    ));
+                }
+                let limit = if self.release_reads.load(Ordering::Acquire) {
+                    self.data.len()
+                } else {
+                    self.initial_cap
+                };
+                if self.pos >= limit {
+                    return Ok(0);
+                }
+                let n = buf.len().min(limit - self.pos).min(16 * 1024);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        impl Seek for SeekErrorReader {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                let target = match pos {
+                    SeekFrom::Start(n) => n,
+                    SeekFrom::Current(d) => self.pos.saturating_add_signed(d as isize) as u64,
+                    SeekFrom::End(d) => self.data.len().saturating_add_signed(d as isize) as u64,
+                };
+                if target == 192 * 1024 && self.fail_target_seek {
+                    self.fail_target_seek = false;
+                    // Simulate a failed reconnect resetting the underlying reader to byte 0.
+                    self.pos = 0;
+                    self.misaligned = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "simulated seek failure",
+                    ));
+                }
+                if self.misaligned {
+                    self.realign_seeks.lock().push(target);
+                    if self.fail_first_realign {
+                        self.fail_first_realign = false;
+                        // Keep underlying cursor stuck at byte 0 on failed realign.
+                        self.pos = 0;
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "simulated realign failure",
+                        ));
+                    }
+                    self.misaligned = false;
+                }
+                self.pos = (target as usize).min(self.data.len());
+                Ok(self.pos as u64)
+            }
+        }
+
+        let release_reads = Arc::new(AtomicBool::new(false));
+        let realign_seeks = Arc::new(Mutex::new(Vec::new()));
+        let read_while_misaligned = Arc::new(AtomicBool::new(false));
+        let initial_cap = 64 * 1024usize;
+        let reader = SeekErrorReader {
+            data: payload.clone(),
+            pos: 0,
+            initial_cap,
+            release_reads: Arc::clone(&release_reads),
+            fail_target_seek: true,
+            fail_first_realign: true,
+            realign_seeks: Arc::clone(&realign_seeks),
+            read_while_misaligned: Arc::clone(&read_while_misaligned),
+            misaligned: false,
+        };
+
+        let mut source = ReadAheadSource::new(Box::new(reader));
+        let shared = Arc::clone(&source.shared);
+
+        // Wait until the ring holds 0..64 KiB, then read 32 KiB.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shared.state.lock().head_pos < initial_cap as u64 {
+            assert!(Instant::now() < deadline, "initial ring fill timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut first = vec![0u8; 32 * 1024];
+        source.read_exact(&mut first).expect("initial 32 KiB read");
+        assert_eq!(first, &payload[..32 * 1024]);
+
+        // Out-of-ring seek fails and leaves underlying reader at byte 0.
+        // Note: 192 KiB > head_pos (64 KiB), so suspend briefly to skip
+        // forward-drain and go straight to explicit underlying seek.
+        let monitor = source.monitor();
+        monitor.suspend();
+        let err = source
+            .seek(SeekFrom::Start(192 * 1024))
+            .expect_err("out-of-ring seek must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+
+        // Existing cursor must remain at 32 KiB, and a newer in-ring seek to
+        // 16 KiB must succeed and never be overwritten by worker realignment.
+        assert_eq!(source.stream_position().expect("pos after failed seek"), 32 * 1024);
+        assert_eq!(
+            source.seek(SeekFrom::Start(16 * 1024)).expect("in-ring seek"),
+            16 * 1024
+        );
+
+        release_reads.store(true, Ordering::Release);
+        monitor.resume();
+
+        // Read 96 KiB from 16 KiB..112 KiB (crossing previous head_pos = 64 KiB):
+        // worker must realign to 64 KiB before appending any new bytes.
+        let mut span = vec![0u8; 96 * 1024];
+        source
+            .read_exact(&mut span)
+            .expect("read across realigned head_pos");
+        assert_eq!(
+            span,
+            &payload[16 * 1024..112 * 1024],
+            "realigned read-ahead must match exact file offsets, never byte 0"
+        );
+        assert_eq!(source.stream_position().expect("final pos"), 112 * 1024);
+        assert!(
+            !read_while_misaligned.load(Ordering::SeqCst),
+            "worker must never call reader.read() while misaligned after a seek error"
+        );
+        let realigns = realign_seeks.lock().clone();
+        assert!(
+            realigns.len() >= 2 && realigns.iter().all(|&off| off == initial_cap as u64),
+            "expected worker to retry realignment seek at head_pos=64 KiB, got {realigns:?}"
+        );
+    }
+
+    fn wait_for_fatal_error(shared: &SharedRing, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut st = shared.state.lock();
+        while st.fatal_error.is_none() {
+            if shared.consumer_cv.wait_until(&mut st, deadline).timed_out()
+                && st.fatal_error.is_none()
+            {
+                panic!(
+                    "fatal_error was not set within {timeout:?} (retry budget was not exhausted)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn persistent_read_and_realign_errors_exhaust_retry_budget_once_and_park() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // Case 1: Realignment `seek()` succeeds immediately (like
+        // `HttpSource::seek` setting `self.pos`), while `read()` fails
+        // persistently. Realignment must NOT reset the retry budget: the
+        // budget must exhaust once, surface a fatal error, park cleanly
+        // with zero further reads/seeks, and unpark on a fresh user seek.
+        struct PersistentReadFailureReader {
+            read_calls: Arc<AtomicUsize>,
+            seek_calls: Arc<AtomicUsize>,
+            allow_reads: Arc<AtomicBool>,
+            pos: u64,
+        }
+
+        impl Read for PersistentReadFailureReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.read_calls.fetch_add(1, Ordering::SeqCst);
+                if self.allow_reads.load(Ordering::Acquire) {
+                    let n = buf.len().min(16);
+                    buf[..n].fill(0x5A);
+                    self.pos += n as u64;
+                    return Ok(n);
+                }
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "persistent body error",
+                ))
+            }
+        }
+
+        impl Seek for PersistentReadFailureReader {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.seek_calls.fetch_add(1, Ordering::SeqCst);
+                let target = match pos {
+                    SeekFrom::Start(n) => n,
+                    SeekFrom::Current(d) => self.pos.saturating_add_signed(d),
+                    SeekFrom::End(_) => 0,
+                };
+                self.pos = target;
+                Ok(self.pos)
+            }
+        }
+
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let seek_calls = Arc::new(AtomicUsize::new(0));
+        let allow_reads = Arc::new(AtomicBool::new(false));
+        let mut source = ReadAheadSource::with_retry_budget(
+            Box::new(PersistentReadFailureReader {
+                read_calls: Arc::clone(&read_calls),
+                seek_calls: Arc::clone(&seek_calls),
+                allow_reads: Arc::clone(&allow_reads),
+                pos: 0,
+            }),
+            Duration::from_millis(120),
+        );
+
+        // Enforce the deadline before `read()` so a retry-reset regression
+        // fails loudly within 2 s instead of hanging the test runner.
+        wait_for_fatal_error(&source.shared, Duration::from_secs(2));
+        let mut buf = [0u8; 8];
+        let err = source
+            .read(&mut buf)
+            .expect_err("persistent post-realign read errors must exhaust retry budget");
+        assert!(
+            err.to_string().contains("persistent body error"),
+            "unexpected fatal error: {err}"
+        );
+
+        // Give any in-flight wake a moment to settle into the parked wait,
+        // then confirm zero further reads or seeks occur while parked.
+        std::thread::sleep(Duration::from_millis(30));
+        let reads_at_park = read_calls.load(Ordering::SeqCst);
+        let seeks_at_park = seek_calls.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            read_calls.load(Ordering::SeqCst),
+            reads_at_park,
+            "worker must stay parked after fatal read error"
+        );
+        assert_eq!(
+            seek_calls.load(Ordering::SeqCst),
+            seeks_at_park,
+            "worker must not keep realigning while parked after fatal error"
+        );
+
+        // A brand-new user seek unparks the worker and clears the fatal error.
+        allow_reads.store(true, Ordering::Release);
+        assert_eq!(source.seek(SeekFrom::Start(64)).expect("recovery seek"), 64);
+        source
+            .read_exact(&mut buf)
+            .expect("read after unparking seek");
+        assert_eq!(buf, [0x5A; 8]);
+        drop(source);
+
+        // Case 2: Persistent realignment `seek()` failure after a failed read
+        // must also exhaust the retry budget once and park cleanly.
+        struct PersistentRealignFailureReader {
+            seek_calls: Arc<AtomicUsize>,
+            fail_seeks: Arc<AtomicBool>,
+            pos: u64,
+        }
+
+        impl Read for PersistentRealignFailureReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= 16 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "stream dropped",
+                    ));
+                }
+                let n = buf.len().min((16 - self.pos) as usize);
+                buf[..n].fill(0xA5);
+                self.pos += n as u64;
+                Ok(n)
+            }
+        }
+
+        impl Seek for PersistentRealignFailureReader {
+            fn seek(&mut self, _pos: SeekFrom) -> std::io::Result<u64> {
+                self.seek_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_seeks.load(Ordering::Acquire) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "persistent realign error",
+                    ));
+                }
+                Ok(self.pos)
+            }
+        }
+
+        let realign_seek_calls = Arc::new(AtomicUsize::new(0));
+        let fail_seeks = Arc::new(AtomicBool::new(true));
+        let mut source2 = ReadAheadSource::with_retry_budget(
+            Box::new(PersistentRealignFailureReader {
+                seek_calls: Arc::clone(&realign_seek_calls),
+                fail_seeks: Arc::clone(&fail_seeks),
+                pos: 0,
+            }),
+            Duration::from_millis(120),
+        );
+
+        // Consume the initial 16 bytes; next read hits the fatal realign error.
+        let mut initial = [0u8; 16];
+        source2.read_exact(&mut initial).expect("initial 16 bytes");
+        assert_eq!(initial, [0xA5; 16]);
+
+        wait_for_fatal_error(&source2.shared, Duration::from_secs(2));
+        let err2 = source2
+            .read(&mut buf)
+            .expect_err("persistent realign seek failure must exhaust retry budget");
+        assert!(
+            err2.to_string().contains("persistent realign error"),
+            "unexpected realign fatal error: {err2}"
+        );
+
+        std::thread::sleep(Duration::from_millis(30));
+        let realign_at_park = realign_seek_calls.load(Ordering::SeqCst);
+        assert!(realign_at_park >= 1, "expected at least one realign seek");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            realign_seek_calls.load(Ordering::SeqCst),
+            realign_at_park,
+            "worker must park cleanly after fatal realign error instead of retrying at 50 ms"
+        );
+    }
+
+    #[test]
+    fn in_ring_seek_after_fatal_error_clears_fatal_and_resumes_reading() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let payload: Vec<u8> = (0..256u16).map(|i| (i & 0xFF) as u8).collect();
+
+        struct RecoverableReader {
+            data: Vec<u8>,
+            pos: usize,
+            allow_past_64: Arc<AtomicBool>,
+        }
+
+        impl Read for RecoverableReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= 64 && !self.allow_past_64.load(Ordering::Acquire) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "network dropped at 64",
+                    ));
+                }
+                let limit = if self.allow_past_64.load(Ordering::Acquire) {
+                    self.data.len()
+                } else {
+                    64
+                };
+                if self.pos >= limit {
+                    return Ok(0);
+                }
+                let n = buf.len().min(limit - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        impl Seek for RecoverableReader {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                let target = match pos {
+                    SeekFrom::Start(n) => n as usize,
+                    SeekFrom::Current(d) => self.pos.saturating_add_signed(d as isize),
+                    SeekFrom::End(d) => self.data.len().saturating_add_signed(d as isize),
+                };
+                self.pos = target.min(self.data.len());
+                Ok(self.pos as u64)
+            }
+        }
+
+        let allow_past_64 = Arc::new(AtomicBool::new(false));
+        let mut source = ReadAheadSource::with_retry_budget(
+            Box::new(RecoverableReader {
+                data: payload.clone(),
+                pos: 0,
+                allow_past_64: Arc::clone(&allow_past_64),
+            }),
+            Duration::from_millis(120),
+        );
+
+        let mut head = [0u8; 64];
+        source.read_exact(&mut head).expect("initial 64 bytes");
+        assert_eq!(head, &payload[..64]);
+
+        // Wait boundedly for the worker to exhaust retries and park on fatal_error.
+        wait_for_fatal_error(&source.shared, Duration::from_secs(2));
+
+        // `SeekFrom::Current(0)` must stay a pure, non-mutating position query.
+        assert_eq!(source.stream_position().expect("position query"), 64);
+        assert!(
+            source.shared.state.lock().fatal_error.is_some(),
+            "SeekFrom::Current(0) must not clear fatal_error"
+        );
+        let mut probe = [0u8; 8];
+        assert!(
+            source.read(&mut probe).is_err(),
+            "read must still report fatal_error after position query"
+        );
+
+        // An in-ring seek (16 is inside tail_pos=0..head_pos=64) must route
+        // through the worker, clear fatal_error, and resume reading past 64.
+        allow_past_64.store(true, Ordering::Release);
+        assert_eq!(
+            source
+                .seek(SeekFrom::Start(16))
+                .expect("in-ring recovery seek"),
+            16
+        );
+        assert!(
+            source.shared.state.lock().fatal_error.is_none(),
+            "in-ring seek after fatal_error must clear fatal_error"
+        );
+        let mut resumed = vec![0u8; 80];
+        source
+            .read_exact(&mut resumed)
+            .expect("reads past old head_pos must resume cleanly");
+        assert_eq!(resumed, &payload[16..96]);
     }
 }
