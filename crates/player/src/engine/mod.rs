@@ -1661,6 +1661,12 @@ fn run_demux_loop(run: &mut Run<'_>) {
         }
     }
 
+    // Arm generation-aware seek preemption now that container probing and
+    // initial intra-refresh inspection have completed.
+    if let Some(src) = shared.source.lock().clone() {
+        src.begin_seek(0);
+    }
+
     while !shared.stopped.load(Ordering::SeqCst) {
         // Selection switch: replace the changed pipelines.
         let gen_now = shared.select_gen.load(Ordering::SeqCst);
@@ -1812,6 +1818,13 @@ fn run_demux_loop(run: &mut Run<'_>) {
                 shared.demux_eof(true);
             }
             Ok(Err(e)) => {
+                // A read aborted because a newer seek superseded it is not a
+                // playback error: loop immediately to apply the pending seek.
+                let latest = shared.seek_gen.load(Ordering::SeqCst);
+                let applied = (*shared.active_seek.lock()).map_or(0, |sk| sk.generation);
+                if latest != applied && shared.seek_target.lock().is_some() {
+                    continue;
+                }
                 // A source stopped by `Player::drop` fails the read: that
                 // ends the loop, it is not a playback error.
                 if !shared.stopped.load(Ordering::SeqCst) {
@@ -1896,6 +1909,9 @@ fn do_seek(run: &mut Run<'_>, pending: SeekTarget, generation: u64, eof: &mut bo
     for (_, cache) in &mut run.subtitle_read_ahead { cache.clear(); }
     *eof = false;
     shared.demux_seeked(generation);
+    if let Some(src) = shared.source.lock().clone() {
+        src.begin_seek(generation);
+    }
 
     let seek_ok = seek(run, seek_stream, ticks);
     if shared.seek_gen.load(Ordering::SeqCst) != generation {

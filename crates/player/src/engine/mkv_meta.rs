@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use oxideav_core::{
@@ -35,6 +36,9 @@ const ADD_ID_TYPE_ITU_T_T35: u64 = 4; // Matroska IANA ITU-T T.35 (HDR10+ ST 209
 /// truncated cues where `SeekPrecision::KeyFrame` should refine to the nearest
 /// preceding keyframe.
 const MAX_INDEX_CUE_GAP_NS: u64 = 15_000_000_000;
+/// Maximum interleaved packets peeked after an index-level seek to confirm the
+/// landed cue delivers a keyframe of the sought track at or before the target.
+const MAX_CUE_VERIFY_PACKETS: usize = 64;
 
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -195,6 +199,11 @@ struct MkvRichDemuxer {
     /// Segment duration in nanoseconds, when declared.
     duration_ns: Option<u64>,
     active_streams: Option<Vec<u32>>,
+    /// Packets peeked while verifying an index-level seek landing so valid
+    /// keyframe cues incur zero extra seeks and lose zero packets.
+    buffered: VecDeque<(Packet, PacketMetadata)>,
+    /// Metadata for the most recent packet returned by [`Demuxer::next_packet`].
+    last_metadata: PacketMetadata,
 }
 
 impl MkvRichDemuxer {
@@ -228,6 +237,73 @@ impl MkvRichDemuxer {
             return false;
         };
         target_ns.saturating_sub(cue_ns) <= MAX_INDEX_CUE_GAP_NS
+    }
+
+    fn read_enriched_packet(
+        &mut self,
+        keep_stream: Option<u32>,
+    ) -> Result<(Packet, PacketMetadata)> {
+        let mut pkt = loop {
+            let pkt = self.inner.next_packet()?;
+            if let Some(active) = &self.active_streams
+                && !active.contains(&pkt.stream_index)
+                && keep_stream != Some(pkt.stream_index)
+            {
+                continue;
+            }
+            break pkt;
+        };
+        let meta = self.inner.packet_metadata();
+        let si = pkt.stream_index as usize;
+        // When an AV1 track carries ITU-T T.35 HDR10+ dynamic metadata in a
+        // Matroska BlockAddition (`BlockAddIDType == 4`), prepend it as an AV1
+        // Metadata OBU (`obu_type = 5`, `metadata_type = 4`) so downstream
+        // sinks and hardware decoders see the dynamic curve inline.
+        if let Some(Some(want_id)) = self.t35_add_ids.get(si).copied()
+            && self
+                .streams
+                .get(si)
+                .is_some_and(|s| s.params.codec_id.as_str() == "av1")
+            && let Some(add) = self
+                .inner
+                .block_additions()
+                .iter()
+                .find(|a| a.block_add_id() == want_id)
+        {
+            let payload = add.data();
+            if !payload.is_empty() && payload.len() <= 8192 {
+                let obu = build_av1_t35_obu(payload);
+                let mut combined = Vec::with_capacity(obu.len() + pkt.data.len());
+                combined.extend_from_slice(&obu);
+                combined.extend_from_slice(&pkt.data);
+                pkt.data = combined;
+            }
+        }
+        Ok((pkt, meta))
+    }
+
+    /// Peeks forward on the already-open stream after a `SeekPrecision::Index`
+    /// seek to confirm the first packet of `stream_index` is a keyframe at or
+    /// before `timestamp`. Peeked packets stay queued in `self.buffered` so
+    /// valid keyframe cues cost zero extra seeks.
+    fn verify_index_landing(&mut self, stream_index: u32, timestamp: i64) -> Result<bool> {
+        for _ in 0..MAX_CUE_VERIFY_PACKETS {
+            match self.read_enriched_packet(Some(stream_index)) {
+                Ok((pkt, meta)) => {
+                    let is_target_stream = pkt.stream_index == stream_index;
+                    let is_valid_keyframe = is_target_stream
+                        && (pkt.flags.keyframe || meta.container_keyframe)
+                        && pkt.pts.or(pkt.dts).is_some_and(|ts| ts <= timestamp);
+                    self.buffered.push_back((pkt, meta));
+                    if is_target_stream {
+                        return Ok(is_valid_keyframe);
+                    }
+                }
+                Err(oxideav_core::Error::Eof) => return Ok(false),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -277,56 +353,34 @@ impl Demuxer for MkvRichDemuxer {
     fn set_active_streams(&mut self, stream_indices: &[u32]) {
         self.inner.set_active_streams(stream_indices);
         self.active_streams = Some(stream_indices.to_vec());
+        self.buffered
+            .retain(|(pkt, _)| stream_indices.contains(&pkt.stream_index));
     }
 
     fn next_packet(&mut self) -> Result<Packet> {
-        let mut pkt = loop {
-            let pkt = self.inner.next_packet()?;
-            if let Some(active) = &self.active_streams {
-                if !active.contains(&pkt.stream_index) {
-                    continue;
-                }
-            }
-            break pkt;
-        };
-        let si = pkt.stream_index as usize;
-        // When an AV1 track carries ITU-T T.35 HDR10+ dynamic metadata in a
-        // Matroska BlockAddition (`BlockAddIDType == 4`), prepend it as an AV1
-        // Metadata OBU (`obu_type = 5`, `metadata_type = 4`) so downstream
-        // sinks and hardware decoders see the dynamic curve inline.
-        if let Some(Some(want_id)) = self.t35_add_ids.get(si).copied() {
-            if self
-                .streams
-                .get(si)
-                .is_some_and(|s| s.params.codec_id.as_str() == "av1")
-            {
-                if let Some(add) = self
-                    .inner
-                    .block_additions()
-                    .iter()
-                    .find(|a| a.block_add_id() == want_id)
-                {
-                    let payload = add.data();
-                    if !payload.is_empty() && payload.len() <= 8192 {
-                        let obu = build_av1_t35_obu(payload);
-                        let mut combined = Vec::with_capacity(obu.len() + pkt.data.len());
-                        combined.extend_from_slice(&obu);
-                        combined.extend_from_slice(&pkt.data);
-                        pkt.data = combined;
-                    }
-                }
-            }
+        if let Some((pkt, meta)) = self.buffered.pop_front() {
+            self.last_metadata = meta;
+            return Ok(pkt);
         }
+        let (pkt, meta) = self.read_enriched_packet(None)?;
+        self.last_metadata = meta;
         Ok(pkt)
     }
 
     fn seek_to(&mut self, stream_index: u32, timestamp: i64) -> Result<i64> {
-        let precision = if self.has_usable_cue_for(stream_index, timestamp) {
-            SeekPrecision::Index
-        } else {
-            SeekPrecision::KeyFrame
-        };
-        self.inner.set_seek_precision(precision);
+        self.buffered.clear();
+        self.last_metadata = PacketMetadata::default();
+        if self.has_usable_cue_for(stream_index, timestamp) {
+            self.inner.set_seek_precision(SeekPrecision::Index);
+            let landed = self.inner.seek_to(stream_index, timestamp)?;
+            if self.verify_index_landing(stream_index, timestamp)? {
+                return Ok(landed);
+            }
+            // The cue pointed to a non-keyframe or missed the sought track
+            // before `timestamp`; discard peeked packets and refine cleanly.
+            self.buffered.clear();
+        }
+        self.inner.set_seek_precision(SeekPrecision::KeyFrame);
         self.inner.seek_to(stream_index, timestamp)
     }
 
@@ -339,7 +393,7 @@ impl Demuxer for MkvRichDemuxer {
     }
 
     fn packet_metadata(&self) -> PacketMetadata {
-        self.inner.packet_metadata()
+        self.last_metadata.clone()
     }
 }
 
@@ -434,6 +488,8 @@ pub fn open_mkv_enriched(
             track_cue_times_ns,
             duration_ns,
             active_streams: None,
+            buffered: VecDeque::new(),
+            last_metadata: PacketMetadata::default(),
         }),
         chapters,
     ))
@@ -923,5 +979,129 @@ mod tests {
             landed_sparse, 3000,
             "sparse single-cue 60 s video track must retain KeyFrame precision"
         );
+    }
+
+    #[test]
+    fn open_mkv_enriched_falls_back_to_keyframe_when_same_track_cue_hits_non_keyframe() {
+        let ebml_hdr = elem(
+            0x1A45_DFA3,
+            &[
+                elem_uint(0x4286, 1),
+                elem_uint(0x42F7, 1),
+                elem_uint(0x42F2, 4),
+                elem_uint(0x42F3, 8),
+                elem(0x4282, b"webm"),
+                elem_uint(0x4287, 4),
+                elem_uint(0x4285, 2),
+            ]
+            .concat(),
+        );
+        let info = elem(
+            0x1549_A966,
+            &[elem_uint(0x2AD7B1, 1_000_000), elem_f64(0x4489, 20_000.0)].concat(),
+        );
+        let vp9_track = elem(
+            0xAE,
+            &[
+                elem_uint(0xD7, 1),
+                elem_uint(0x73C5, 1),
+                elem_uint(0x83, 1),
+                elem(0x86, b"V_VP9"),
+                elem(
+                    0xE0,
+                    &[elem_uint(0xB0, 1920), elem_uint(0xBA, 1080)].concat(),
+                ),
+            ]
+            .concat(),
+        );
+        let tracks = elem(0x1654_AE6B, &vp9_track);
+
+        let make_block = |rel_ms: i16, keyframe: bool| {
+            let mut body = Vec::with_capacity(12);
+            body.push(0x81); // track 1
+            body.extend_from_slice(&rel_ms.to_be_bytes());
+            body.push(if keyframe { 0x80 } else { 0x00 });
+            if keyframe {
+                // VP9 Profile 0 keyframe uncompressed header (`frame_type = 0`, sync `49 83 42`).
+                body.extend_from_slice(&[0x82, 0x49, 0x83, 0x42, 0x00, 0x01]);
+            } else {
+                // VP9 Profile 0 inter-frame uncompressed header (`frame_type = 1`).
+                body.extend_from_slice(&[0x86, 0x00, 0x00, 0x00, 0x00, 0x01]);
+            }
+            elem(0xA3, &body)
+        };
+
+        // VP9 stream with keyframes at 8 s and 12 s, and a same-track cue
+        // pointing at a non-keyframe Cluster at 10 s.
+        let cluster_8s = elem(
+            0x1F43_B675,
+            &[
+                elem_uint(0xE7, 8000),
+                make_block(0, true),
+                make_block(1000, false),
+            ]
+            .concat(),
+        );
+        let cluster_10s = elem(
+            0x1F43_B675,
+            &[
+                elem_uint(0xE7, 10_000),
+                make_block(0, false),
+                make_block(1000, false),
+            ]
+            .concat(),
+        );
+        let cluster_12s = elem(
+            0x1F43_B675,
+            &[elem_uint(0xE7, 12_000), make_block(0, true)].concat(),
+        );
+
+        let build_cues = |c8: u32, c10: u32, c12: u32| {
+            let mk_cp = |time_ms: u64, off: u32| {
+                elem(
+                    0xBB,
+                    &[
+                        elem_uint(0xB3, time_ms),
+                        elem(
+                            0xB7,
+                            &[elem_uint(0xF7, 1), elem(0xF1, &off.to_be_bytes())].concat(),
+                        ),
+                    ]
+                    .concat(),
+                )
+            };
+            elem(
+                0x1C53_BB6B,
+                &[mk_cp(8000, c8), mk_cp(10_000, c10), mk_cp(12_000, c12)].concat(),
+            )
+        };
+        let cues_len = build_cues(0, 0, 0).len();
+        let c8 = (info.len() + tracks.len() + cues_len) as u32;
+        let c10 = c8 + cluster_8s.len() as u32;
+        let c12 = c10 + cluster_10s.len() as u32;
+        let cues = build_cues(c8, c10, c12);
+        assert_eq!(cues.len(), cues_len);
+
+        let segment = elem(
+            0x1853_8067,
+            &[info, tracks, cues, cluster_8s, cluster_10s, cluster_12s].concat(),
+        );
+        let mkv_bytes = [ebml_hdr, segment].concat();
+
+        let ctx = RuntimeContext::new();
+        let (mut dmx, _) =
+            open_mkv_enriched(Box::new(Cursor::new(mkv_bytes)), &ctx.codecs).expect("open vp9");
+
+        // Seeking to 11 s must detect the 10 s cue is not a keyframe and fall
+        // back to KeyFrame precision, landing on the preceding 8 s keyframe
+        // instead of starting late at 12 s.
+        let landed = dmx.seek_to(0, 11_000).expect("seek to 11 s");
+        assert_eq!(
+            landed, 8000,
+            "non-keyframe cue at 10 s must fall back to preceding 8 s keyframe"
+        );
+        let pkt = dmx.next_packet().expect("first packet after seek");
+        assert_eq!(pkt.pts, Some(8000));
+        assert!(pkt.flags.keyframe);
     }
 }

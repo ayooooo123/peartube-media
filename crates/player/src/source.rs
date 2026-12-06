@@ -22,6 +22,9 @@ const FORWARD_DRAIN_IDLE_TIMEOUT: Duration = Duration::from_millis(250);
 /// Hard cap on total time spent draining forward before falling back to an
 /// explicit underlying `seek()`.
 const FORWARD_DRAIN_TOTAL_TIMEOUT: Duration = Duration::from_millis(750);
+/// Grace period a seek waits for an in-flight worker read to finish before
+/// detaching the stalled worker and reopening a fresh HTTP reader.
+const SEEK_PREEMPT_GRACE: Duration = Duration::from_millis(100);
 /// TCP/TLS connect timeout for HTTP sources so dead hosts fail fast instead of
 /// blocking `open_source` or reconnects indefinitely.
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -117,7 +120,8 @@ struct RingState {
     ring_start: usize,
     eof: bool,
     fatal_error: Option<String>,
-    seek_req: Option<SeekFrom>,
+    seek_req: Option<(u64, SeekFrom)>,
+    seek_req_id: u64,
     seek_res: Option<std::io::Result<u64>>,
     /// Consumer is waiting for the active stream to read forward to this offset
     /// without resetting the ring or re-seeking the underlying reader.
@@ -125,6 +129,15 @@ struct RingState {
     /// Incremented whenever the worker encounters a read error so a waiting
     /// forward-drain seek immediately falls back to an explicit seek.
     read_error_gen: u64,
+    /// Latest seek generation published by the player (`SourceMonitor::notify_seek`).
+    seek_gen: u64,
+    /// Seek generation currently being executed by the demuxer
+    /// (`SourceMonitor::begin_seek`). `None` during initial container probing so
+    /// an early startup seek never aborts header reads.
+    active_seek_gen: Option<u64>,
+    /// Generation of the active read-ahead worker thread; bumped when a stalled
+    /// worker is detached and replaced on seek.
+    worker_gen: u64,
     suspended: bool,
     stop: bool,
     /// `false` for unbounded/live HTTP streams: in-ring rewinds still succeed
@@ -142,6 +155,7 @@ struct RingState {
 
 type StarveHook = Arc<dyn Fn(bool) + Send + Sync>;
 type StopHook = Arc<dyn Fn() + Send + Sync>;
+type ReopenFactory = Arc<dyn Fn() -> std::io::Result<Box<dyn ReadSeekSend>> + Send + Sync>;
 
 struct SharedRing {
     state: Mutex<RingState>,
@@ -186,8 +200,22 @@ fn stopped_error() -> std::io::Error {
     std::io::Error::other("source stopped")
 }
 
+/// What a starved read or in-progress seek returns when superseded by a newer
+/// seek generation. Not `Interrupted`, so `read_exact` unwinds immediately.
+fn seek_superseded_error() -> std::io::Error {
+    std::io::Error::other("seek superseded")
+}
+
+fn is_seek_superseded(state: &RingState, start_gen: u64) -> bool {
+    state.seek_gen != start_gen
+        || state
+            .active_seek_gen
+            .is_some_and(|active| state.seek_gen > active)
+}
+
 /// The engine's handle on a source it handed to a demuxer: starvation
-/// reports, suspend/resume of the read-ahead, and stopping it.
+/// reports, suspend/resume of the read-ahead, seek generation notification,
+/// and stopping it.
 #[derive(Clone)]
 pub struct SourceMonitor {
     shared: Arc<SharedRing>,
@@ -199,6 +227,26 @@ impl SourceMonitor {
     /// end), and `hook(false)` when it returns. Install it before reading.
     pub fn on_starved(&self, hook: impl Fn(bool) + Send + Sync + 'static) {
         *self.shared.on_starved.lock() = Some(Arc::new(hook));
+    }
+
+    /// Publishes a newer seek generation so any stale forward-drain, pending
+    /// seek wait, or starved read wakes and unwinds immediately without
+    /// permanently stopping the source.
+    pub fn notify_seek(&self, generation: u64) {
+        let mut state = self.shared.state.lock();
+        if generation > state.seek_gen {
+            state.seek_gen = generation;
+            state.forward_target = None;
+            self.shared.consumer_cv.notify_all();
+            self.shared.worker_cv.notify_all();
+        }
+    }
+
+    /// Marks `generation` as the active demuxer generation so only seeks with
+    /// `seek_gen > generation` preempt subsequent reads and seeks.
+    pub fn begin_seek(&self, generation: u64) {
+        let mut state = self.shared.state.lock();
+        state.active_seek_gen = Some(generation);
     }
 
     pub fn suspend(&self) {
@@ -229,11 +277,18 @@ pub struct ReadAheadSource {
     /// [`ByteSource::cancel`]), so [`Drop`] joins the worker cleanly even if it
     /// was in I/O.
     join_on_stop: bool,
+    /// Optional factory to open a fresh underlying reader if the current worker
+    /// is stalled in an old-offset read when a seek arrives.
+    reopen: Option<ReopenFactory>,
 }
 
 impl ReadAheadSource {
     pub fn new(reader: Box<dyn ReadSeekSend>) -> Self {
-        Self::new_inner(reader, true, None, false)
+        Self::new_inner(reader, true, None, false, None)
+    }
+
+    fn with_reopen(reader: Box<dyn ReadSeekSend>, reopen: ReopenFactory) -> Self {
+        Self::new_inner(reader, true, None, false, Some(reopen))
     }
 
     /// Wraps a host-provided [`ByteSource`] with read-ahead buffering and wires
@@ -243,11 +298,26 @@ impl ReadAheadSource {
         let cancel_target = Arc::clone(&source);
         let on_stop: StopHook = Arc::new(move || cancel_target.cancel());
         let reader: Box<dyn ReadSeekSend> = Box::new(ByteSourceReader { source, pos: 0 });
-        Self::new_inner(reader, seekable, Some(on_stop), true)
+        Self::new_inner(reader, seekable, Some(on_stop), true, None)
     }
 
     fn new_live(reader: Box<dyn ReadSeekSend>, on_stop: StopHook) -> Self {
-        Self::new_inner(reader, false, Some(on_stop), false)
+        Self::new_inner(reader, false, Some(on_stop), false, None)
+    }
+
+    fn spawn_worker(
+        reader: Box<dyn ReadSeekSend>,
+        shared: Arc<SharedRing>,
+        worker_gen: u64,
+    ) -> JoinHandle<()> {
+        std::thread::Builder::new()
+            .name("peartube-source-readahead".into())
+            .spawn(move || {
+                #[cfg(target_os = "macos")]
+                crate::clock::pin_ecore();
+                worker_loop(reader, shared, worker_gen);
+            })
+            .expect("failed to spawn source read-ahead thread")
     }
 
     fn new_inner(
@@ -255,6 +325,7 @@ impl ReadAheadSource {
         seekable: bool,
         on_stop: Option<StopHook>,
         join_on_stop: bool,
+        reopen: Option<ReopenFactory>,
     ) -> Self {
         let shared = Arc::new(SharedRing {
             state: Mutex::new(RingState {
@@ -267,9 +338,13 @@ impl ReadAheadSource {
                 eof: false,
                 fatal_error: None,
                 seek_req: None,
+                seek_req_id: 0,
                 seek_res: None,
                 forward_target: None,
                 read_error_gen: 0,
+                seek_gen: 0,
+                active_seek_gen: None,
+                worker_gen: 0,
                 suspended: false,
                 stop: false,
                 seekable,
@@ -282,20 +357,13 @@ impl ReadAheadSource {
             on_stop: Mutex::new(on_stop),
         });
 
-        let shared_clone = Arc::clone(&shared);
-        let worker_thread = std::thread::Builder::new()
-            .name("peartube-source-readahead".into())
-            .spawn(move || {
-                #[cfg(target_os = "macos")]
-                crate::clock::pin_ecore();
-                worker_loop(reader, shared_clone);
-            })
-            .expect("failed to spawn source read-ahead thread");
+        let worker_thread = Self::spawn_worker(reader, Arc::clone(&shared), 0);
 
         Self {
             shared,
             worker_thread: Some(worker_thread),
             join_on_stop,
+            reopen,
         }
     }
 
@@ -370,6 +438,13 @@ impl Read for ReadAheadSource {
                 break Ok(to_read);
             }
 
+            if state
+                .active_seek_gen
+                .is_some_and(|active| state.seek_gen > active)
+            {
+                break Err(seek_superseded_error());
+            }
+
             if let Some(err) = &state.fatal_error {
                 break Err(std::io::Error::new(std::io::ErrorKind::Other, err.clone()));
             }
@@ -396,6 +471,10 @@ impl Seek for ReadAheadSource {
         let mut state = self.shared.state.lock();
         if state.stop {
             return Err(stopped_error());
+        }
+        let start_gen = state.seek_gen;
+        if is_seek_superseded(&state, start_gen) {
+            return Err(seek_superseded_error());
         }
 
         let target = match pos {
@@ -441,7 +520,7 @@ impl Seek for ReadAheadSource {
             let mut last_head = state.head_pos;
             let err_gen = state.read_error_gen;
             let drained = loop {
-                if state.stop {
+                if state.stop || is_seek_superseded(&state, start_gen) {
                     break false;
                 }
                 if target_pos >= state.tail_pos && target_pos <= state.head_pos {
@@ -480,24 +559,85 @@ impl Seek for ReadAheadSource {
             if state.stop {
                 return Err(stopped_error());
             }
+            if is_seek_superseded(&state, start_gen) {
+                return Err(seek_superseded_error());
+            }
         }
 
         // Relative seeks use the consumer cursor, not the worker's read-ahead
         // cursor. Only end-relative seeks depend on the underlying source.
-        state.seek_req = Some(target.map(SeekFrom::Start).unwrap_or(pos));
+        state.seek_req_id = state.seek_req_id.wrapping_add(1);
+        let req_id = state.seek_req_id;
+        state.seek_req = Some((req_id, target.map(SeekFrom::Start).unwrap_or(pos)));
         state.seek_res = None;
         self.shared.worker_cv.notify_one();
 
-        // The worker may sit in a network read that has not returned: the
-        // seek waits for bytes like a read does.
-        while state.seek_req.is_some() && !state.stop {
+        // The worker may sit in a stalled old-offset network read (up to 10 s
+        // HTTP idle timeout). Wait a short grace window for an active read to
+        // finish cleanly; if it stays blocked in I/O and a reopen factory is
+        // available, detach the stalled worker and spawn a fresh reader so the
+        // seek does not wait behind the old socket. A superseding seek wakes
+        // and aborts immediately.
+        let preempt_at = Instant::now() + SEEK_PREEMPT_GRACE;
+        let mut tried_reopen = false;
+        while state.seek_req.is_some_and(|(id, _)| id == req_id)
+            && !state.stop
+            && !is_seek_superseded(&state, start_gen)
+        {
             if !state.starved {
                 self.shared.set_starved(&mut state, true);
+                continue;
+            }
+            if !tried_reopen
+                && state.io
+                && let Some(reopen) = self.reopen.clone()
+            {
+                let now = Instant::now();
+                if now < preempt_at {
+                    self.shared.consumer_cv.wait_until(&mut state, preempt_at);
+                    continue;
+                }
+                tried_reopen = true;
+                let reopened = MutexGuard::unlocked(&mut state, || reopen());
+                if state.stop
+                    || is_seek_superseded(&state, start_gen)
+                    || state.seek_req.is_none_or(|(id, _)| id != req_id)
+                {
+                    break;
+                }
+                if let Ok(new_reader) = reopened {
+                    let next_worker_gen = state.worker_gen.wrapping_add(1);
+                    state.worker_gen = next_worker_gen;
+                    state.io = false;
+                    // Detach the stalled worker; it checks `worker_gen` when
+                    // its old read returns and exits without touching the ring.
+                    let _ = self.worker_thread.take();
+                    self.worker_thread = Some(Self::spawn_worker(
+                        new_reader,
+                        Arc::clone(&self.shared),
+                        next_worker_gen,
+                    ));
+                    self.shared.worker_cv.notify_one();
+                }
                 continue;
             }
             self.shared.consumer_cv.wait(&mut state);
         }
         self.shared.set_starved(&mut state, false);
+
+        if state.stop {
+            if state.seek_req.is_some_and(|(id, _)| id == req_id) {
+                state.seek_req = None;
+            }
+            return Err(stopped_error());
+        }
+        if is_seek_superseded(&state, start_gen) {
+            if state.seek_req.is_some_and(|(id, _)| id == req_id) {
+                state.seek_req = None;
+            }
+            state.seek_res = None;
+            return Err(seek_superseded_error());
+        }
 
         match state.seek_res.take() {
             Some(Ok(new_pos)) => Ok(new_pos),
@@ -508,7 +648,7 @@ impl Seek for ReadAheadSource {
     }
 }
 
-fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
+fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>, my_worker_gen: u64) {
     let mut failure_start: Option<std::time::Instant> = None;
     let mut backoff = Duration::from_millis(50);
     let mut temp_buf = vec![0u8; CHUNK_SIZE];
@@ -516,18 +656,31 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
 
     let mut state = shared.state.lock();
     loop {
-        if state.stop {
+        if state.stop || state.worker_gen != my_worker_gen {
             break;
         }
 
-        if let Some(seek_from) = state.seek_req {
-            // An HTTP source drains a short forward hop from its open
-            // response, which blocks while the peer withholds bytes: seek
-            // with the ring unlocked so a stop never waits behind it. The
-            // request stays posted until its result is in.
-            let res = source_io(&mut state, || reader.seek(seek_from));
-            if state.stop {
+        if let Some((req_id, seek_from)) = state.seek_req {
+            // Seek with the ring unlocked so stop or superseding seek never
+            // waits behind it. The request stays posted until its result is in.
+            let res = source_io(&mut state, my_worker_gen, || reader.seek(seek_from));
+            if state.stop || state.worker_gen != my_worker_gen {
                 break;
+            }
+            // If the consumer cancelled or replaced this seek because a newer
+            // generation superseded it, keep the ring cursor aligned with the
+            // underlying reader (if the seek moved it) without completing any
+            // newer request.
+            if state.seek_req.is_none_or(|(id, _)| id != req_id) {
+                if let Ok(new_pos) = res {
+                    state.tail_pos = new_pos;
+                    state.head_pos = new_pos;
+                    state.cur_pos = new_pos;
+                    state.ring_start = 0;
+                    state.eof = false;
+                    refilling = true;
+                }
+                continue;
             }
             match res {
                 Ok(new_pos) => {
@@ -606,8 +759,10 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
             continue;
         }
 
-        let read_result = source_io(&mut state, || reader.read(&mut temp_buf[..read_amount]));
-        if state.stop {
+        let read_result = source_io(&mut state, my_worker_gen, || {
+            reader.read(&mut temp_buf[..read_amount])
+        });
+        if state.stop || state.worker_gen != my_worker_gen {
             break;
         }
         if state.seek_req.is_some() {
@@ -651,11 +806,13 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
                     // Back off before reconnecting; a stop or a seek ends the
                     // wait early.
                     shared.worker_cv.wait_for(&mut state, retry_in);
-                    if state.stop {
+                    if state.stop || state.worker_gen != my_worker_gen {
                         break;
                     }
                     if state.seek_req.is_none() {
-                        let _ = source_io(&mut state, || reader.seek(SeekFrom::Start(resume_pos)));
+                        let _ = source_io(&mut state, my_worker_gen, || {
+                            reader.seek(SeekFrom::Start(resume_pos))
+                        });
                     }
                 }
             }
@@ -664,11 +821,17 @@ fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>) {
 }
 
 /// Runs `call` on the underlying source with the ring unlocked, flagged as
-/// in I/O so a dropping source knows not to wait for it.
-fn source_io<T>(state: &mut MutexGuard<'_, RingState>, call: impl FnOnce() -> T) -> T {
+/// in I/O so a dropping source or preempting seek knows whether it is blocked.
+fn source_io<T>(
+    state: &mut MutexGuard<'_, RingState>,
+    my_worker_gen: u64,
+    call: impl FnOnce() -> T,
+) -> T {
     state.io = true;
     let out = MutexGuard::unlocked(state, call);
-    state.io = false;
+    if state.worker_gen == my_worker_gen {
+        state.io = false;
+    }
     out
 }
 
@@ -1019,7 +1182,16 @@ pub fn open_source(url: &str) -> std::io::Result<ReadAheadSource> {
     if url.starts_with("http://") || url.starts_with("https://") {
         let cfg = http_source_config();
         match oxideav_http::HttpSource::open_with_config(url, &cfg) {
-            Ok(http) => Ok(ReadAheadSource::new(Box::new(http))),
+            Ok(http) => {
+                let reopen_url = http.request_uri().to_owned();
+                let reopen: ReopenFactory = Arc::new(move || {
+                    let cfg = http_source_config();
+                    oxideav_http::HttpSource::open_with_config(&reopen_url, &cfg)
+                        .map(|src| Box::new(src) as Box<dyn ReadSeekSend>)
+                        .map_err(|e| std::io::Error::other(e.to_string()))
+                });
+                Ok(ReadAheadSource::with_reopen(Box::new(http), reopen))
+            }
             Err(e) if should_try_streaming_http_fallback(url, &e) => {
                 let (live, stop_hook) = StreamingHttpSource::open(url)?;
                 Ok(ReadAheadSource::new_live(Box::new(live), stop_hook))
@@ -2059,5 +2231,190 @@ mod tests {
 
         let ranges = seen_ranges.lock().clone();
         assert_eq!(ranges, vec!["bytes=0-".to_owned(), "bytes=16-".to_owned()]);
+    }
+
+    #[test]
+    fn superseding_seek_preempts_stalled_old_offset_read_and_stale_seek() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let total: usize = 3 * 1024 * 1024;
+        let payload: Arc<Vec<u8>> = Arc::new((0..total).map(|i| (i % 251) as u8).collect());
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let (stalled_tx, stalled_rx) = mpsc::channel::<()>();
+        let seen_ranges: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let server_payload = Arc::clone(&payload);
+        let server_stop = Arc::clone(&stop_server);
+        let server_ranges = Arc::clone(&seen_ranges);
+        let server = std::thread::spawn(move || {
+            let mut stalled_tx = Some(stalled_tx);
+            let mut stalled_sockets = Vec::new();
+            let mut get_index = 0usize;
+            while !server_stop.load(Ordering::Acquire) {
+                let (mut sock, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                if server_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut req_buf = [0u8; 4096];
+                let n = sock.read(&mut req_buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+                if req.starts_with("HEAD ") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         Content-Length: {total}\r\n\
+                         Accept-Ranges: bytes\r\n\
+                         Connection: close\r\n\
+                         \r\n"
+                    );
+                    let _ = sock.write_all(hdr.as_bytes());
+                    let _ = sock.flush();
+                    continue;
+                }
+                let range_hdr = req
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("range").then(|| v.trim().to_owned())
+                    })
+                    .unwrap_or_default();
+                server_ranges.lock().push(range_hdr.clone());
+                let start: usize = range_hdr
+                    .strip_prefix("bytes=")
+                    .and_then(|s| s.split('-').next())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let remaining = total.saturating_sub(start);
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\n\
+                     Content-Range: bytes {start}-{}/{total}\r\n\
+                     Content-Length: {remaining}\r\n\
+                     Connection: close\r\n\
+                     \r\n",
+                    total - 1
+                );
+                if sock.write_all(hdr.as_bytes()).is_err() {
+                    continue;
+                }
+                let this_get = get_index;
+                get_index += 1;
+                if this_get == 0 {
+                    // Deliver initial 16 KiB then stall the socket indefinitely
+                    // (would otherwise block HttpSource::read for 10 s).
+                    let first = 16 * 1024;
+                    let _ = sock.write_all(&server_payload[..first]);
+                    let _ = sock.flush();
+                    stalled_sockets.push(sock);
+                    if let Some(tx) = stalled_tx.take() {
+                        let _ = tx.send(());
+                    }
+                } else {
+                    let payload_bg = Arc::clone(&server_payload);
+                    let stop_bg = Arc::clone(&server_stop);
+                    std::thread::spawn(move || {
+                        let mut at = start;
+                        while at < total && !stop_bg.load(Ordering::Acquire) {
+                            let chunk = (64 * 1024).min(total - at);
+                            if sock.write_all(&payload_bg[at..at + chunk]).is_err() {
+                                break;
+                            }
+                            at += chunk;
+                        }
+                        let _ = sock.flush();
+                    });
+                }
+            }
+            drop(stalled_sockets);
+        });
+
+        let url = format!("http://{addr}/movie.mkv");
+        let mut source = open_source(&url).expect("open_source");
+        let monitor = source.monitor();
+        let shared = Arc::clone(&source.shared);
+
+        // Read 1 byte so the worker enters its second read on the stalled socket.
+        let mut b = [0u8; 1];
+        source.read_exact(&mut b).expect("initial byte");
+        stalled_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Wait until the worker is actively blocked in old-offset I/O.
+        let io_deadline = Instant::now() + Duration::from_secs(5);
+        while !shared.state.lock().io {
+            assert!(Instant::now() < io_deadline, "worker did not enter stalled read");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Start seek #1 (generation 1) on a background thread simulating the
+        // demuxer; then immediately supersede it with generation 2.
+        monitor.notify_seek(1);
+        monitor.begin_seek(1);
+        let stale_target: u64 = 512 * 1024;
+        let newer_target: u64 = 2 * 1024 * 1024;
+
+        let monitor_bg = monitor.clone();
+        let shared_bg = Arc::clone(&shared);
+        let preemptor = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            {
+                let mut st = shared_bg.state.lock();
+                while st.forward_target != Some(stale_target) && st.seek_req.is_none() {
+                    assert!(Instant::now() < deadline, "stale seek did not enter wait");
+                    shared_bg.worker_cv.wait_until(&mut st, deadline);
+                }
+            }
+            monitor_bg.notify_seek(2);
+        });
+
+        let t0 = Instant::now();
+        let stale_res = source.seek(SeekFrom::Start(stale_target));
+        let stale_elapsed = t0.elapsed();
+        preemptor.join().unwrap();
+        assert!(
+            stale_res.is_err(),
+            "stale seek must unwind when superseded by generation 2"
+        );
+        assert!(
+            stale_elapsed < Duration::from_millis(200),
+            "superseded seek must abort immediately, not wait for drain or 10 s timeout (took {stale_elapsed:?})"
+        );
+
+        // Now execute superseding seek #2 (generation 2): worker #1 is STILL
+        // wedged on the 10 s stalled socket, so `ReadAheadSource` must detach
+        // and reopen cleanly within ~100 ms grace + loopback connect, far under
+        // the 10 s HTTP idle timeout.
+        monitor.begin_seek(2);
+        let t1 = Instant::now();
+        assert_eq!(
+            source.seek(SeekFrom::Start(newer_target)).expect("newer seek"),
+            newer_target
+        );
+        let mut got = [0u8; 16];
+        source.read_exact(&mut got).expect("read after newer seek");
+        let newer_elapsed = t1.elapsed();
+        assert_eq!(&got, &payload[newer_target as usize..newer_target as usize + 16]);
+        assert!(
+            newer_elapsed < Duration::from_secs(2),
+            "newer seek must preempt stalled old-offset HTTP read instead of waiting 10 s (took {newer_elapsed:?})"
+        );
+
+        stop_server.store(true, Ordering::Release);
+        drop(source);
+        let _ = TcpStream::connect(addr);
+        server.join().expect("server");
+
+        let ranges = seen_ranges.lock().clone();
+        assert!(
+            ranges.iter().any(|r| r == "bytes=2097152-"),
+            "expected reopened Range GET at 2 MiB, got {ranges:?}"
+        );
     }
 }
