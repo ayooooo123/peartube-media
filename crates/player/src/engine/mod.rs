@@ -488,7 +488,30 @@ fn chapter_timestamp_to_duration(ts: oxideav_core::Timestamp) -> Option<Duration
     u64::try_from(nanos).ok().map(Duration::from_nanos)
 }
 
-fn chapters_from_demuxer(raw: &[oxideav_core::Chapter]) -> Vec<crate::cue::Chapter> {
+fn fill_missing_chapter_ends(
+    chapters: &mut [crate::cue::Chapter],
+    total_duration: Option<Duration>,
+) {
+    for i in 0..chapters.len() {
+        if chapters[i].end.is_some() {
+            continue;
+        }
+        if let Some(next_start) = chapters.get(i + 1).map(|c| c.start) {
+            if next_start >= chapters[i].start {
+                chapters[i].end = Some(next_start);
+            }
+        } else if let Some(dur) = total_duration
+            && dur >= chapters[i].start
+        {
+            chapters[i].end = Some(dur);
+        }
+    }
+}
+
+fn chapters_from_demuxer(
+    raw: &[oxideav_core::Chapter],
+    total_duration: Option<Duration>,
+) -> Vec<crate::cue::Chapter> {
     let mut out = Vec::with_capacity(raw.len());
     for ch in raw {
         let Some(start) = chapter_timestamp_to_duration(ch.start) else {
@@ -509,6 +532,7 @@ fn chapters_from_demuxer(raw: &[oxideav_core::Chapter]) -> Vec<crate::cue::Chapt
         });
     }
     out.sort_by_key(|c| c.start);
+    fill_missing_chapter_ends(&mut out, total_duration);
     out
 }
 
@@ -1169,9 +1193,10 @@ fn run_player_pipeline(
             }
         }
         if initial_chapters.is_empty() {
-            initial_chapters = chapters_from_demuxer(demuxer.chapters());
+            initial_chapters = chapters_from_demuxer(demuxer.chapters(), duration);
+        } else {
+            crate::cue::finalize_chapter_ends(&mut initial_chapters, duration);
         }
-        crate::cue::finalize_chapter_ends(&mut initial_chapters, duration);
         let mut st = shared.state.lock();
         st.tracks = tracks;
         st.chapters = initial_chapters;
@@ -5800,8 +5825,7 @@ mod smoothness_tests {
             },
         ];
 
-        let mut chapters = chapters_from_demuxer(&raw);
-        crate::cue::finalize_chapter_ends(&mut chapters, Some(Duration::from_secs(5)));
+        let chapters = chapters_from_demuxer(&raw, Some(Duration::from_secs(5)));
 
         assert_eq!(
             chapters,
@@ -5826,6 +5850,64 @@ mod smoothness_tests {
                 },
             ]
         );
-        assert!(chapters_from_demuxer(&[]).is_empty());
+        assert!(chapters_from_demuxer(&[], Some(Duration::from_secs(5))).is_empty());
+    }
+
+    #[test]
+    fn chapters_from_demuxer_preserves_explicit_ends_across_gaps() {
+        use oxideav_core::{Chapter as CoreChapter, Timestamp};
+
+        let tb_ms = TimeBase::new(1, 1_000);
+        let raw = vec![
+            CoreChapter {
+                id: 1,
+                start: Timestamp::new(0, tb_ms),
+                end: Timestamp::new(1_000, tb_ms),
+                title: Some("Act I".into()),
+                language: None,
+            },
+            CoreChapter {
+                id: 2,
+                start: Timestamp::new(2_000, tb_ms),
+                // Missing end (end == start) -> should infer next chapter's start (4 s).
+                end: Timestamp::new(2_000, tb_ms),
+                title: Some("Act II".into()),
+                language: None,
+            },
+            CoreChapter {
+                id: 3,
+                start: Timestamp::new(4_000, tb_ms),
+                // Explicit final end before total duration -> must stay 4.5 s, not 6 s.
+                end: Timestamp::new(4_500, tb_ms),
+                title: Some("Epilogue".into()),
+                language: None,
+            },
+        ];
+
+        let chapters = chapters_from_demuxer(&raw, Some(Duration::from_secs(6)));
+
+        assert_eq!(
+            chapters,
+            vec![
+                crate::cue::Chapter {
+                    title: Some("Act I".into()),
+                    performer: None,
+                    start: Duration::ZERO,
+                    end: Some(Duration::from_secs(1)),
+                },
+                crate::cue::Chapter {
+                    title: Some("Act II".into()),
+                    performer: None,
+                    start: Duration::from_secs(2),
+                    end: Some(Duration::from_secs(4)),
+                },
+                crate::cue::Chapter {
+                    title: Some("Epilogue".into()),
+                    performer: None,
+                    start: Duration::from_secs(4),
+                    end: Some(Duration::from_millis(4_500)),
+                },
+            ]
+        );
     }
 }

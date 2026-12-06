@@ -187,20 +187,22 @@ fn encode_qt_text_sample(title: &str) -> Vec<u8> {
 
 /// Builds a minimal valid MP4 (`ftyp isom` + `moov` + `mdat`) with 500 ms of
 /// 8 kHz mono `sowt` PCM audio and optional QuickTime `tref/chap` chapters.
-/// Each entry in `chapters` is `(duration_ms, title)`.
-fn build_test_mp4(chapters: &[(u32, &str)]) -> Vec<u8> {
+/// Each entry in `chapters` is `(duration_ms, Some(title))` for a chapter
+/// sample or `(duration_ms, None)` for a 0-byte spacer sample (which creates
+/// a gap between adjacent chapters).
+fn build_test_mp4(chapters: &[(u32, Option<&str>)], min_movie_duration_ms: u32) -> Vec<u8> {
     let sample_rate = 8_000u32;
     let audio_frames = 4_000u32; // 500 ms at 8 kHz
     let audio_bytes = vec![0u8; (audio_frames as usize) * 2];
-    let movie_duration_ms: u32 = if chapters.is_empty() {
-        500
-    } else {
-        chapters.iter().map(|&(d, _)| d).sum::<u32>().max(500)
-    };
+    let chap_total_ms: u32 = chapters.iter().map(|&(d, _)| d).sum();
+    let movie_duration_ms = chap_total_ms.max(min_movie_duration_ms).max(500);
 
     let chap_samples: Vec<Vec<u8>> = chapters
         .iter()
-        .map(|&(_, title)| encode_qt_text_sample(title))
+        .map(|&(_, title)| match title {
+            Some(t) => encode_qt_text_sample(t),
+            None => Vec::new(),
+        })
         .collect();
     let chap_sizes: Vec<u32> = chap_samples.iter().map(|s| s.len() as u32).collect();
     let chap_blob: Vec<u8> = chap_samples.iter().flatten().copied().collect();
@@ -321,7 +323,14 @@ fn play_mp4(bytes: Vec<u8>) -> player::State {
 
 #[test]
 fn mp4_chapter_track_populates_state_chapters() {
-    let mp4 = build_test_mp4(&[(1_500, "Intro"), (2_250, "Main Theme"), (1_250, "Outro")]);
+    let mp4 = build_test_mp4(
+        &[
+            (1_500, Some("Intro")),
+            (2_250, Some("Main Theme")),
+            (1_250, Some("Outro")),
+        ],
+        5_000,
+    );
 
     let state = play_mp4(mp4);
     assert!(
@@ -356,8 +365,49 @@ fn mp4_chapter_track_populates_state_chapters() {
 }
 
 #[test]
+fn mp4_chapter_track_preserves_explicit_end_across_gap() {
+    // Sample 0 covers [0 s, 1 s], sample 1 is a 0-byte spacer covering [1 s, 2 s]
+    // (skipped by the MP4 chapter reader), and sample 2 covers [2 s, 3.5 s] inside
+    // a 4 s movie. Explicit chapter ends must not be extended across the gap or to
+    // the movie duration.
+    let mp4 = build_test_mp4(
+        &[
+            (1_000, Some("Act I")),
+            (1_000, None),
+            (1_500, Some("Act II")),
+        ],
+        4_000,
+    );
+
+    let state = play_mp4(mp4);
+    assert!(
+        state.error.is_none(),
+        "unexpected playback error: {:?}",
+        state.error
+    );
+    assert!(state.ended, "expected MP4 playback to end cleanly");
+    assert_eq!(
+        state.chapters,
+        vec![
+            Chapter {
+                title: Some("Act I".into()),
+                performer: None,
+                start: Duration::ZERO,
+                end: Some(Duration::from_secs(1)),
+            },
+            Chapter {
+                title: Some("Act II".into()),
+                performer: None,
+                start: Duration::from_secs(2),
+                end: Some(Duration::from_millis(3_500)),
+            },
+        ]
+    );
+}
+
+#[test]
 fn mp4_without_chapters_keeps_state_chapters_empty() {
-    let mp4 = build_test_mp4(&[]);
+    let mp4 = build_test_mp4(&[], 500);
 
     let state = play_mp4(mp4);
     assert!(
