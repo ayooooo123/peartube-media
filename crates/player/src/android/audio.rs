@@ -338,6 +338,7 @@ pub struct AndroidAudioSink {
     iec_buf: Vec<u8>,
     iec_carrier_rate: u32,
     iec_carrier_channels: u16,
+    iec_authorized_device_ids: Vec<i32>,
     suspended: bool,
     /// Set when `request_start()` fails with `Disconnected` / `InvalidState` so
     /// the next write triggers an immediate revalidated reopen or PCM fallback.
@@ -368,6 +369,7 @@ impl AndroidAudioSink {
                 iec_buf: Vec::new(),
                 iec_carrier_rate: 0,
                 iec_carrier_channels: 0,
+                iec_authorized_device_ids: Vec::new(),
                 suspended: false,
                 needs_reopen: false,
                 iec_fallback_to_pcm: false,
@@ -587,7 +589,12 @@ impl AndroidAudioSink {
         route_devices: Option<&(RouteQuerySource, Vec<OutputDeviceSnapshot>)>,
     ) -> PassthroughProbe {
         let (carrier_rate, carrier_ch) = codec.carrier_shape(source_rate);
-        let direct_codec_supported = if mode == AudioOutputMode::Auto && route_devices.is_some() {
+        // Always probe `ENCODING_DOLBY_TRUEHD` for TrueHD (even in explicit Passthrough)
+        // so MAT-only sinks are only accepted when TrueHD support is verified rather than
+        // PCM-only MAT.
+        let direct_codec_supported = if route_devices.is_some()
+            && (mode == AudioOutputMode::Auto || codec == Iec61937Codec::TrueHd)
+        {
             direct_playback_supported(
                 java_bitstream_encoding(codec),
                 source_rate,
@@ -634,6 +641,8 @@ impl AndroidAudioSink {
         self.close_stream();
         self.iec = None;
         self.iec_buf.clear();
+        self.iec_authorized_device_ids.clear();
+        self.sample_rate = 0;
         self.needs_reopen = false;
         self.iec_fallback_to_pcm = true;
     }
@@ -677,6 +686,7 @@ impl AndroidAudioSink {
             IecReopenAction::KeepExisting {
                 authorized_device_ids,
             } => {
+                self.iec_authorized_device_ids = authorized_device_ids.clone();
                 // Keep direct HDMI IEC61937 streams open across seeks by flushing in place:
                 // closing `[hdmi_raw]` on MediaTek Android TV triggers Dolby MS12 to seize
                 // `card 0, device 0` with `[hdmi_raw_tunnel]` before the replacement starts.
@@ -750,27 +760,44 @@ impl AndroidAudioSink {
         }
         self.iec_carrier_rate = carrier_rate;
         self.iec_carrier_channels = carrier_ch;
+        self.iec_authorized_device_ids = authorized_device_ids.to_vec();
         self.install_stream(stream, carrier_rate);
         Ok(true)
     }
 
-    fn flush_iec_bytes(&mut self, pts: Duration) -> Result<bool, SinkError> {
-        if self.iec_buf.is_empty() {
-            return Ok(true);
-        }
+    fn ensure_live_iec_stream_verified(&mut self) -> Result<(), SinkError> {
         if self.iec_fallback_to_pcm {
             self.iec_fallback_to_pcm = false;
             return Err(SinkError::Fallback(
                 "AAudio IEC61937 route no longer authorized".into(),
             ));
         }
-        if self.needs_reopen {
+        let stream_issue = if self.needs_reopen {
+            Some("start failed")
+        } else {
+            let state = self.clock.inner.lock();
+            match state.stream.as_ref() {
+                None => Some("no active stream"),
+                Some(s) if s.0.state() == AudioStreamState::Disconnected => Some("stream disconnected"),
+                Some(s)
+                    if !verify_opened_iec_stream_device(
+                        s.0.device_id(),
+                        &self.iec_authorized_device_ids,
+                    ) =>
+                {
+                    Some("stream routed to unverified or unauthorized device")
+                }
+                Some(_) => None,
+            }
+        };
+        if let Some(issue) = stream_issue {
+            route_log(&format!("iec live check triggering revalidation: {issue}"));
             self.needs_reopen = false;
             if !self.reopen_iec_if_authorized(false)? {
                 self.iec_fallback_to_pcm = false;
-                return Err(SinkError::Fallback(
-                    "AAudio IEC61937 stream disconnected on start".into(),
-                ));
+                return Err(SinkError::Fallback(format!(
+                    "AAudio IEC61937 revalidation declined ({issue})"
+                )));
             }
             self.play();
             if self.needs_reopen {
@@ -781,6 +808,20 @@ impl AndroidAudioSink {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn flush_iec_bytes(&mut self, pts: Duration) -> Result<bool, SinkError> {
+        if self.iec_fallback_to_pcm {
+            self.iec_fallback_to_pcm = false;
+            return Err(SinkError::Fallback(
+                "AAudio IEC61937 route no longer authorized".into(),
+            ));
+        }
+        if self.iec_buf.is_empty() {
+            return Ok(true);
+        }
+        self.ensure_live_iec_stream_verified()?;
         let (stream, playing) = {
             let state = self.clock.inner.lock();
             (state.stream.clone().ok_or(SinkError::Unavailable)?, state.tracker.playing)
@@ -858,6 +899,7 @@ impl AudioSink for AndroidAudioSink {
         }
         self.iec = None;
         self.iec_buf.clear();
+        self.iec_authorized_device_ids.clear();
         self.needs_reopen = false;
         self.iec_fallback_to_pcm = false;
         self.sample_rate = sample_rate;
@@ -1029,29 +1071,7 @@ impl AudioSink for AndroidAudioSink {
         if self.suspended {
             return Err(SinkError::Unavailable);
         }
-        if self.iec_fallback_to_pcm {
-            self.iec_fallback_to_pcm = false;
-            return Err(SinkError::Fallback(
-                "AAudio IEC61937 route no longer authorized".into(),
-            ));
-        }
-        if self.needs_reopen {
-            self.needs_reopen = false;
-            if !self.reopen_iec_if_authorized(false)? {
-                self.iec_fallback_to_pcm = false;
-                return Err(SinkError::Fallback(
-                    "AAudio IEC61937 stream disconnected on start".into(),
-                ));
-            }
-            self.play();
-            if self.needs_reopen {
-                self.mark_iec_fallback_to_pcm("reopened IEC61937 stream failed to start");
-                self.iec_fallback_to_pcm = false;
-                return Err(SinkError::Fallback(
-                    "AAudio IEC61937 reopened stream failed to start".into(),
-                ));
-            }
-        }
+        self.ensure_live_iec_stream_verified()?;
         if !self.iec_buf.is_empty() && !self.flush_iec_bytes(pts)? {
             return Ok(false);
         }
@@ -1066,6 +1086,12 @@ impl AudioSink for AndroidAudioSink {
     }
 
     fn drain(&mut self) -> Result<bool, SinkError> {
+        if self.iec_fallback_to_pcm {
+            self.iec_fallback_to_pcm = false;
+            return Err(SinkError::Fallback(
+                "AAudio IEC61937 route no longer authorized on drain".into(),
+            ));
+        }
         if let Some(pktzr) = &mut self.iec {
             pktzr
                 .drain(&mut self.iec_buf)

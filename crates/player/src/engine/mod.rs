@@ -2750,7 +2750,15 @@ fn play_compressed(
                         break;
                     }
                     match sink.drain() {
-                        Ok(true) | Err(_) => break,
+                        Ok(true) => break,
+                        Err(SinkError::Fallback(_)) => {
+                            written.reopen(shared);
+                            return Passthrough::Declined(None);
+                        }
+                        Err(_) => {
+                            written.reopen(shared);
+                            break;
+                        }
                         Ok(false) => {
                             if realtime && let Some(at) = sink.take_recovery_position() {
                                 let _ = shared.request_audio_recovery_seek(at, seen_seek);
@@ -2872,6 +2880,12 @@ fn play_compressed(
                     if !shared.wait_resumed(seen_seek, retired) {
                         continue 'packets;
                     }
+                }
+                Err(SinkError::Fallback(_)) => {
+                    // Passthrough route declined or lost: preserve the untouched packet
+                    // so software PCM decoding resumes with zero dropped audio packets.
+                    written.reopen(shared);
+                    return Passthrough::Declined(Some(queued));
                 }
                 Err(_) => {
                     // The output stopped taking packets: decode from the next one.
@@ -5922,6 +5936,356 @@ mod smoothness_tests {
                     end: Some(Duration::from_millis(4_500)),
                 },
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod passthrough_fallback_tests {
+    use super::*;
+    use crate::backend::{AudioOutputMode, AudioSink, Clock, PcmFormat, PcmSlice, SinkError};
+    use crate::clock::FreeRunningClock;
+    use oxideav_core::{
+        AudioFormat, AudioFrame, CodecCapabilities, CodecId, CodecInfo, CodecParameters, Decoder,
+        Frame, Packet, SampleFormat, StreamInfo, TimeBase,
+    };
+
+    /// Deterministic test decoder that turns each 1-byte-tagged packet into one stereo S16 frame
+    /// whose sample value equals the packet's tag byte, proving which packets reached PCM decode.
+    struct TaggedEac3Decoder {
+        id: CodecId,
+        pending: Option<AudioFrame>,
+    }
+
+    impl Decoder for TaggedEac3Decoder {
+        fn codec_id(&self) -> &CodecId {
+            &self.id
+        }
+
+        fn send_packet(&mut self, packet: &Packet) -> oxideav_core::Result<()> {
+            let tag = i16::from(*packet.data.first().unwrap_or(&0));
+            let bytes = tag.to_le_bytes();
+            let data = vec![vec![bytes[0], bytes[1], bytes[0], bytes[1]]];
+            self.pending = Some(AudioFrame {
+                samples: 1,
+                pts: packet.pts,
+                data,
+            });
+            Ok(())
+        }
+
+        fn receive_frame(&mut self) -> oxideav_core::Result<Frame> {
+            self.pending
+                .take()
+                .map(Frame::Audio)
+                .ok_or(oxideav_core::Error::NeedMore)
+        }
+
+        fn output_audio_format(&self) -> Option<AudioFormat> {
+            Some(AudioFormat {
+                sample_format: SampleFormat::S16,
+                sample_rate: 48_000,
+                channels: 2,
+            })
+        }
+
+        fn flush(&mut self) -> oxideav_core::Result<()> {
+            self.pending = None;
+            Ok(())
+        }
+    }
+
+    struct FallbackAudioSink {
+        clock: Arc<FreeRunningClock>,
+        fallback_on_packet_index: Option<usize>,
+        fallback_on_drain: bool,
+        compressed_tags: Vec<u8>,
+        pcm_tags: Vec<i16>,
+        pcm_opens: usize,
+        write_calls: usize,
+    }
+
+    impl AudioSink for FallbackAudioSink {
+        fn open(&mut self, _: u32, _: ChannelLayout) -> Result<(), SinkError> {
+            self.pcm_opens += 1;
+            Ok(())
+        }
+
+        fn open_pcm(
+            &mut self,
+            _: u32,
+            _: ChannelLayout,
+            _: PcmFormat,
+            _: AudioOutputMode,
+        ) -> Result<(), SinkError> {
+            self.pcm_opens += 1;
+            Ok(())
+        }
+
+        fn write(&mut self, pcm: &[f32], _: Duration) -> Result<usize, SinkError> {
+            Ok(pcm.len() / 2)
+        }
+
+        fn write_pcm(&mut self, pcm: PcmSlice<'_>, _: Duration) -> Result<usize, SinkError> {
+            if pcm.format == PcmFormat::S16 && pcm.data.len() >= 2 {
+                self.pcm_tags.push(i16::from_le_bytes([pcm.data[0], pcm.data[1]]));
+            }
+            Ok(pcm.frames())
+        }
+
+        fn open_compressed_with_mode(
+            &mut self,
+            _: &CodecParameters,
+            _: &[u8],
+            _: AudioOutputMode,
+        ) -> Result<bool, SinkError> {
+            Ok(true)
+        }
+
+        fn write_packet(
+            &mut self,
+            packet: &[u8],
+            _: Duration,
+            _: u32,
+        ) -> Result<bool, SinkError> {
+            let idx = self.write_calls;
+            self.write_calls += 1;
+            if self.fallback_on_packet_index == Some(idx) {
+                return Err(SinkError::Fallback("route changed mid-stream".into()));
+            }
+            self.compressed_tags.push(*packet.first().unwrap_or(&0));
+            Ok(true)
+        }
+
+        fn drain(&mut self) -> Result<bool, SinkError> {
+            if self.fallback_on_drain {
+                return Err(SinkError::Fallback("route lost on drain".into()));
+            }
+            Ok(true)
+        }
+
+        fn play(&mut self) {
+            self.clock.play();
+        }
+
+        fn pause(&mut self) {
+            self.clock.pause();
+        }
+
+        fn flush(&mut self) {}
+
+        fn clock(&self) -> Arc<dyn Clock> {
+            Arc::clone(&self.clock) as Arc<dyn Clock>
+        }
+    }
+
+    fn make_eac3_stream_and_shared() -> (StreamInfo, Arc<SharedState>) {
+        let mut ctx = RuntimeContext::new();
+        let id = CodecId::new("eac3");
+        ctx.codecs.register(
+            CodecInfo::new(id.clone())
+                .capabilities(CodecCapabilities::audio("test_eac3"))
+                .decoder(|_| {
+                    Ok(Box::new(TaggedEac3Decoder {
+                        id: CodecId::new("eac3"),
+                        pending: None,
+                    }))
+                }),
+        );
+
+        let mut params = CodecParameters::audio(id);
+        params.sample_rate = Some(48_000);
+        params.channels = Some(2);
+        params.sample_format = Some(SampleFormat::S16);
+        let stream = StreamInfo {
+            index: 0,
+            time_base: TimeBase::new(1, 1_000),
+            duration: None,
+            start_time: None,
+            params,
+        };
+
+        let shared = Arc::new(SharedState {
+            state: Mutex::new(State {
+                playing: true,
+                buffering: false,
+                ..State::default()
+            }),
+            stopped: Arc::new(AtomicBool::new(false)),
+            failed: AtomicBool::new(false),
+            condvar: Condvar::new(),
+            on_event: Arc::new(|_| {}),
+            last_changed: Mutex::new(Instant::now() - Duration::from_secs(1)),
+            source: Mutex::new(None),
+            seek_gen: AtomicU64::new(0),
+            seek_target: Mutex::new(None),
+            active_seek: Mutex::new(None),
+            video_wake: AtomicBool::new(false),
+            background_audio: AtomicBool::new(false),
+            wanted_audio: Mutex::new(AudioChoice::Default),
+            wanted_video: Mutex::new(None),
+            wanted_subtitle: Mutex::new(None),
+            select_gen: AtomicU64::new(1),
+            beside_media: AtomicBool::new(false),
+            backend: crate::Headless::new(),
+            master: Arc::new(MasterClock::new()),
+            audio_sink: Mutex::new(None),
+            transport: Mutex::new(Transport::new()),
+            transport_cv: Condvar::new(),
+            running: AtomicBool::new(false),
+            lanes: Mutex::new(Vec::new()),
+            ctx: Arc::new(ctx),
+            soundfont: None,
+            audio_mode: AudioOutputMode::Auto,
+            frame_rate_mode: FrameRateMode::default(),
+            prefer_fel_12bit: false,
+            steep_dsd_filter: false,
+        });
+        shared.pipelines_started();
+        (stream, shared)
+    }
+
+    fn make_tagged_packet(tag: u8, pts_ms: i64) -> QueuedPacket {
+        QueuedPacket {
+            packet: Packet {
+                stream_index: 0,
+                data: vec![tag, 0, 0, 0, 0, 0],
+                pts: Some(pts_ms),
+                dts: Some(pts_ms),
+                duration: Some(32),
+                time_base: TimeBase::new(1, 1_000),
+                flags: Default::default(),
+            },
+            metadata: Default::default(),
+        }
+    }
+
+    #[test]
+    fn passthrough_fallback_preserves_triggering_packet_into_pcm_decode() {
+        let (stream, shared) = make_eac3_stream_and_shared();
+        let lane = Lane::new();
+        let demux_cv = Arc::new(Condvar::new());
+        let _consumer = Consumer::new(&lane, &demux_cv);
+        lane.push(make_tagged_packet(10, 0));
+        lane.push(make_tagged_packet(20, 32));
+        lane.push(make_tagged_packet(30, 64));
+        lane.push_eof();
+
+        let mut sink = FallbackAudioSink {
+            clock: Arc::new(FreeRunningClock::new()),
+            fallback_on_packet_index: Some(1), // Trigger SinkError::Fallback on tag 20
+            fallback_on_drain: false,
+            compressed_tags: Vec::new(),
+            pcm_tags: Vec::new(),
+            pcm_opens: 0,
+            write_calls: 0,
+        };
+        let retired = Arc::new(AtomicBool::new(false));
+
+        run_audio_thread(
+            stream,
+            &mut sink,
+            lane,
+            demux_cv,
+            shared,
+            false,
+            retired,
+            None,
+        );
+
+        assert_eq!(
+            sink.compressed_tags,
+            vec![10],
+            "first packet played through compressed passthrough"
+        );
+        assert!(
+            sink.pcm_opens >= 1,
+            "PCM sink must be opened after SinkError::Fallback"
+        );
+        assert_eq!(
+            sink.pcm_tags,
+            vec![20, 30],
+            "triggering packet (tag 20) and subsequent packet (tag 30) must both decode to PCM without loss"
+        );
+    }
+
+    #[test]
+    fn passthrough_fallback_on_eof_drain_transitions_cleanly_without_hanging() {
+        /// Clock that never advances (simulates a closed/dead passthrough stream).
+        struct DeadClock;
+        impl Clock for DeadClock {
+            fn now(&self) -> Option<Duration> {
+                Some(Duration::ZERO)
+            }
+            fn monotonic_ns_at(&self, _: Duration) -> Option<i64> {
+                None
+            }
+        }
+
+        struct EofDrainFallbackSink {
+            clock: Arc<DeadClock>,
+            drain_calls: usize,
+        }
+        impl AudioSink for EofDrainFallbackSink {
+            fn open(&mut self, _: u32, _: ChannelLayout) -> Result<(), SinkError> { Ok(()) }
+            fn write(&mut self, _: &[f32], _: Duration) -> Result<usize, SinkError> { Ok(0) }
+            fn open_compressed_with_mode(
+                &mut self,
+                _: &CodecParameters,
+                _: &[u8],
+                _: AudioOutputMode,
+            ) -> Result<bool, SinkError> {
+                Ok(true)
+            }
+            fn write_packet(&mut self, _: &[u8], _: Duration, _: u32) -> Result<bool, SinkError> {
+                Ok(true)
+            }
+            fn drain(&mut self) -> Result<bool, SinkError> {
+                self.drain_calls += 1;
+                Err(SinkError::Fallback("route lost on EOF drain".into()))
+            }
+            fn play(&mut self) {}
+            fn pause(&mut self) {}
+            fn flush(&mut self) {}
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::clone(&self.clock) as Arc<dyn Clock>
+            }
+        }
+
+        let (stream, shared) = make_eac3_stream_and_shared();
+        let lane = Lane::new();
+        let demux_cv = Arc::new(Condvar::new());
+        let _consumer = Consumer::new(&lane, &demux_cv);
+        lane.push(make_tagged_packet(10, 0));
+        lane.push_eof();
+
+        let mut sink = EofDrainFallbackSink {
+            clock: Arc::new(DeadClock),
+            drain_calls: 0,
+        };
+        let retired = AtomicBool::new(false);
+
+        let started = Instant::now();
+        // `realtime = true` would stall in `wait_heard` on `DeadClock` if `drain()`'s
+        // `SinkError::Fallback` were ignored instead of detaching and declining cleanly.
+        let outcome = play_compressed(
+            &stream,
+            &mut sink,
+            &lane,
+            &demux_cv,
+            &shared,
+            true,
+            &retired,
+            None,
+        );
+        assert_eq!(sink.drain_calls, 1, "EOF path must invoke sink.drain()");
+        assert!(
+            matches!(outcome, Passthrough::Declined(None)),
+            "EOF drain SinkError::Fallback must detach clock and return Passthrough::Declined(None)"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "EOF drain fallback must not stall waiting on a dead passthrough clock"
         );
     }
 }
