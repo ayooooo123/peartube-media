@@ -417,13 +417,21 @@ impl Seek for ReadAheadSource {
             SeekFrom::End(_) => None,
         };
 
-        if let Some(target_pos) = target {
-            if target_pos >= state.tail_pos && target_pos <= state.head_pos {
-                // Free in-buffer seek!
-                state.cur_pos = target_pos;
+        let is_position_query = matches!(pos, SeekFrom::Current(0));
+        if let Some(target_pos) = target
+            && target_pos >= state.tail_pos
+            && target_pos <= state.head_pos
+            && (is_position_query || state.fatal_error.is_none() || !state.seekable)
+        {
+            // Free in-buffer seek (or pure `SeekFrom::Current(0)` position
+            // query). When a seekable source is parked on `fatal_error`, route
+            // real seeks through the worker so `fatal_error` clears and
+            // reading resumes cleanly.
+            state.cur_pos = target_pos;
+            if !is_position_query {
                 self.shared.worker_cv.notify_one();
-                return Ok(target_pos);
             }
+            return Ok(target_pos);
         }
 
         if !state.seekable {
@@ -2307,6 +2315,20 @@ mod tests {
         );
     }
 
+    fn wait_for_fatal_error(shared: &SharedRing, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut st = shared.state.lock();
+        while st.fatal_error.is_none() {
+            if shared.consumer_cv.wait_until(&mut st, deadline).timed_out()
+                && st.fatal_error.is_none()
+            {
+                panic!(
+                    "fatal_error was not set within {timeout:?} (retry budget was not exhausted)"
+                );
+            }
+        }
+    }
+
     #[test]
     fn persistent_read_and_realign_errors_exhaust_retry_budget_once_and_park() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2365,7 +2387,9 @@ mod tests {
             Duration::from_millis(120),
         );
 
-        let t0 = Instant::now();
+        // Enforce the deadline before `read()` so a retry-reset regression
+        // fails loudly within 2 s instead of hanging the test runner.
+        wait_for_fatal_error(&source.shared, Duration::from_secs(2));
         let mut buf = [0u8; 8];
         let err = source
             .read(&mut buf)
@@ -2373,10 +2397,6 @@ mod tests {
         assert!(
             err.to_string().contains("persistent body error"),
             "unexpected fatal error: {err}"
-        );
-        assert!(
-            t0.elapsed() < Duration::from_secs(2),
-            "retry budget must exhaust promptly without being reset by realign seek"
         );
 
         // Give any in-flight wake a moment to settle into the parked wait,
@@ -2457,17 +2477,13 @@ mod tests {
         source2.read_exact(&mut initial).expect("initial 16 bytes");
         assert_eq!(initial, [0xA5; 16]);
 
-        let t1 = Instant::now();
+        wait_for_fatal_error(&source2.shared, Duration::from_secs(2));
         let err2 = source2
             .read(&mut buf)
             .expect_err("persistent realign seek failure must exhaust retry budget");
         assert!(
             err2.to_string().contains("persistent realign error"),
             "unexpected realign fatal error: {err2}"
-        );
-        assert!(
-            t1.elapsed() < Duration::from_secs(2),
-            "realign failure retry budget must exhaust promptly"
         );
 
         std::thread::sleep(Duration::from_millis(30));
@@ -2479,5 +2495,101 @@ mod tests {
             realign_at_park,
             "worker must park cleanly after fatal realign error instead of retrying at 50 ms"
         );
+    }
+
+    #[test]
+    fn in_ring_seek_after_fatal_error_clears_fatal_and_resumes_reading() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let payload: Vec<u8> = (0..256u16).map(|i| (i & 0xFF) as u8).collect();
+
+        struct RecoverableReader {
+            data: Vec<u8>,
+            pos: usize,
+            allow_past_64: Arc<AtomicBool>,
+        }
+
+        impl Read for RecoverableReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= 64 && !self.allow_past_64.load(Ordering::Acquire) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "network dropped at 64",
+                    ));
+                }
+                let limit = if self.allow_past_64.load(Ordering::Acquire) {
+                    self.data.len()
+                } else {
+                    64
+                };
+                if self.pos >= limit {
+                    return Ok(0);
+                }
+                let n = buf.len().min(limit - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        impl Seek for RecoverableReader {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                let target = match pos {
+                    SeekFrom::Start(n) => n as usize,
+                    SeekFrom::Current(d) => self.pos.saturating_add_signed(d as isize),
+                    SeekFrom::End(d) => self.data.len().saturating_add_signed(d as isize),
+                };
+                self.pos = target.min(self.data.len());
+                Ok(self.pos as u64)
+            }
+        }
+
+        let allow_past_64 = Arc::new(AtomicBool::new(false));
+        let mut source = ReadAheadSource::with_retry_budget(
+            Box::new(RecoverableReader {
+                data: payload.clone(),
+                pos: 0,
+                allow_past_64: Arc::clone(&allow_past_64),
+            }),
+            Duration::from_millis(120),
+        );
+
+        let mut head = [0u8; 64];
+        source.read_exact(&mut head).expect("initial 64 bytes");
+        assert_eq!(head, &payload[..64]);
+
+        // Wait boundedly for the worker to exhaust retries and park on fatal_error.
+        wait_for_fatal_error(&source.shared, Duration::from_secs(2));
+
+        // `SeekFrom::Current(0)` must stay a pure, non-mutating position query.
+        assert_eq!(source.stream_position().expect("position query"), 64);
+        assert!(
+            source.shared.state.lock().fatal_error.is_some(),
+            "SeekFrom::Current(0) must not clear fatal_error"
+        );
+        let mut probe = [0u8; 8];
+        assert!(
+            source.read(&mut probe).is_err(),
+            "read must still report fatal_error after position query"
+        );
+
+        // An in-ring seek (16 is inside tail_pos=0..head_pos=64) must route
+        // through the worker, clear fatal_error, and resume reading past 64.
+        allow_past_64.store(true, Ordering::Release);
+        assert_eq!(
+            source
+                .seek(SeekFrom::Start(16))
+                .expect("in-ring recovery seek"),
+            16
+        );
+        assert!(
+            source.shared.state.lock().fatal_error.is_none(),
+            "in-ring seek after fatal_error must clear fatal_error"
+        );
+        let mut resumed = vec![0u8; 80];
+        source
+            .read_exact(&mut resumed)
+            .expect("reads past old head_pos must resume cleanly");
+        assert_eq!(resumed, &payload[16..96]);
     }
 }
