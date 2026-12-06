@@ -7,6 +7,8 @@ use crate::video_owner::{try_spawn, OwnerError, OwnerTicket};
 use ndk::hardware_buffer_format::HardwareBufferFormat;
 use parking_lot::{Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -30,6 +32,9 @@ struct SubtitleShared {
     owner_error: Mutex<Option<String>>,
     /// Capacity wake registered on the admitted surface binding.
     capacity_registered: AtomicBool,
+    /// Number of dequeued overlays processed by `run_subtitle_owner` (test hook).
+    #[cfg(test)]
+    handled_overlays: AtomicU64,
 }
 
 pub struct AndroidSubtitleSink {
@@ -53,6 +58,8 @@ impl AndroidSubtitleSink {
                 retire: AtomicBool::new(false),
                 owner_error: Mutex::new(None),
                 capacity_registered: AtomicBool::new(false),
+                #[cfg(test)]
+                handled_overlays: AtomicU64::new(0),
             }),
             owner_ticket: None,
             needs_spawn: true,
@@ -139,6 +146,16 @@ impl AndroidSubtitleSink {
         self.state.capacity_registered.store(false, Ordering::SeqCst);
         self.try_start_owner();
         self.state.wake_owner.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_overlay_for_test(&self) -> bool {
+        self.state.desired_overlay.lock().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handled_overlays_for_test(&self) -> u64 {
+        self.state.handled_overlays.load(Ordering::SeqCst)
     }
 }
 
@@ -237,6 +254,17 @@ fn run_subtitle_owner(
 
         #[cfg(target_os = "android")]
         if let Some(overlay) = overlay_opt {
+            #[cfg(test)]
+            struct HandledGuard<'a>(&'a AtomicU64);
+            #[cfg(test)]
+            impl Drop for HandledGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            #[cfg(test)]
+            let _handled = HandledGuard(&shared.handled_overlays);
+
             // Check suspension before acquiring or retrying a replacement lease so a
             // suspended old owner never contends with or spins on a replacement player's lease.
             if backend.is_suspended() {

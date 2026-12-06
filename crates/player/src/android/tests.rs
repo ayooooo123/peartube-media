@@ -966,33 +966,57 @@ fn suspended_subtitle_owner_does_not_contend_with_replacement_lease() {
         .expect("subtitle surface");
 
     let scope1 = backend.player_scope().expect("scope1");
-    let mut sub1 = scope1.subtitles();
-    // Suspend scope1 first (sets scope1 suspended and triggers on_surface_lost()).
+    let _sub1 = scope1.subtitles();
+    let sub1_arc = backend
+        .shared()
+        .active_subtitles
+        .lock()
+        .as_ref()
+        .and_then(|w| w.upgrade())
+        .expect("sub1 registered");
+
+    // Drain the initial capacity wake registered when `scope1.subtitles()` spawned its owner.
+    let _ = live.0.take_capacity_wake();
+
+    // Hold the exclusive lease on behalf of a replacement player BEFORE suspending scope1.
+    // `scope1.suspend()` invokes `on_surface_lost()`, which queues a clear overlay and wakes
+    // `run_subtitle_owner`. Without the early suspension check in `run_subtitle_owner`, the
+    // owner attempts `try_acquire_lease()`, hits `AlreadyLeased`, registers a `capacity_wake`
+    // on `live.0`, and re-queues the overlay in a spin loop.
+    let lease = live
+        .try_acquire_lease()
+        .expect("replacement player acquires lease");
+    assert!(
+        live.0.take_capacity_wake().is_none(),
+        "precondition: no capacity wake registered before suspend"
+    );
+
+    let before_handled = sub1_arc.lock().handled_overlays_for_test();
     scope1.suspend();
 
-    // Hold the exclusive lease on behalf of a replacement player and wake capacity.
-    let lease = live.try_acquire_lease().expect("replacement player acquires lease");
-    sub1.show(
-        &[SubtitleImage {
-            x: 0,
-            y: 0,
-            width: 2,
-            height: 2,
-            rgba: vec![255; 16],
-        }],
-        64,
-        64,
-    );
-    // Give the suspended owner thread time to process the wake; it must not fail or spin
-    // on the replacement lease.
-    std::thread::sleep(Duration::from_millis(80));
-    lease.release_healthy();
-    // Reacquiring immediately proves the suspended old owner did not grab the lease.
-    let lease2 = live
-        .try_acquire_lease()
-        .expect("suspended old subtitle owner must not acquire replacement lease");
-    lease2.release_healthy();
+    // Wait for `run_subtitle_owner` to complete at least one full pass over the queued clear
+    // overlay. `HandledGuard` increments `handled_overlays` on loop-body exit, strictly after
+    // `Err(_)` would have called `register_capacity_wake` and re-queued the overlay.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while sub1_arc.lock().handled_overlays_for_test() <= before_handled && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
 
+    assert!(
+        sub1_arc.lock().handled_overlays_for_test() > before_handled,
+        "subtitle owner must wake and handle the suspend clear overlay within 1s"
+    );
+    assert!(
+        live.0.take_capacity_wake().is_none(),
+        "suspended subtitle owner must not contend with or register capacity wake on replacement lease"
+    );
+    assert!(
+        !sub1_arc.lock().has_pending_overlay_for_test(),
+        "suspended subtitle owner must drop the queued overlay instead of re-queueing and spinning"
+    );
+
+    lease.release_healthy();
     backend.clear_subtitle_surface();
     let _ = live.retire();
 }

@@ -1,0 +1,31 @@
+name: Player tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: player-tests-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  suspend-scope:
+    name: Suspend scope and resume_paused tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@v2
+      - name: Run target-agnostic suspend_scope, resume_paused, and start_paused tests
+        run: cargo test -p player --lib -- suspend_scope
+      - name: Check Android arm64 player tests compile
+        run: cargo check -p player --lib --tests --target aarch64-linux-android
+      - name: Check Android armv7 player tests compile
+        run: cargo check -p player --lib --tests --target armv7-linux-androideabi

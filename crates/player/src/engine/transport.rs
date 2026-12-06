@@ -115,9 +115,13 @@ pub(super) struct Transport {
 
 impl Transport {
     pub(super) fn new() -> Self {
+        Self::new_with_paused(false)
+    }
+
+    pub(super) fn new_with_paused(paused: bool) -> Self {
         Self {
-            paused: false,
-            idle_since: None,
+            paused,
+            idle_since: paused.then(Instant::now),
             idle_for: Duration::ZERO,
             buffering: true,
             rebuffer_until: None,
@@ -1474,7 +1478,10 @@ mod suspend_scope_tests {
             src,
             backend.clone(),
             Arc::new(codecs::context()),
-            PlayerOptions::default(),
+            PlayerOptions {
+                start_paused: true,
+                ..PlayerOptions::default()
+            },
             |_| {},
         );
 
@@ -1534,6 +1541,58 @@ mod suspend_scope_tests {
         assert!(
             backend.audio_play_calls.load(Ordering::SeqCst) > plays_before,
             "audio sink must actually play once play() is called after resume_paused"
+        );
+        drop(player);
+    }
+
+    #[test]
+    fn player_open_source_start_paused_never_autoplays_until_play() {
+        let wav = make_pcm_wav(48_000, 2, 24_000); // 0.5 s stereo PCM
+        let inner = Headless::new();
+        let backend = ScopedSharedBackend::new(inner);
+        let src: Arc<dyn ByteSource> = Arc::new(VecByteSource { bytes: wav });
+        let player = Player::open_source(
+            src,
+            backend.clone(),
+            Arc::new(codecs::context()),
+            PlayerOptions {
+                start_paused: true,
+                ..PlayerOptions::default()
+            },
+            |_| {},
+        );
+
+        assert!(
+            !player.state().playing,
+            "start_paused player must report playing == false immediately at open"
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            backend.audio_play_calls.load(Ordering::SeqCst),
+            0,
+            "start_paused player must never autoplay audio before play() is called"
+        );
+        assert!(
+            !player.state().ended,
+            "start_paused player must stay paused until play() is called"
+        );
+
+        player.play();
+        assert!(player.state().playing, "play() must unpause a start_paused player");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        {
+            let mut state = player.shared.state.lock();
+            while !state.ended && state.error.is_none() && Instant::now() < deadline {
+                player.shared.condvar.wait_for(&mut state, Duration::from_millis(20));
+            }
+            assert!(
+                state.ended && state.error.is_none(),
+                "start_paused player failed to complete after play(): {state:?}"
+            );
+        }
+        assert!(
+            backend.audio_play_calls.load(Ordering::SeqCst) > 0,
+            "audio sink must play after play() is called"
         );
         drop(player);
     }
