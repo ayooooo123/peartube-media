@@ -666,6 +666,7 @@ impl Player {
         options: PlayerOptions,
         on_event_arc: Arc<dyn Fn(Event) + Send + Sync>,
     ) -> Player {
+        let backend = backend.player_scope().unwrap_or(backend);
         // Playing is the intent; the clock holds at the start (buffering)
         // until the first audio/video is ready.
         let initial_state = State {
@@ -784,6 +785,19 @@ impl Player {
         }
         self.shared.backend.resume();
         self.play();
+    }
+
+    /// Resumes the source and platform backend after [`Self::suspend`] while
+    /// keeping transport playback paused.
+    pub fn resume_paused(&self) {
+        self.pause();
+        if let Some(src) = &*self.shared.source.lock() {
+            src.resume();
+        }
+        self.shared.backend.resume();
+        self.shared.video_wake.store(true, Ordering::SeqCst);
+        self.shared.wake_clock_waiters();
+        notify_changed(&self.shared);
     }
 
     /// Enables or disables background audio-only mode. When enabled, the video

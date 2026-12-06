@@ -1,4 +1,4 @@
-use super::backend::BackendShared;
+use super::backend::{BackendShared, BackendView};
 use super::surface::owner_capacity_changed;
 use crate::backend::{SubtitleImage, SubtitleSink};
 use crate::subtitle_compose::{compose_straight_uninit, fit_canvas};
@@ -33,7 +33,7 @@ struct SubtitleShared {
 }
 
 pub struct AndroidSubtitleSink {
-    backend: Arc<BackendShared>,
+    backend: BackendView,
     state: Arc<SubtitleShared>,
     owner_ticket: Option<OwnerTicket>,
     needs_spawn: bool,
@@ -41,6 +41,10 @@ pub struct AndroidSubtitleSink {
 
 impl AndroidSubtitleSink {
     pub fn new(backend: Arc<BackendShared>) -> Self {
+        Self::new_scoped(BackendView::shared_only(backend))
+    }
+
+    pub(crate) fn new_scoped(backend: BackendView) -> Self {
         let mut sink = Self {
             backend,
             state: Arc::new(SubtitleShared {
@@ -200,7 +204,7 @@ impl Drop for AndroidSubtitleSink {
 
 fn run_subtitle_owner(
     shared: Arc<SubtitleShared>,
-    backend: Arc<BackendShared>,
+    backend: BackendView,
 ) -> Result<(), String> {
     #[cfg(target_os = "android")]
     let mut active_lease: Option<super::surface::SurfaceBindingLease> = None;

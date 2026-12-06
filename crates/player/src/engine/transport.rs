@@ -1219,4 +1219,166 @@ mod callback_tests {
         assert_eq!(actual, reference.stdout, "suspension lost or duplicated pending PCM");
         std::fs::remove_file(path).unwrap();
     }
+
+    #[test]
+    fn player_open_scopes_suspension_per_player_so_dropped_suspended_player_does_not_wedge_next() {
+        struct ScopedSharedBackend {
+            inner: Arc<Headless>,
+            shared_suspended: Arc<AtomicBool>,
+        }
+
+        struct ScopedView {
+            inner: Arc<Headless>,
+            scope_suspended: Arc<AtomicBool>,
+            shared_suspended: Arc<AtomicBool>,
+        }
+
+        struct ScopedAudio {
+            sink: Box<dyn AudioSink>,
+            scope_suspended: Arc<AtomicBool>,
+            shared_suspended: Arc<AtomicBool>,
+        }
+
+        impl AudioSink for ScopedAudio {
+            fn open(&mut self, rate: u32, layout: oxideav_core::ChannelLayout) -> Result<(), SinkError> {
+                self.sink.open(rate, layout)
+            }
+            fn open_pcm(
+                &mut self,
+                rate: u32,
+                layout: oxideav_core::ChannelLayout,
+                format: crate::backend::PcmFormat,
+                mode: crate::backend::AudioOutputMode,
+            ) -> Result<(), SinkError> {
+                self.sink.open_pcm(rate, layout, format, mode)
+            }
+            fn write(&mut self, pcm: &[f32], pts: Duration) -> Result<usize, SinkError> {
+                if self.scope_suspended.load(Ordering::SeqCst)
+                    || self.shared_suspended.load(Ordering::SeqCst)
+                {
+                    return Err(SinkError::Unavailable);
+                }
+                self.sink.write(pcm, pts)
+            }
+            fn write_pcm(
+                &mut self,
+                pcm: crate::backend::PcmSlice<'_>,
+                pts: Duration,
+            ) -> Result<usize, SinkError> {
+                if self.scope_suspended.load(Ordering::SeqCst)
+                    || self.shared_suspended.load(Ordering::SeqCst)
+                {
+                    return Err(SinkError::Unavailable);
+                }
+                self.sink.write_pcm(pcm, pts)
+            }
+            fn play(&mut self) { self.sink.play(); }
+            fn pause(&mut self) { self.sink.pause(); }
+            fn flush(&mut self) { self.sink.flush(); }
+            fn clock(&self) -> Arc<dyn Clock> { self.sink.clock() }
+        }
+
+        impl Backend for ScopedView {
+            fn audio(&self) -> Box<dyn AudioSink> {
+                Box::new(ScopedAudio {
+                    sink: self.inner.audio(),
+                    scope_suspended: self.scope_suspended.clone(),
+                    shared_suspended: self.shared_suspended.clone(),
+                })
+            }
+            fn video(&self, clock: Arc<dyn Clock>) -> Box<dyn VideoSink> {
+                self.inner.video(clock)
+            }
+            fn subtitles(&self) -> Box<dyn SubtitleSink> {
+                self.inner.subtitles()
+            }
+            fn suspend(&self) {
+                self.scope_suspended.store(true, Ordering::SeqCst);
+            }
+            fn resume(&self) {
+                self.scope_suspended.store(false, Ordering::SeqCst);
+            }
+        }
+
+        impl Backend for ScopedSharedBackend {
+            fn player_scope(&self) -> Option<Arc<dyn Backend>> {
+                self.shared_suspended.store(false, Ordering::SeqCst);
+                Some(Arc::new(ScopedView {
+                    inner: self.inner.clone(),
+                    scope_suspended: Arc::new(AtomicBool::new(false)),
+                    shared_suspended: self.shared_suspended.clone(),
+                }))
+            }
+            fn audio(&self) -> Box<dyn AudioSink> {
+                Box::new(ScopedAudio {
+                    sink: self.inner.audio(),
+                    scope_suspended: Arc::new(AtomicBool::new(false)),
+                    shared_suspended: self.shared_suspended.clone(),
+                })
+            }
+            fn video(&self, clock: Arc<dyn Clock>) -> Box<dyn VideoSink> {
+                self.inner.video(clock)
+            }
+            fn subtitles(&self) -> Box<dyn SubtitleSink> {
+                self.inner.subtitles()
+            }
+            fn suspend(&self) {
+                self.shared_suspended.store(true, Ordering::SeqCst);
+            }
+            fn resume(&self) {
+                self.shared_suspended.store(false, Ordering::SeqCst);
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!("player-scoped-suspend-{}.mkv", std::process::id()));
+        let output = std::process::Command::new(refcheck::system_ffmpeg())
+            .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+                "sine=sample_rate=48000:duration=0.25", "-c:a", "pcm_s16le"])
+            .arg(&path).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+        let inner = Headless::new();
+        let backend = Arc::new(ScopedSharedBackend {
+            inner: inner.clone(),
+            shared_suspended: Arc::new(AtomicBool::new(false)),
+        });
+
+        // Repro: pause -> Home/sleep (suspend) -> Back (drop without resume) -> new stream.
+        let player1 = Player::open(
+            path.to_str().unwrap(),
+            backend.clone(),
+            Arc::new(codecs::context()),
+            PlayerOptions::default(),
+            |_| {},
+        );
+        player1.pause();
+        player1.suspend();
+        drop(player1);
+
+        assert!(
+            !backend.shared_suspended.load(Ordering::SeqCst),
+            "player 1 suspend must stay scoped to player 1 and never poison shared backend"
+        );
+
+        let player2 = Player::open(
+            path.to_str().unwrap(),
+            backend,
+            Arc::new(codecs::context()),
+            PlayerOptions::default(),
+            |_| {},
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        {
+            let mut state = player2.shared.state.lock();
+            while !state.ended && state.error.is_none() && Instant::now() < deadline {
+                player2.shared.condvar.wait_for(&mut state, Duration::from_millis(20));
+            }
+            assert!(
+                state.ended && state.error.is_none(),
+                "player 2 wedged after player 1 dropped while suspended: {state:?}"
+            );
+        }
+        drop(player2);
+        std::fs::remove_file(path).unwrap();
+    }
 }

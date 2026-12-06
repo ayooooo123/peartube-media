@@ -200,6 +200,11 @@ impl AndroidAudioSink {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_suspended(&self) -> bool {
+        self.suspended
+    }
+
     /// Stops and drops the active `AAudioStream` so exclusive HDMI IEC61937
     /// ALSA outputs (`card 0, device 0`) are released before opening a replacement.
     fn close_stream(&self) {
