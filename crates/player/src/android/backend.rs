@@ -10,6 +10,7 @@ use crate::backend::{
     AudioSink, Backend, Clock, FrameDecision, PreparedFrameId, ProducerId, SubtitleImage,
     SubtitleSink, VideoError, VideoMode, VideoOutput, VideoRequest, VideoSink,
 };
+use crate::suspend_scope::SuspendScope;
 #[cfg(target_os = "android")]
 use ndk::native_window::NativeWindow;
 use oxideav_core::{Packet, VideoFrame};
@@ -24,7 +25,6 @@ pub struct BackendShared {
     pub output_available: AtomicBool,
     pub video_surface: RwLock<Option<Arc<SurfaceBinding>>>,
     pub subtitle_surface: RwLock<Option<Arc<SurfaceBinding>>>,
-    pub is_suspended: AtomicBool,
     pub active_audio: Mutex<Option<Weak<Mutex<AndroidAudioSink>>>>,
     pub active_video: Mutex<Option<Weak<Mutex<AndroidVideoSink>>>>,
     pub active_subtitles: Mutex<Option<Weak<Mutex<AndroidSubtitleSink>>>>,
@@ -69,11 +69,10 @@ impl BackendRetireObserver for BackendShared {
 
 impl BackendShared {
     pub fn video_output(&self) -> VideoOutput {
-        let suspended = self.is_suspended.load(Ordering::SeqCst);
         let has = self.video_surface.read().is_some();
         VideoOutput {
             revision: self.output_revision.load(Ordering::SeqCst),
-            available: has && !suspended && self.output_available.load(Ordering::SeqCst),
+            available: has && self.output_available.load(Ordering::SeqCst),
         }
     }
 
@@ -87,28 +86,6 @@ impl BackendShared {
 
     pub fn current_surface_id(&self) -> Option<SurfaceId> {
         self.video_surface.read().as_ref().map(|b| b.id())
-    }
-
-    pub fn is_suspended(&self) -> bool {
-        self.is_suspended.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn clear_direct_suspend(&self) {
-        let cleared = {
-            let guard = self.video_surface.read();
-            if self.is_suspended.swap(false, Ordering::SeqCst) {
-                self.output_available.store(guard.is_some(), Ordering::SeqCst);
-                self.output_revision.fetch_add(1, Ordering::SeqCst);
-                true
-            } else {
-                false
-            }
-        };
-        if cleared {
-            // Wake video/subtitle sinks; each player scope owns and resumes its own audio sink.
-            self.notify_video_sinks();
-            self.notify_subtitle_sinks_changed();
-        }
     }
 
     fn live_sinks<T>(slot: &Mutex<Vec<Weak<Mutex<T>>>>) -> Vec<Arc<Mutex<T>>> {
@@ -171,43 +148,6 @@ impl BackendShared {
     }
 }
 
-/// Per-player suspension state layered over the process-wide [`BackendShared`].
-///
-/// Packs `(revision << 1) | suspended` into one `AtomicU64` so readers never
-/// observe a torn pair of availability and revision. Dropping the player drops
-/// this scope, so suspension state cannot outlive a closed player or poison a
-/// subsequent playback on the same [`AndroidBackend`].
-pub(crate) struct SuspendScope {
-    packed: AtomicU64,
-}
-
-impl SuspendScope {
-    pub(crate) fn new() -> Self {
-        Self {
-            packed: AtomicU64::new(0),
-        }
-    }
-
-    pub(crate) fn snapshot(&self) -> (u64, bool) {
-        let raw = self.packed.load(Ordering::SeqCst);
-        (raw >> 1, (raw & 1) != 0)
-    }
-
-    pub(crate) fn is_suspended(&self) -> bool {
-        (self.packed.load(Ordering::SeqCst) & 1) != 0
-    }
-
-    pub(crate) fn set_suspended(&self, suspended: bool) {
-        let bit = u64::from(suspended);
-        let _ = self
-            .packed
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |raw| {
-                let next_rev = (raw >> 1).wrapping_add(1);
-                Some((next_rev << 1) | bit)
-            });
-    }
-}
-
 /// Sink-facing view combining shared surface/display state with optional
 /// per-player suspension state.
 #[derive(Clone)]
@@ -232,21 +172,17 @@ impl BackendView {
     }
 
     pub(crate) fn is_suspended(&self) -> bool {
-        self.shared.is_suspended()
-            || self.scope.as_ref().is_some_and(|scope| scope.is_suspended())
+        self.scope.as_ref().is_some_and(|scope| scope.is_suspended())
     }
 
     pub(crate) fn video_output(&self) -> VideoOutput {
         match &self.scope {
             Some(scope) => loop {
                 let base1 = self.shared.video_output();
-                let (scope_rev, scope_suspended) = scope.snapshot();
+                let combined = scope.combine_video_output(base1);
                 let base2 = self.shared.video_output();
                 if base1.revision == base2.revision && base1.available == base2.available {
-                    return VideoOutput {
-                        revision: base1.revision.wrapping_add(scope_rev),
-                        available: base1.available && !scope_suspended,
-                    };
+                    return combined;
                 }
             },
             None => self.shared.video_output(),
@@ -280,6 +216,9 @@ impl BackendView {
 
 pub struct AndroidBackend {
     shared: Arc<BackendShared>,
+    /// Scope used by direct `Backend` calls on `AndroidBackend` itself, kept
+    /// isolated from every per-player scope returned by `player_scope()`.
+    direct_scope: Arc<AndroidPlayerScope>,
 }
 
 impl AndroidBackend {
@@ -289,7 +228,6 @@ impl AndroidBackend {
             output_available: AtomicBool::new(false),
             video_surface: RwLock::new(None),
             subtitle_surface: RwLock::new(None),
-            is_suspended: AtomicBool::new(false),
             active_audio: Mutex::new(None),
             active_video: Mutex::new(None),
             active_subtitles: Mutex::new(None),
@@ -301,7 +239,11 @@ impl AndroidBackend {
         SurfaceRegistry::global()
             .register_observer(Arc::downgrade(&shared) as Weak<dyn BackendRetireObserver>);
 
-        Arc::new(Self { shared })
+        let direct_scope = Arc::new(AndroidPlayerScope::new(shared.clone()));
+        Arc::new(Self {
+            shared,
+            direct_scope,
+        })
     }
 
     pub fn shared(&self) -> &Arc<BackendShared> {
@@ -333,34 +275,23 @@ impl AndroidBackend {
         surface.admit_for_publish()?;
         let replaced = guard.as_ref().map(|b| b.id()) != Some(surface.id());
         *guard = Some(surface);
-        let suspended = self.shared.is_suspended.load(Ordering::SeqCst);
-        self.shared
-            .output_available
-            .store(!suspended, Ordering::SeqCst);
-        let rev = if replaced {
-            self.shared.output_revision.fetch_add(1, Ordering::SeqCst) + 1
-        } else {
-            self.shared.output_revision.load(Ordering::SeqCst)
-        };
+        self.shared.output_available.store(true, Ordering::SeqCst);
+        if replaced {
+            self.shared.output_revision.fetch_add(1, Ordering::SeqCst);
+        }
         drop(guard);
         self.wake_active_video();
-        Ok(VideoOutput {
-            revision: rev,
-            available: !suspended,
-        })
+        Ok(self.direct_scope.video_output())
     }
 
     pub fn clear_video_surface(&self) -> VideoOutput {
         let mut guard = self.shared.video_surface.write();
         *guard = None;
         self.shared.output_available.store(false, Ordering::SeqCst);
-        let rev = self.shared.output_revision.fetch_add(1, Ordering::SeqCst) + 1;
+        self.shared.output_revision.fetch_add(1, Ordering::SeqCst);
         drop(guard);
         self.wake_active_video();
-        VideoOutput {
-            revision: rev,
-            available: false,
-        }
+        self.direct_scope.video_output()
     }
 
     pub fn set_subtitle_surface(
@@ -386,7 +317,7 @@ impl AndroidBackend {
     }
 
     pub fn video_output(&self) -> VideoOutput {
-        self.shared.video_output()
+        self.direct_scope.video_output()
     }
 
     fn wake_active_video(&self) {
@@ -581,6 +512,24 @@ struct AndroidPlayerScope {
     sinks: Mutex<ScopeSinks>,
 }
 
+impl AndroidPlayerScope {
+    fn new(shared: Arc<BackendShared>) -> Self {
+        Self {
+            shared,
+            scope: Arc::new(SuspendScope::new()),
+            sinks: Mutex::new(ScopeSinks::default()),
+        }
+    }
+
+    fn view(&self) -> BackendView {
+        BackendView::scoped(self.shared.clone(), self.scope.clone())
+    }
+
+    fn video_output(&self) -> VideoOutput {
+        self.view().video_output()
+    }
+}
+
 impl Backend for AndroidPlayerScope {
     fn audio(&self) -> Box<dyn AudioSink> {
         let (sink, _clock) = AndroidAudioSink::new();
@@ -590,7 +539,7 @@ impl Backend for AndroidPlayerScope {
             let mut sinks = self.sinks.lock();
             sinks.audio = Some(weak.clone());
             *self.shared.active_audio.lock() = Some(weak);
-            if self.scope.is_suspended() || self.shared.is_suspended() {
+            if self.scope.is_suspended() {
                 sink_arc.lock().suspend();
             }
         }
@@ -606,8 +555,7 @@ impl Backend for AndroidPlayerScope {
         clock: Arc<dyn Clock>,
         mode: crate::backend::FrameRateMode,
     ) -> Box<dyn VideoSink> {
-        let view = BackendView::scoped(self.shared.clone(), self.scope.clone());
-        let sink = AndroidVideoSink::new_scoped(view, clock, mode);
+        let sink = AndroidVideoSink::new_scoped(self.view(), clock, mode);
         let sink_arc = Arc::new(Mutex::new(sink));
         let weak = Arc::downgrade(&sink_arc);
         {
@@ -619,8 +567,7 @@ impl Backend for AndroidPlayerScope {
     }
 
     fn subtitles(&self) -> Box<dyn SubtitleSink> {
-        let view = BackendView::scoped(self.shared.clone(), self.scope.clone());
-        let sink = AndroidSubtitleSink::new_scoped(view);
+        let sink = AndroidSubtitleSink::new_scoped(self.view());
         let sink_arc = Arc::new(Mutex::new(sink));
         let weak = Arc::downgrade(&sink_arc);
         {
@@ -651,7 +598,6 @@ impl Backend for AndroidPlayerScope {
     fn resume(&self) {
         let sinks = self.sinks.lock();
         self.scope.set_suspended(false);
-        self.shared.clear_direct_suspend();
         if let Some(audio_sink) = sinks.audio.as_ref().and_then(|w| w.upgrade()) {
             let _ = audio_sink.lock().resume();
         }
@@ -666,26 +612,15 @@ impl Backend for AndroidPlayerScope {
 
 impl Backend for AndroidBackend {
     fn player_scope(&self) -> Option<Arc<dyn Backend>> {
-        self.shared.clear_direct_suspend();
-        Some(Arc::new(AndroidPlayerScope {
-            shared: self.shared.clone(),
-            scope: Arc::new(SuspendScope::new()),
-            sinks: Mutex::new(ScopeSinks::default()),
-        }))
+        Some(Arc::new(AndroidPlayerScope::new(self.shared.clone())))
     }
 
     fn audio(&self) -> Box<dyn AudioSink> {
-        let (sink, _clock) = AndroidAudioSink::new();
-        let sink_arc = Arc::new(Mutex::new(sink));
-        *self.shared.active_audio.lock() = Some(Arc::downgrade(&sink_arc));
-        if self.shared.is_suspended.load(Ordering::SeqCst) {
-            sink_arc.lock().suspend();
-        }
-        Box::new(AudioSinkWrapper { inner: sink_arc })
+        self.direct_scope.audio()
     }
 
     fn video(&self, clock: Arc<dyn Clock>) -> Box<dyn VideoSink> {
-        self.video_with_frame_rate(clock, crate::backend::FrameRateMode::Seamless)
+        self.direct_scope.video(clock)
     }
 
     fn video_with_frame_rate(
@@ -693,58 +628,18 @@ impl Backend for AndroidBackend {
         clock: Arc<dyn Clock>,
         mode: crate::backend::FrameRateMode,
     ) -> Box<dyn VideoSink> {
-        let sink = AndroidVideoSink::new(self.shared.clone(), clock, mode);
-        let sink_arc = Arc::new(Mutex::new(sink));
-        self.shared.register_video_sink(Arc::downgrade(&sink_arc));
-        Box::new(VideoSinkWrapper { inner: sink_arc })
+        self.direct_scope.video_with_frame_rate(clock, mode)
     }
 
     fn subtitles(&self) -> Box<dyn SubtitleSink> {
-        let sink = AndroidSubtitleSink::new(self.shared.clone());
-        let sink_arc = Arc::new(Mutex::new(sink));
-        self.shared
-            .register_subtitle_sink(Arc::downgrade(&sink_arc));
-        Box::new(SubtitleSinkWrapper { inner: sink_arc })
+        self.direct_scope.subtitles()
     }
 
     fn suspend(&self) {
-        self.shared.is_suspended.store(true, Ordering::SeqCst);
-        self.shared.output_available.store(false, Ordering::SeqCst);
-        self.shared.output_revision.fetch_add(1, Ordering::SeqCst);
-
-        let audio = self
-            .shared
-            .active_audio
-            .lock()
-            .as_ref()
-            .and_then(|w| w.upgrade());
-        if let Some(audio_sink) = audio {
-            audio_sink.lock().suspend();
-        }
-        self.shared.notify_video_sinks();
-        self.shared.notify_subtitle_sinks_lost();
+        self.direct_scope.suspend();
     }
 
     fn resume(&self) {
-        {
-            let guard = self.shared.video_surface.read();
-            self.shared.is_suspended.store(false, Ordering::SeqCst);
-            self.shared
-                .output_available
-                .store(guard.is_some(), Ordering::SeqCst);
-            self.shared.output_revision.fetch_add(1, Ordering::SeqCst);
-        }
-
-        let audio = self
-            .shared
-            .active_audio
-            .lock()
-            .as_ref()
-            .and_then(|w| w.upgrade());
-        if let Some(audio_sink) = audio {
-            let _ = audio_sink.lock().resume();
-        }
-        self.shared.notify_video_sinks();
-        self.shared.notify_subtitle_sinks_changed();
+        self.direct_scope.resume();
     }
 }

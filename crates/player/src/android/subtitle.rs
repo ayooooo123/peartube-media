@@ -237,6 +237,15 @@ fn run_subtitle_owner(
 
         #[cfg(target_os = "android")]
         if let Some(overlay) = overlay_opt {
+            // Check suspension before acquiring or retrying a replacement lease so a
+            // suspended old owner never contends with or spins on a replacement player's lease.
+            if backend.is_suspended() {
+                if let Some(lease) = active_lease.take() {
+                    lease.release_healthy();
+                }
+                leased_id = None;
+                continue;
+            }
             // Observe surface loss/replacement around native work (C3).
             let binding = backend.subtitle_surface_binding();
             match binding {

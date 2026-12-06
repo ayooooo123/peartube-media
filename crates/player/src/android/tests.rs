@@ -873,29 +873,73 @@ fn player_scope_async_drop_does_not_unsuspend_replacement_player() {
 }
 
 #[test]
-fn player_scope_clears_stale_direct_backend_suspend_and_respects_surface_swap() {
+fn direct_backend_suspend_and_resume_are_isolated_from_player_scopes() {
     let backend = AndroidBackend::new();
     let (_registry1, live1, _slot1) = install_live_binding(SurfaceId(10_094));
     backend.set_video_surface(live1.clone()).expect("surface 1");
 
-    // Legacy direct backend suspend must not poison a subsequent player scope.
+    // Direct backend audio/video live on direct_scope.
+    let _direct_audio = backend.audio();
+    let direct_audio_arc = backend
+        .shared()
+        .active_audio
+        .lock()
+        .as_ref()
+        .and_then(|w| w.upgrade())
+        .expect("direct audio registered");
+    let direct_video = backend.video(Arc::new(IdleClock));
+
+    // Direct backend suspend must affect only direct_scope, never a new or existing player scope.
     backend.suspend();
     assert!(!backend.video_output().available);
+    assert!(!direct_video.output().available);
+    assert!(direct_audio_arc.lock().is_suspended());
 
     let scope = backend.player_scope().expect("scope");
+    let _scoped_audio = scope.audio();
+    let scoped_audio_arc = backend
+        .shared()
+        .active_audio
+        .lock()
+        .as_ref()
+        .and_then(|w| w.upgrade())
+        .expect("scoped audio registered");
     let video = scope.video(Arc::new(IdleClock));
     assert!(
         video.output().available,
-        "creating a new player scope clears stale direct backend suspend"
+        "new player scope must not inherit direct backend suspension"
+    );
+    assert!(
+        !scoped_audio_arc.lock().is_suspended(),
+        "new player audio sink must not inherit direct backend suspension"
+    );
+    assert!(
+        direct_audio_arc.lock().is_suspended(),
+        "opening a new player scope must not wake a suspended direct audio sink"
     );
 
-    // Replacing the surface while this player is suspended keeps this player unavailable
-    // until this player resumes.
+    // Suspending the player scope and resuming direct backend must not wake the player scope's sinks.
     scope.suspend();
     assert!(!video.output().available);
+    assert!(scoped_audio_arc.lock().is_suspended());
+
+    backend.resume();
+    assert!(direct_video.output().available);
+    assert!(!direct_audio_arc.lock().is_suspended());
+    assert!(
+        !video.output().available,
+        "resuming direct backend must not wake an independently suspended player scope"
+    );
+    assert!(
+        scoped_audio_arc.lock().is_suspended(),
+        "resuming direct backend must not wake an independently suspended player audio sink"
+    );
+
+    // Replacing the surface while this player scope is suspended keeps it unavailable
+    // until this player resumes.
     let (_registry2, live2, _slot2) = install_live_binding(SurfaceId(10_095));
     let out2 = backend.set_video_surface(live2.clone()).expect("surface 2");
-    assert!(out2.available, "shared backend surface itself is live");
+    assert!(out2.available, "unsuspended direct scope sees the live replacement surface");
     assert!(
         !video.output().available,
         "suspended player stays unavailable across surface replacement until resumed"
@@ -906,9 +950,50 @@ fn player_scope_clears_stale_direct_backend_suspend_and_respects_surface_swap() 
         video.output().available,
         "resuming player after surface replacement makes output available"
     );
+    assert!(!scoped_audio_arc.lock().is_suspended());
 
     backend.clear_video_surface();
     let _ = live1.retire();
     let _ = live2.retire();
+}
+
+#[test]
+fn suspended_subtitle_owner_does_not_contend_with_replacement_lease() {
+    let backend = AndroidBackend::new();
+    let (_registry, live, _slot) = install_live_binding(SurfaceId(10_097));
+    backend
+        .set_subtitle_surface(live.clone())
+        .expect("subtitle surface");
+
+    let scope1 = backend.player_scope().expect("scope1");
+    let mut sub1 = scope1.subtitles();
+    // Suspend scope1 first (sets scope1 suspended and triggers on_surface_lost()).
+    scope1.suspend();
+
+    // Hold the exclusive lease on behalf of a replacement player and wake capacity.
+    let lease = live.try_acquire_lease().expect("replacement player acquires lease");
+    sub1.show(
+        &[SubtitleImage {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+            rgba: vec![255; 16],
+        }],
+        64,
+        64,
+    );
+    // Give the suspended owner thread time to process the wake; it must not fail or spin
+    // on the replacement lease.
+    std::thread::sleep(Duration::from_millis(80));
+    lease.release_healthy();
+    // Reacquiring immediately proves the suspended old owner did not grab the lease.
+    let lease2 = live
+        .try_acquire_lease()
+        .expect("suspended old subtitle owner must not acquire replacement lease");
+    lease2.release_healthy();
+
+    backend.clear_subtitle_surface();
+    let _ = live.retire();
 }
 
