@@ -1,8 +1,9 @@
 use super::clock::{AudioClock, AudioClockState, SendAudioStream};
 use crate::android_audio_policy::{
-    decide_iec61937_passthrough, java_bitstream_encoding, java_channel_mask, java_pcm_encoding,
-    OutputDeviceSnapshot, PassthroughDecision, PassthroughProbe, RouteQuerySource,
-    SinkAudioProfile, ENCODING_IEC61937,
+    decide_iec61937_passthrough, decide_iec61937_reopen, iec61937_candidates,
+    java_bitstream_encoding, java_channel_mask, java_pcm_encoding,
+    verify_opened_iec_stream_device, IecReopenAction, OutputDeviceSnapshot, PassthroughDecision,
+    PassthroughProbe, RouteQuerySource, SinkAudioProfile, ENCODING_IEC61937,
 };
 use crate::audio_mix::{StereoMix, android_surround_order};
 use crate::channel_order::reorder_interleaved;
@@ -95,6 +96,7 @@ fn read_output_device_snapshot(
     if !env.call_method(device, "isSink", "()Z", &[])?.z()? {
         return Ok(None);
     }
+    let device_id = env.call_method(device, "getId", "()I", &[])?.i()?;
     let device_type = env.call_method(device, "getType", "()I", &[])?.i()?;
     let enc_obj = env.call_method(device, "getEncodings", "()[I", &[])?.l()?;
     let encodings = read_jint_array(env, enc_obj)?;
@@ -137,6 +139,7 @@ fn read_output_device_snapshot(
     }
 
     Ok(Some(OutputDeviceSnapshot {
+        device_id,
         device_type,
         encodings,
         profiles,
@@ -162,24 +165,19 @@ fn query_output_devices() -> Option<(RouteQuerySource, Vec<OutputDeviceSnapshot>
             return None;
         }
     };
-    let registered_ctx = registry.android_context();
     let result = env.with_local_frame(16, |env| -> jni::errors::Result<Option<(RouteQuerySource, Vec<OutputDeviceSnapshot>)>> {
-        let app_ctx = if let Some(ctx_ref) = registered_ctx.as_ref() {
-            env.new_local_ref(ctx_ref.as_obj())?
-        } else {
-            let current = env.call_static_method(
-                "android/app/ActivityThread",
-                "currentApplication",
-                "()Landroid/app/Application;",
-                &[],
-            );
-            match current {
-                Ok(val) => val.l()?,
-                Err(e) => {
-                    clear_jni_exception(env);
-                    route_log(&format!("output devices: ActivityThread.currentApplication failed: {e}"));
-                    return Ok(None);
-                }
+        let current = env.call_static_method(
+            "android/app/ActivityThread",
+            "currentApplication",
+            "()Landroid/app/Application;",
+            &[],
+        );
+        let app_ctx = match current {
+            Ok(val) => val.l()?,
+            Err(e) => {
+                clear_jni_exception(env);
+                route_log(&format!("output devices: ActivityThread.currentApplication failed: {e}"));
+                return Ok(None);
             }
         };
         if app_ctx.is_null() {
@@ -263,7 +261,8 @@ fn query_output_devices() -> Option<(RouteQuerySource, Vec<OutputDeviceSnapshot>
                 .iter()
                 .map(|d| {
                     format!(
-                        "type={} encs={:?} profiles={}",
+                        "id={} type={} encs={:?} profiles={}",
+                        d.device_id,
                         d.device_type,
                         d.encodings,
                         d.profiles.len()
@@ -341,9 +340,11 @@ pub struct AndroidAudioSink {
     iec_carrier_channels: u16,
     suspended: bool,
     /// Set when `request_start()` fails with `Disconnected` / `InvalidState` so
-    /// the next write triggers an immediate reopen instead of blocking or
-    /// silently stalling.
+    /// the next write triggers an immediate revalidated reopen or PCM fallback.
     needs_reopen: bool,
+    /// Set when route revalidation on resume/seek/reopen declines IEC 61937 so
+    /// the next `write_packet` returns `SinkError::Fallback` for clean PCM recovery.
+    iec_fallback_to_pcm: bool,
 }
 
 impl AndroidAudioSink {
@@ -369,6 +370,7 @@ impl AndroidAudioSink {
                 iec_carrier_channels: 0,
                 suspended: false,
                 needs_reopen: false,
+                iec_fallback_to_pcm: false,
             },
             clock_dyn,
         )
@@ -393,9 +395,11 @@ impl AndroidAudioSink {
     pub fn resume(&mut self) -> Result<(), SinkError> {
         self.suspended = false;
         self.needs_reopen = false;
-        if let Some(pktzr) = &self.iec {
-            let codec = pktzr.codec();
-            self.open_iec_stream(codec, self.sample_rate)?;
+        if self.iec.is_some() {
+            // Revalidate the active route before reopening IEC 61937; if the output
+            // changed (e.g. AVR -> TV without E-AC-3 or Bluetooth), mark fallback so
+            // the next write_packet cleanly transitions the engine to software PCM.
+            let _ = self.reopen_iec_if_authorized(false)?;
             return Ok(());
         }
         if self.sample_rate != 0 {
@@ -575,13 +579,13 @@ impl AndroidAudioSink {
         Ok(())
     }
 
-    fn evaluate_iec_passthrough(
+    fn build_iec_probe(
         mode: AudioOutputMode,
         codec: Iec61937Codec,
         source_rate: u32,
         source_channels: u16,
         route_devices: Option<&(RouteQuerySource, Vec<OutputDeviceSnapshot>)>,
-    ) -> PassthroughDecision {
+    ) -> PassthroughProbe {
         let (carrier_rate, carrier_ch) = codec.carrier_shape(source_rate);
         let direct_codec_supported = if mode == AudioOutputMode::Auto && route_devices.is_some() {
             direct_playback_supported(
@@ -601,19 +605,113 @@ impl AndroidAudioSink {
         } else {
             false
         };
-        let probe = PassthroughProbe {
+        PassthroughProbe {
             direct_codec_supported,
             direct_iec61937_supported,
             route_devices: route_devices.cloned(),
-        };
+        }
+    }
+
+    fn evaluate_iec_passthrough(
+        mode: AudioOutputMode,
+        codec: Iec61937Codec,
+        source_rate: u32,
+        source_channels: u16,
+        route_devices: Option<&(RouteQuerySource, Vec<OutputDeviceSnapshot>)>,
+    ) -> PassthroughDecision {
+        let probe = Self::build_iec_probe(mode, codec, source_rate, source_channels, route_devices);
         let decision = decide_iec61937_passthrough(mode, codec, source_rate, &probe);
         route_log(&format!(
-            "iec policy {codec:?} rate={source_rate} ch={source_channels} mode={mode:?} direct_codec={direct_codec_supported} direct_iec={direct_iec61937_supported} => {decision:?}"
+            "iec policy {codec:?} rate={source_rate} ch={source_channels} mode={mode:?} direct_codec={} direct_iec={} => {decision:?}",
+            probe.direct_codec_supported,
+            probe.direct_iec61937_supported
         ));
         decision
     }
 
-    fn open_iec_stream(&mut self, codec: Iec61937Codec, source_rate: u32) -> Result<bool, SinkError> {
+    fn mark_iec_fallback_to_pcm(&mut self, reason: &str) {
+        route_log(&format!("iec fallback to pcm: {reason}"));
+        self.close_stream();
+        self.iec = None;
+        self.iec_buf.clear();
+        self.needs_reopen = false;
+        self.iec_fallback_to_pcm = true;
+    }
+
+    fn reopen_iec_if_authorized(&mut self, allow_keep_existing: bool) -> Result<bool, SinkError> {
+        let Some(codec) = self.iec.as_ref().map(|p| p.codec()) else {
+            return Ok(false);
+        };
+        let existing_device_id = if allow_keep_existing {
+            self.clock
+                .inner
+                .lock()
+                .stream
+                .as_ref()
+                .map(|s| s.0.device_id())
+        } else {
+            None
+        };
+        let route_devices = query_output_devices();
+        let probe = Self::build_iec_probe(
+            self.mode,
+            codec,
+            self.sample_rate,
+            self.channels.max(2),
+            route_devices.as_ref(),
+        );
+        let action = decide_iec61937_reopen(
+            self.mode,
+            codec,
+            self.sample_rate,
+            existing_device_id,
+            &probe,
+        );
+        route_log(&format!(
+            "iec revalidate {codec:?} rate={} ch={} mode={:?} existing_dev={existing_device_id:?} => {action:?}",
+            self.sample_rate,
+            self.channels,
+            self.mode
+        ));
+        match action {
+            IecReopenAction::KeepExisting {
+                authorized_device_ids,
+            } => {
+                // Keep direct HDMI IEC61937 streams open across seeks by flushing in place:
+                // closing `[hdmi_raw]` on MediaTek Android TV triggers Dolby MS12 to seize
+                // `card 0, device 0` with `[hdmi_raw_tunnel]` before the replacement starts.
+                if self.flush_iec_in_place() {
+                    return Ok(true);
+                }
+                if self.open_iec_stream(codec, self.sample_rate, &authorized_device_ids)? {
+                    return Ok(true);
+                }
+                self.mark_iec_fallback_to_pcm("reopen after in-place flush fallback failed");
+                Ok(false)
+            }
+            IecReopenAction::Reopen {
+                codec,
+                authorized_device_ids,
+            } => {
+                if self.open_iec_stream(codec, self.sample_rate, &authorized_device_ids)? {
+                    return Ok(true);
+                }
+                self.mark_iec_fallback_to_pcm("iec stream reopen failed or device mismatch");
+                Ok(false)
+            }
+            IecReopenAction::FallbackToPcm(reason) => {
+                self.mark_iec_fallback_to_pcm(&format!("route declined: {reason:?}"));
+                Ok(false)
+            }
+        }
+    }
+
+    fn open_iec_stream(
+        &mut self,
+        codec: Iec61937Codec,
+        source_rate: u32,
+        authorized_device_ids: &[i32],
+    ) -> Result<bool, SinkError> {
         self.close_stream();
         let (carrier_rate, carrier_ch) = codec.carrier_shape(source_rate);
         let Ok(mut b) = AudioStreamBuilder::new() else {
@@ -632,13 +730,22 @@ impl AndroidAudioSink {
                 return Ok(false);
             }
         };
+        let opened_device_id = stream.device_id();
         route_log(&format!(
-            "iec open {codec:?} rate={carrier_rate} channels={carrier_ch}: got format={:?} channels={}",
+            "iec open {codec:?} rate={carrier_rate} channels={carrier_ch}: got format={:?} channels={} device_id={opened_device_id}",
             stream.format(),
             stream.channel_count()
         ));
         // A stream opened as anything but IEC 61937 would play the bitstream as PCM noise.
         if stream.format() != iec || stream.channel_count() != i32::from(carrier_ch) {
+            return Ok(false);
+        }
+        // Verify the opened stream actually routed to one of the policy-authorized sinks.
+        if !verify_opened_iec_stream_device(opened_device_id, authorized_device_ids) {
+            route_log(&format!(
+                "iec open {codec:?} rejected: opened device_id={opened_device_id} not in authorized {authorized_device_ids:?}"
+            ));
+            drop(stream);
             return Ok(false);
         }
         self.iec_carrier_rate = carrier_rate;
@@ -651,9 +758,28 @@ impl AndroidAudioSink {
         if self.iec_buf.is_empty() {
             return Ok(true);
         }
+        if self.iec_fallback_to_pcm {
+            self.iec_fallback_to_pcm = false;
+            return Err(SinkError::Fallback(
+                "AAudio IEC61937 route no longer authorized".into(),
+            ));
+        }
         if self.needs_reopen {
             self.needs_reopen = false;
-            return Err(SinkError::Fatal("AAudio IEC61937 stream disconnected on start".into()));
+            if !self.reopen_iec_if_authorized(false)? {
+                self.iec_fallback_to_pcm = false;
+                return Err(SinkError::Fallback(
+                    "AAudio IEC61937 stream disconnected on start".into(),
+                ));
+            }
+            self.play();
+            if self.needs_reopen {
+                self.mark_iec_fallback_to_pcm("reopened IEC61937 stream failed to start");
+                self.iec_fallback_to_pcm = false;
+                return Err(SinkError::Fallback(
+                    "AAudio IEC61937 reopened stream failed to start".into(),
+                ));
+            }
         }
         let (stream, playing) = {
             let state = self.clock.inner.lock();
@@ -674,7 +800,11 @@ impl AndroidAudioSink {
         let written = match res {
             Ok(n) => n as usize,
             Err(ndk::audio::AudioError::__Unknown(n)) if n > 0 => n as usize,
-            Err(e) => return Err(SinkError::Fatal(format!("AAudio IEC61937 write: {e:?}"))),
+            Err(e) => {
+                self.mark_iec_fallback_to_pcm(&format!("AAudio IEC61937 write failed: {e:?}"));
+                self.iec_fallback_to_pcm = false;
+                return Err(SinkError::Fallback(format!("AAudio IEC61937 write: {e:?}")));
+            }
         };
         if written == 0 {
             return Ok(false);
@@ -729,6 +859,7 @@ impl AudioSink for AndroidAudioSink {
         self.iec = None;
         self.iec_buf.clear();
         self.needs_reopen = false;
+        self.iec_fallback_to_pcm = false;
         self.sample_rate = sample_rate;
         self.channels = channels;
         self.layout = layout;
@@ -848,69 +979,49 @@ impl AudioSink for AndroidAudioSink {
     fn open_compressed_with_mode(
         &mut self,
         params: &oxideav_core::CodecParameters,
-        _first_packet: &[u8],
+        first_packet: &[u8],
         mode: AudioOutputMode,
     ) -> Result<bool, SinkError> {
-        let auto = mode == AudioOutputMode::Auto;
-        if !auto && mode != AudioOutputMode::Passthrough {
+        let candidates = iec61937_candidates(params.codec_id.as_str(), first_packet, mode);
+        if candidates.is_empty() || self.suspended {
             return Ok(false);
         }
         let source_rate = params.sample_rate.unwrap_or(48_000);
-        let Some(codec) = Iec61937Codec::from_codec_id(params.codec_id.as_str(), true) else {
-            return Ok(false);
-        };
-        if self.suspended {
-            return Ok(false);
-        }
         let source_channels = params.channels.unwrap_or(2);
         // Verify the physical output sink (HDMI/S/PDIF AudioDeviceInfo) supports this codec
-        // and IEC 61937 framing before opening AAUDIO_FORMAT_IEC61937. Do not rely on
-        // isDirectPlaybackSupported(ENCODING_E_AC3) alone: Dolby MS12 answers true for raw
-        // compressed decode/transcode while rejecting IEC 61937 and bypassing to HDMI sinks
-        // whose EDID lacks E-AC-3.
+        // and IEC 61937 framing before opening AAUDIO_FORMAT_IEC61937, then verify the opened
+        // AAudioStream's actual device ID against the authorized sink IDs.
         let route_devices = query_output_devices();
-        let primary_decision = Self::evaluate_iec_passthrough(
-            mode,
-            codec,
-            source_rate,
-            source_channels,
-            route_devices.as_ref(),
-        );
-        let chosen = match primary_decision {
-            PassthroughDecision::UseIec61937(c) if self.open_iec_stream(c, source_rate)? => Some(c),
-            _ => None,
-        };
-        let chosen = match chosen {
-            Some(c) => c,
-            None => {
-                // Explicit Passthrough may drop DTS-HD to its lossy core only when the verified
-                // sink supports DTS Core over IEC 61937; Auto decodes the lossless stream to PCM.
-                if !auto && matches!(codec, Iec61937Codec::DtsHd { .. }) {
-                    let core_decision = Self::evaluate_iec_passthrough(
-                        mode,
-                        Iec61937Codec::DtsCore,
-                        source_rate,
-                        source_channels,
-                        route_devices.as_ref(),
-                    );
-                    if matches!(
-                        core_decision,
-                        PassthroughDecision::UseIec61937(Iec61937Codec::DtsCore)
-                    ) && self.open_iec_stream(Iec61937Codec::DtsCore, source_rate)?
-                    {
-                        Iec61937Codec::DtsCore
-                    } else {
-                        return Ok(false);
-                    }
-                } else {
-                    return Ok(false);
+        let mut chosen = None;
+        for candidate in candidates {
+            let decision = Self::evaluate_iec_passthrough(
+                mode,
+                candidate,
+                source_rate,
+                source_channels,
+                route_devices.as_ref(),
+            );
+            if let PassthroughDecision::UseIec61937 {
+                codec,
+                authorized_device_ids,
+            } = decision
+            {
+                if self.open_iec_stream(codec, source_rate, &authorized_device_ids)? {
+                    chosen = Some(codec);
+                    break;
                 }
             }
+        }
+        let Some(chosen) = chosen else {
+            return Ok(false);
         };
         self.sample_rate = source_rate;
+        self.channels = source_channels;
+        self.mode = mode;
         self.iec = Some(Iec61937Packetizer::new(chosen));
         self.iec_buf.clear();
         self.needs_reopen = false;
+        self.iec_fallback_to_pcm = false;
         Ok(true)
     }
 
@@ -918,15 +1029,34 @@ impl AudioSink for AndroidAudioSink {
         if self.suspended {
             return Err(SinkError::Unavailable);
         }
+        if self.iec_fallback_to_pcm {
+            self.iec_fallback_to_pcm = false;
+            return Err(SinkError::Fallback(
+                "AAudio IEC61937 route no longer authorized".into(),
+            ));
+        }
         if self.needs_reopen {
             self.needs_reopen = false;
-            return Err(SinkError::Fatal("AAudio IEC61937 stream disconnected on start".into()));
+            if !self.reopen_iec_if_authorized(false)? {
+                self.iec_fallback_to_pcm = false;
+                return Err(SinkError::Fallback(
+                    "AAudio IEC61937 stream disconnected on start".into(),
+                ));
+            }
+            self.play();
+            if self.needs_reopen {
+                self.mark_iec_fallback_to_pcm("reopened IEC61937 stream failed to start");
+                self.iec_fallback_to_pcm = false;
+                return Err(SinkError::Fallback(
+                    "AAudio IEC61937 reopened stream failed to start".into(),
+                ));
+            }
         }
         if !self.iec_buf.is_empty() && !self.flush_iec_bytes(pts)? {
             return Ok(false);
         }
         let Some(pktzr) = &mut self.iec else {
-            return Err(SinkError::Fatal("AAudio IEC61937 sink not open".into()));
+            return Err(SinkError::Fallback("AAudio IEC61937 sink not open".into()));
         };
         pktzr
             .push_packet(packet, &mut self.iec_buf)
@@ -1023,23 +1153,19 @@ impl AudioSink for AndroidAudioSink {
         // transitions; an old timestamp can never anchor the new samples.
         if self.sample_rate != 0 && !self.suspended {
             let playing = self.clock.inner.lock().tracker.playing;
-            // Keep direct HDMI IEC61937 streams open across seeks by flushing in place:
-            // closing `[hdmi_raw]` on MediaTek Android TV triggers Dolby MS12 to seize
-            // `card 0, device 0` with `[hdmi_raw_tunnel]` before the replacement starts.
-            if self.iec.is_some() && self.flush_iec_in_place() {
-                if playing {
+            if self.iec.is_some() {
+                // Revalidate the active route on seek before keeping or reopening IEC 61937;
+                // if passthrough is no longer authorized, fall back cleanly to software PCM.
+                let reopened = self.reopen_iec_if_authorized(true).unwrap_or(false);
+                if reopened && playing {
                     self.play();
                 }
                 return;
             }
             self.close_stream();
-            let reopened = if let Some(pktzr) = &self.iec {
-                let codec = pktzr.codec();
-                self.open_iec_stream(codec, self.sample_rate).unwrap_or(false)
-            } else {
-                self.create_pcm_stream(self.sample_rate, self.layout, self.output_format, self.mode)
-                    .is_ok()
-            };
+            let reopened = self
+                .create_pcm_stream(self.sample_rate, self.layout, self.output_format, self.mode)
+                .is_ok();
             if reopened && playing {
                 self.play();
             }
