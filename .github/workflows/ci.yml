@@ -25,6 +25,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run target-agnostic suspend_scope, subtitle lease, and resume_paused tests
         run: cargo test -p player --lib -- suspend_scope
+      - name: Run target-agnostic Android audio passthrough policy tests
+        run: cargo test -p player --lib -- android_audio_policy
       - name: Check Android arm64 player tests compile
         run: cargo check -p player --lib --tests --target aarch64-linux-android
       - name: Check Android armv7 player tests compile

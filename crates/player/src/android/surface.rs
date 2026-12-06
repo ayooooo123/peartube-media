@@ -800,6 +800,8 @@ pub struct SurfaceRegistry {
     inner: Mutex<RegistryInner>,
     #[cfg(target_os = "android")]
     java_vm: Mutex<Option<Arc<JavaVM>>>,
+    #[cfg(target_os = "android")]
+    android_context: Mutex<Option<GlobalRef>>,
 }
 
 impl SurfaceRegistry {
@@ -813,6 +815,8 @@ impl SurfaceRegistry {
             inner: Mutex::new(RegistryInner::new()),
             #[cfg(target_os = "android")]
             java_vm: Mutex::new(None),
+            #[cfg(target_os = "android")]
+            android_context: Mutex::new(None),
         }
     }
 
@@ -845,6 +849,52 @@ impl SurfaceRegistry {
     #[cfg(target_os = "android")]
     pub(crate) fn java_vm(&self) -> Option<Arc<JavaVM>> {
         self.java_vm.lock().clone()
+    }
+
+    /// Registers an Android `Context` (stored as its application context) for
+    /// `AudioManager` capability queries.
+    ///
+    /// Optional: if unset, `AndroidAudioSink` falls back to
+    /// `ActivityThread.currentApplication()` and fails closed to PCM if no
+    /// `AudioManager` is reachable.
+    #[cfg(target_os = "android")]
+    pub fn set_android_context(
+        &self,
+        env: &mut JNIEnv<'_>,
+        context: &JObject<'_>,
+    ) -> Result<(), String> {
+        if context.as_raw().is_null() {
+            return Err("null Android Context".into());
+        }
+        if self.java_vm.lock().is_none() {
+            if let Ok(vm) = env.get_java_vm() {
+                *self.java_vm.lock() = Some(Arc::new(vm));
+            }
+        }
+        let app_ctx = env
+            .call_method(
+                context,
+                "getApplicationContext",
+                "()Landroid/content/Context;",
+                &[],
+            )
+            .and_then(|v| v.l())
+            .ok()
+            .filter(|o| !o.is_null());
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        let target = app_ctx.as_ref().unwrap_or(context);
+        let global_ref = env
+            .new_global_ref(target)
+            .map_err(|e| format!("GlobalRef for Android Context: {e}"))?;
+        *self.android_context.lock() = Some(global_ref);
+        Ok(())
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn android_context(&self) -> Option<GlobalRef> {
+        self.android_context.lock().clone()
     }
 
     #[cfg(test)]
