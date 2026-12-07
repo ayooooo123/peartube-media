@@ -40,6 +40,14 @@ pub(super) struct ClockTracker {
     pub playing: bool,
     pub was_paused: bool,
     pub held_frames: f64,
+    /// Strictly hardware-confirmed presented frames derived ONLY from verified
+    /// `AAudioStream_getTimestamp` (`ns >= started_ns`), never from legacy
+    /// `frames_read()` or wall-clock extrapolation (`write_anchor`, `resume_anchor`,
+    /// or elapsed-time prediction).
+    pub confirmed_frames: f64,
+    /// True once at least one verified hardware timestamp has confirmed
+    /// presentation on the current stream.
+    pub has_confirmed_timestamp: bool,
     pub started_ns: i64,
     pub resume_read_frames: f64,
     pub last_read_frames: f64,
@@ -59,6 +67,8 @@ impl ClockTracker {
             playing: false,
             was_paused: false,
             held_frames: 0.0,
+            confirmed_frames: 0.0,
+            has_confirmed_timestamp: false,
             started_ns: 0,
             resume_read_frames: 0.0,
             last_read_frames: 0.0,
@@ -113,6 +123,10 @@ impl ClockTracker {
     ) -> (f64, Option<(f64, i64)>, Option<FallbackKind>) {
         if !self.playing || self.base.is_none() {
             return (self.held_frames, None, None);
+        }
+        if let Some((ts_frame, _)) = timestamp.filter(|&(_, ns)| ns >= self.started_ns) {
+            self.confirmed_frames = ts_frame.clamp(self.confirmed_frames, self.written as f64);
+            self.has_confirmed_timestamp = true;
         }
         let observed = observe(
             self.held_frames,
@@ -199,6 +213,18 @@ impl ClockTracker {
         }
         self.held_frames = observed.0;
         (observed.0, None, None)
+    }
+
+    /// Hardware-confirmed presented media time derived strictly from verified
+    /// hardware timestamps (`AAudioStream_getTimestamp`), never from legacy
+    /// `frames_read()` or wall-clock extrapolation. Returns `None` until at
+    /// least one verified hardware timestamp confirms presentation.
+    pub fn confirmed_presented(&self) -> Option<Duration> {
+        if !self.has_confirmed_timestamp {
+            return None;
+        }
+        let base = self.base?;
+        Some(base + Duration::from_secs_f64(self.confirmed_frames / f64::from(self.rate.max(1))))
     }
 
     pub fn monotonic_ns_at(

@@ -406,6 +406,10 @@ impl AudioSink for AudioSinkWrapper {
         self.inner.lock().clock()
     }
 
+    fn confirmed_presentation(&mut self) -> Option<Duration> {
+        self.inner.lock().confirmed_presentation()
+    }
+
     fn output_channels(&self) -> Option<u16> {
         self.inner.lock().output_channels()
     }

@@ -13,6 +13,7 @@ unsafe impl Sync for SendAudioStream {}
 
 pub(super) struct AudioClockState {
     pub stream: Option<Arc<SendAudioStream>>,
+    pub stream_generation: Option<u64>,
     pub base_frame: i64,
     pub base_read_frame: i64,
     pub tracker: ClockTracker,
@@ -23,6 +24,7 @@ impl AudioClockState {
     pub fn new() -> Self {
         Self {
             stream: None,
+            stream_generation: None,
             base_frame: 0,
             base_read_frame: 0,
             tracker: ClockTracker::new(),
@@ -83,6 +85,15 @@ impl AudioClockState {
             }
         }
         (frames, anchor)
+    }
+
+    /// Returns the hardware-confirmed presented media time without wall-clock
+    /// extrapolation, observing the active stream first while playing.
+    pub fn confirmed_presented(&mut self) -> Option<Duration> {
+        if self.tracker.playing {
+            self.observe();
+        }
+        self.tracker.confirmed_presented()
     }
 }
 
