@@ -1938,12 +1938,109 @@ fn decoder_held_frames_play_after_demux_eof() {
     assert!(FLUSH_ONLY_OPENED.load(std::sync::atomic::Ordering::SeqCst) > 0, "the flush-only decoder was not used");
 }
 
+struct HoldDrainBackend {
+    inner: Arc<Headless>,
+    held_frame_pts: Arc<Mutex<Option<Duration>>>,
+    blocked_pushes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct HoldDrainSink {
+    inner: Box<dyn player::backend::VideoSink>,
+    first_frame_producer: Option<player::backend::ProducerId>,
+    pre_seek_admitted: usize,
+    held_frame_pts: Arc<Mutex<Option<Duration>>>,
+    blocked_pushes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl player::backend::Backend for HoldDrainBackend {
+    fn audio(&self) -> Box<dyn player::backend::AudioSink> {
+        player::backend::Backend::audio(&*self.inner)
+    }
+    fn video(&self, clock: Arc<dyn player::backend::Clock>) -> Box<dyn player::backend::VideoSink> {
+        Box::new(HoldDrainSink {
+            inner: player::backend::Backend::video(&*self.inner, clock),
+            first_frame_producer: None,
+            pre_seek_admitted: 0,
+            held_frame_pts: Arc::clone(&self.held_frame_pts),
+            blocked_pushes: Arc::clone(&self.blocked_pushes),
+        })
+    }
+    fn subtitles(&self) -> Box<dyn player::backend::SubtitleSink> {
+        player::backend::Backend::subtitles(&*self.inner)
+    }
+}
+
+impl player::backend::VideoSink for HoldDrainSink {
+    fn output(&self) -> player::backend::VideoOutput {
+        self.inner.output()
+    }
+    fn poll_transition(
+        &mut self,
+        request: &player::backend::VideoRequest,
+    ) -> std::task::Poll<Result<player::backend::VideoMode, player::backend::VideoError>> {
+        self.inner.poll_transition(request)
+    }
+    fn push_packet(
+        &mut self,
+        producer: player::backend::ProducerId,
+        packet: &mut Option<oxideav_core::Packet>,
+        pts: Duration,
+        random_access: bool,
+    ) -> Result<(), player::backend::VideoError> {
+        self.inner.push_packet(producer, packet, pts, random_access)
+    }
+    fn push_frame(
+        &mut self,
+        producer: player::backend::ProducerId,
+        frame: &mut Option<oxideav_core::VideoFrame>,
+        pts: Duration,
+    ) -> Result<(), player::backend::VideoError> {
+        let first = *self.first_frame_producer.get_or_insert(producer);
+        if producer == first {
+            if self.pre_seek_admitted >= 3 {
+                *self.held_frame_pts.lock() = Some(pts);
+                self.blocked_pushes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(player::backend::VideoError::Sink(player::backend::SinkError::WouldBlock));
+            }
+            let result = self.inner.push_frame(producer, frame, pts);
+            if result.is_ok() {
+                self.pre_seek_admitted += 1;
+            }
+            return result;
+        }
+        self.inner.push_frame(producer, frame, pts)
+    }
+    fn present_from(
+        &mut self,
+        producer: player::backend::ProducerId,
+        start: Duration,
+    ) -> Result<(), player::backend::VideoError> {
+        self.inner.present_from(producer, start)
+    }
+    fn set_playing(
+        &mut self,
+        producer: player::backend::ProducerId,
+        playing: bool,
+    ) -> Result<(), player::backend::VideoError> {
+        self.inner.set_playing(producer, playing)
+    }
+    fn frame_lead(&self) -> Duration {
+        self.inner.frame_lead()
+    }
+    fn poll_finish(
+        &mut self,
+        producer: player::backend::ProducerId,
+    ) -> std::task::Poll<Result<(), player::backend::VideoError>> {
+        self.inner.poll_finish(producer)
+    }
+}
+
 #[test]
 fn seek_during_pending_eof_drain_resets_phase_and_drops_stale_output() {
     let _cpu = realtime_test();
     let flush_start = FLUSH_ONLY_FLUSHES.lock().len();
     let bytes = ffmpeg_file("mkv", &[
-        "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25:duration=6",
+        "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25:duration=2",
         "-c:v", "mpeg2video", "-g", "25", "-bf", "0",
     ]);
     let path = tempfile("mkv");
@@ -1955,27 +2052,48 @@ fn seek_during_pending_eof_drain_resets_phase_and_drops_stale_output() {
             .decoder(FlushOnly::open),
     );
     codecs::register_all(&mut context);
-    let backend = Headless::new();
-    let player = Player::open(path.to_str().unwrap(), backend.clone(), Arc::new(context), PlayerOptions::default(), |_| {});
-    // FlushOnly releases pictures only after demux EOF and flush, so once the
-    // clock passes 300 ms the old EOF drain is actively in flight with >5 s of
-    // held pictures still pending.
-    let (_, mid) = sample_until(&player, Duration::from_secs(10), |st| {
-        finished(st) || (!st.buffering && st.position >= Duration::from_millis(300))
+    let headless = Headless::new();
+    let held_frame_pts = Arc::new(Mutex::new(None));
+    let blocked_pushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let backend = Arc::new(HoldDrainBackend {
+        inner: Arc::clone(&headless),
+        held_frame_pts: Arc::clone(&held_frame_pts),
+        blocked_pushes: Arc::clone(&blocked_pushes),
     });
-    assert!(
-        !mid.ended && mid.error.is_none() && mid.position >= Duration::from_millis(300),
-        "did not reach active EOF drain before seek: {mid:?}"
+    let player = Player::open(
+        path.to_str().unwrap(),
+        backend,
+        Arc::new(context),
+        PlayerOptions { realtime: false, ..PlayerOptions::default() },
+        |_| {},
     );
+    // FlushOnly releases frames only after demux EOF and flush; HoldDrainSink
+    // blocks the 4th drained picture with WouldBlock so an actual old frame is
+    // held inside Draining when seek fires.
+    let target = Duration::from_secs(1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while blocked_pushes.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+        assert!(Instant::now() < deadline, "sink never blocked an old drained frame");
+        assert!(!finished(&player.state()), "playback finished before old drained frame was blocked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let held_pts = held_frame_pts
+        .lock()
+        .expect("expected an old drained frame timestamp held in the mock sink");
+    assert!(
+        held_pts < target,
+        "held pre-seek frame {held_pts:?} must precede seek target {target:?}"
+    );
+    let pre_seek_state = player.state();
+    assert!(!pre_seek_state.ended && pre_seek_state.error.is_none(), "{pre_seek_state:?}");
     let pre_seek_flushes = FLUSH_ONLY_FLUSHES.lock()[flush_start..].to_vec();
     assert_eq!(
         pre_seek_flushes,
         vec![1],
         "expected initial decoder already flushed once before seek, got {pre_seek_flushes:?}"
     );
-    let target = Duration::from_secs(4);
     player.seek(target);
-    let (_, state) = sample_until(&player, Duration::from_secs(20), finished);
+    let (_, state) = sample_until(&player, Duration::from_secs(10), finished);
     drop(player);
     std::fs::remove_file(path).unwrap();
     assert!(state.ended && state.error.is_none(), "{state:?}");
@@ -1985,12 +2103,16 @@ fn seek_during_pending_eof_drain_resets_phase_and_drops_stale_output() {
         vec![1, 1],
         "expected initial and post-seek FlushOnly decoders each flushed once, got {flushes:?}"
     );
-    let video = &backend.capture().video[0];
+    let video = &headless.capture().video[0];
     let reset_at = *video.flushes.last().expect("seek did not reset video output");
-    assert!(reset_at > 0, "expected pre-seek drained pictures before seek reset");
+    assert_eq!(reset_at, 3, "expected exactly 3 pre-seek drained pictures before seek reset");
     let post_seek_pts = &video.pts[reset_at..];
     let post_seek_md5 = &video.frame_md5[reset_at..];
     assert!(!post_seek_pts.is_empty(), "no post-seek pictures shown");
+    assert!(
+        !post_seek_pts.contains(&held_pts),
+        "held pre-seek frame {held_pts:?} leaked across seek: {post_seek_pts:?}"
+    );
     assert!(
         post_seek_pts.iter().all(|&pts| pts >= target),
         "stale pre-seek EOF output leaked across seek: {post_seek_pts:?}"
@@ -2014,6 +2136,7 @@ struct PendingFinishBackend {
     inner: Arc<Headless>,
     held_finish_polls: Arc<std::sync::atomic::AtomicUsize>,
     post_seek_pending_polls: Arc<std::sync::atomic::AtomicUsize>,
+    post_seek_ready_finishes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 struct PendingFinishSink {
@@ -2022,6 +2145,7 @@ struct PendingFinishSink {
     held_finish_polls: Arc<std::sync::atomic::AtomicUsize>,
     post_seek_pending_left: usize,
     post_seek_pending_polls: Arc<std::sync::atomic::AtomicUsize>,
+    post_seek_ready_finishes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl player::backend::Backend for PendingFinishBackend {
@@ -2035,6 +2159,7 @@ impl player::backend::Backend for PendingFinishBackend {
             held_finish_polls: Arc::clone(&self.held_finish_polls),
             post_seek_pending_left: 2,
             post_seek_pending_polls: Arc::clone(&self.post_seek_pending_polls),
+            post_seek_ready_finishes: Arc::clone(&self.post_seek_ready_finishes),
         })
     }
     fn subtitles(&self) -> Box<dyn player::backend::SubtitleSink> {
@@ -2100,7 +2225,11 @@ impl player::backend::VideoSink for PendingFinishSink {
             self.post_seek_pending_polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return std::task::Poll::Pending;
         }
-        self.inner.poll_finish(producer)
+        let poll = self.inner.poll_finish(producer);
+        if matches!(poll, std::task::Poll::Ready(Ok(()))) {
+            self.post_seek_ready_finishes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        poll
     }
 }
 
@@ -2124,10 +2253,12 @@ fn seek_during_pending_sink_finish_restarts_cleanly() {
     let headless = Headless::new();
     let held_finish_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let post_seek_pending_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let post_seek_ready_finishes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let backend = Arc::new(PendingFinishBackend {
         inner: Arc::clone(&headless),
         held_finish_polls: Arc::clone(&held_finish_polls),
         post_seek_pending_polls: Arc::clone(&post_seek_pending_polls),
+        post_seek_ready_finishes: Arc::clone(&post_seek_ready_finishes),
     });
     let player = Player::open(
         path.to_str().unwrap(),
@@ -2160,6 +2291,11 @@ fn seek_during_pending_sink_finish_restarts_cleanly() {
         post_seek_pending_polls.load(std::sync::atomic::Ordering::SeqCst),
         2,
         "post-seek sink finish did not retain SinkFinish across Pending polls"
+    );
+    assert_eq!(
+        post_seek_ready_finishes.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "replacement producer did not complete SinkFinish with Poll::Ready(Ok(()))"
     );
     let flushes = FLUSH_ONLY_FLUSHES.lock()[flush_start..].to_vec();
     assert_eq!(
