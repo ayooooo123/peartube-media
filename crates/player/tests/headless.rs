@@ -1820,15 +1820,23 @@ struct FlushOnly {
     inner: Box<dyn oxideav_core::Decoder>,
     held: std::collections::VecDeque<oxideav_core::Frame>,
     flushed: bool,
+    id: usize,
 }
 
 static FLUSH_ONLY_OPENED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FLUSH_ONLY_FLUSHES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 impl FlushOnly {
     fn open(params: &oxideav_core::CodecParameters) -> oxideav_core::Result<Box<dyn oxideav_core::Decoder>> {
         FLUSH_ONLY_OPENED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let id = {
+            let mut flushes = FLUSH_ONLY_FLUSHES.lock();
+            let id = flushes.len();
+            flushes.push(0);
+            id
+        };
         let inner = codecs::context().codecs.first_decoder(params)?;
-        Ok(Box::new(FlushOnly { inner, held: Default::default(), flushed: false }))
+        Ok(Box::new(FlushOnly { inner, held: Default::default(), flushed: false, id }))
     }
 
     fn drain(&mut self) -> oxideav_core::Result<()> {
@@ -1863,6 +1871,13 @@ impl oxideav_core::Decoder for FlushOnly {
         }
     }
     fn flush(&mut self) -> oxideav_core::Result<()> {
+        let count = {
+            let mut flushes = FLUSH_ONLY_FLUSHES.lock();
+            let entry = &mut flushes[self.id];
+            *entry += 1;
+            *entry
+        };
+        assert_eq!(count, 1, "FlushOnly decoder instance {} flushed {} times", self.id, count);
         self.inner.flush()?;
         self.drain()?;
         self.flushed = true;
@@ -1885,6 +1900,7 @@ impl oxideav_core::Decoder for FlushOnly {
 #[test]
 fn decoder_held_frames_play_after_demux_eof() {
     let _cpu = realtime_test();
+    let flush_start = FLUSH_ONLY_FLUSHES.lock().len();
     let bytes = ffmpeg_file("mkv", &[
         "-f", "lavfi", "-i", "testsrc=size=160x96:rate=25:duration=6",
         "-c:v", "mpeg2video", "-g", "25", "-bf", "0",
@@ -1906,6 +1922,12 @@ fn decoder_held_frames_play_after_demux_eof() {
     drop(player);
     std::fs::remove_file(path).unwrap();
     assert!(state.ended && state.error.is_none(), "{state:?}");
+    let flushes = FLUSH_ONLY_FLUSHES.lock()[flush_start..].to_vec();
+    assert_eq!(
+        flushes,
+        vec![1],
+        "expected one FlushOnly decoder instance flushed exactly once, got {flushes:?}"
+    );
     let video = &backend.capture().video[0];
     // Capping the tail at "clock + queue horizon" while the clock was held
     // dropped every picture past 3 s (74 of 150). A few late frames under
@@ -1914,6 +1936,256 @@ fn decoder_held_frames_play_after_demux_eof() {
         "the final picture was not shown ({} shown, {} dropped)", video.pts.len(), state.dropped_frames);
     assert!(video.pts.len() >= 135, "only {} of 150 pictures shown ({} dropped)", video.pts.len(), state.dropped_frames);
     assert!(FLUSH_ONLY_OPENED.load(std::sync::atomic::Ordering::SeqCst) > 0, "the flush-only decoder was not used");
+}
+
+#[test]
+fn seek_during_pending_eof_drain_resets_phase_and_drops_stale_output() {
+    let _cpu = realtime_test();
+    let flush_start = FLUSH_ONLY_FLUSHES.lock().len();
+    let bytes = ffmpeg_file("mkv", &[
+        "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25:duration=6",
+        "-c:v", "mpeg2video", "-g", "25", "-bf", "0",
+    ]);
+    let path = tempfile("mkv");
+    std::fs::write(&path, &bytes).unwrap();
+    let mut context = oxideav_core::RuntimeContext::new();
+    context.codecs.register(
+        oxideav_core::CodecInfo::new(oxideav_core::CodecId::new("mpeg2video"))
+            .capabilities(oxideav_core::CodecCapabilities::video("flush_only"))
+            .decoder(FlushOnly::open),
+    );
+    codecs::register_all(&mut context);
+    let backend = Headless::new();
+    let player = Player::open(path.to_str().unwrap(), backend.clone(), Arc::new(context), PlayerOptions::default(), |_| {});
+    // FlushOnly releases pictures only after demux EOF and flush, so once the
+    // clock passes 300 ms the old EOF drain is actively in flight with >5 s of
+    // held pictures still pending.
+    let (_, mid) = sample_until(&player, Duration::from_secs(10), |st| {
+        finished(st) || (!st.buffering && st.position >= Duration::from_millis(300))
+    });
+    assert!(
+        !mid.ended && mid.error.is_none() && mid.position >= Duration::from_millis(300),
+        "did not reach active EOF drain before seek: {mid:?}"
+    );
+    let pre_seek_flushes = FLUSH_ONLY_FLUSHES.lock()[flush_start..].to_vec();
+    assert_eq!(
+        pre_seek_flushes,
+        vec![1],
+        "expected initial decoder already flushed once before seek, got {pre_seek_flushes:?}"
+    );
+    let target = Duration::from_secs(4);
+    player.seek(target);
+    let (_, state) = sample_until(&player, Duration::from_secs(20), finished);
+    drop(player);
+    std::fs::remove_file(path).unwrap();
+    assert!(state.ended && state.error.is_none(), "{state:?}");
+    let flushes = FLUSH_ONLY_FLUSHES.lock()[flush_start..].to_vec();
+    assert_eq!(
+        flushes,
+        vec![1, 1],
+        "expected initial and post-seek FlushOnly decoders each flushed once, got {flushes:?}"
+    );
+    let video = &backend.capture().video[0];
+    let reset_at = *video.flushes.last().expect("seek did not reset video output");
+    assert!(reset_at > 0, "expected pre-seek drained pictures before seek reset");
+    let post_seek_pts = &video.pts[reset_at..];
+    let post_seek_md5 = &video.frame_md5[reset_at..];
+    assert!(!post_seek_pts.is_empty(), "no post-seek pictures shown");
+    assert!(
+        post_seek_pts.iter().all(|&pts| pts >= target),
+        "stale pre-seek EOF output leaked across seek: {post_seek_pts:?}"
+    );
+    assert!(
+        post_seek_pts.windows(2).all(|w| w[0] < w[1]),
+        "non-monotonic post-seek timestamps: {post_seek_pts:?}"
+    );
+    let expected = ffmpeg_video_frames_with(&bytes, &["-idct", "simple"]);
+    assert_eq!(post_seek_pts.last(), expected.last().map(|f| &f.0), "final post-seek picture lost");
+    for (pts, hash) in post_seek_pts.iter().zip(post_seek_md5) {
+        let reference = expected
+            .iter()
+            .find(|f| same_pts(f.0, *pts))
+            .expect("foreign post-seek timestamp");
+        assert_eq!(*hash, reference.1, "changed post-seek pixels at {pts:?}");
+    }
+}
+
+struct PendingFinishBackend {
+    inner: Arc<Headless>,
+    held_finish_polls: Arc<std::sync::atomic::AtomicUsize>,
+    post_seek_pending_polls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct PendingFinishSink {
+    inner: Box<dyn player::backend::VideoSink>,
+    first_finish_producer: Option<player::backend::ProducerId>,
+    held_finish_polls: Arc<std::sync::atomic::AtomicUsize>,
+    post_seek_pending_left: usize,
+    post_seek_pending_polls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl player::backend::Backend for PendingFinishBackend {
+    fn audio(&self) -> Box<dyn player::backend::AudioSink> {
+        player::backend::Backend::audio(&*self.inner)
+    }
+    fn video(&self, clock: Arc<dyn player::backend::Clock>) -> Box<dyn player::backend::VideoSink> {
+        Box::new(PendingFinishSink {
+            inner: player::backend::Backend::video(&*self.inner, clock),
+            first_finish_producer: None,
+            held_finish_polls: Arc::clone(&self.held_finish_polls),
+            post_seek_pending_left: 2,
+            post_seek_pending_polls: Arc::clone(&self.post_seek_pending_polls),
+        })
+    }
+    fn subtitles(&self) -> Box<dyn player::backend::SubtitleSink> {
+        player::backend::Backend::subtitles(&*self.inner)
+    }
+}
+
+impl player::backend::VideoSink for PendingFinishSink {
+    fn output(&self) -> player::backend::VideoOutput {
+        self.inner.output()
+    }
+    fn poll_transition(
+        &mut self,
+        request: &player::backend::VideoRequest,
+    ) -> std::task::Poll<Result<player::backend::VideoMode, player::backend::VideoError>> {
+        self.inner.poll_transition(request)
+    }
+    fn push_packet(
+        &mut self,
+        producer: player::backend::ProducerId,
+        packet: &mut Option<oxideav_core::Packet>,
+        pts: Duration,
+        random_access: bool,
+    ) -> Result<(), player::backend::VideoError> {
+        self.inner.push_packet(producer, packet, pts, random_access)
+    }
+    fn push_frame(
+        &mut self,
+        producer: player::backend::ProducerId,
+        frame: &mut Option<oxideav_core::VideoFrame>,
+        pts: Duration,
+    ) -> Result<(), player::backend::VideoError> {
+        self.inner.push_frame(producer, frame, pts)
+    }
+    fn present_from(
+        &mut self,
+        producer: player::backend::ProducerId,
+        start: Duration,
+    ) -> Result<(), player::backend::VideoError> {
+        self.inner.present_from(producer, start)
+    }
+    fn set_playing(
+        &mut self,
+        producer: player::backend::ProducerId,
+        playing: bool,
+    ) -> Result<(), player::backend::VideoError> {
+        self.inner.set_playing(producer, playing)
+    }
+    fn frame_lead(&self) -> Duration {
+        self.inner.frame_lead()
+    }
+    fn poll_finish(
+        &mut self,
+        producer: player::backend::ProducerId,
+    ) -> std::task::Poll<Result<(), player::backend::VideoError>> {
+        let first = *self.first_finish_producer.get_or_insert(producer);
+        if producer == first {
+            self.held_finish_polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return std::task::Poll::Pending;
+        }
+        if self.post_seek_pending_left > 0 {
+            self.post_seek_pending_left -= 1;
+            self.post_seek_pending_polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return std::task::Poll::Pending;
+        }
+        self.inner.poll_finish(producer)
+    }
+}
+
+#[test]
+fn seek_during_pending_sink_finish_restarts_cleanly() {
+    let _cpu = realtime_test();
+    let flush_start = FLUSH_ONLY_FLUSHES.lock().len();
+    let bytes = ffmpeg_file("mkv", &[
+        "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25:duration=2",
+        "-c:v", "mpeg2video", "-g", "25", "-bf", "0",
+    ]);
+    let path = tempfile("mkv");
+    std::fs::write(&path, &bytes).unwrap();
+    let mut context = oxideav_core::RuntimeContext::new();
+    context.codecs.register(
+        oxideav_core::CodecInfo::new(oxideav_core::CodecId::new("mpeg2video"))
+            .capabilities(oxideav_core::CodecCapabilities::video("flush_only"))
+            .decoder(FlushOnly::open),
+    );
+    codecs::register_all(&mut context);
+    let headless = Headless::new();
+    let held_finish_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let post_seek_pending_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let backend = Arc::new(PendingFinishBackend {
+        inner: Arc::clone(&headless),
+        held_finish_polls: Arc::clone(&held_finish_polls),
+        post_seek_pending_polls: Arc::clone(&post_seek_pending_polls),
+    });
+    let player = Player::open(
+        path.to_str().unwrap(),
+        backend,
+        Arc::new(context),
+        PlayerOptions { realtime: false, ..PlayerOptions::default() },
+        |_| {},
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while held_finish_polls.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+        assert!(Instant::now() < deadline, "video sink never reached pending poll_finish");
+        assert!(!finished(&player.state()), "playback finished while poll_finish stayed Pending");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let pre_seek_state = player.state();
+    assert!(!pre_seek_state.ended && pre_seek_state.error.is_none(), "{pre_seek_state:?}");
+    let pre_seek_flushes = FLUSH_ONLY_FLUSHES.lock()[flush_start..].to_vec();
+    assert_eq!(
+        pre_seek_flushes,
+        vec![1],
+        "pending sink finish re-flushed or skipped initial decoder: {pre_seek_flushes:?}"
+    );
+    let target = Duration::from_secs(1);
+    player.seek(target);
+    let (_, state) = sample_until(&player, Duration::from_secs(10), finished);
+    drop(player);
+    std::fs::remove_file(path).unwrap();
+    assert!(state.ended && state.error.is_none(), "{state:?}");
+    assert_eq!(
+        post_seek_pending_polls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "post-seek sink finish did not retain SinkFinish across Pending polls"
+    );
+    let flushes = FLUSH_ONLY_FLUSHES.lock()[flush_start..].to_vec();
+    assert_eq!(
+        flushes,
+        vec![1, 1],
+        "expected initial and post-seek FlushOnly decoders each flushed once, got {flushes:?}"
+    );
+    let video = &headless.capture().video[0];
+    let reset_at = *video.flushes.last().expect("seek did not reset video output");
+    assert!(reset_at > 0, "expected pre-seek pictures before seek reset");
+    let post_seek_pts = &video.pts[reset_at..];
+    let post_seek_md5 = &video.frame_md5[reset_at..];
+    assert!(!post_seek_pts.is_empty(), "no post-seek pictures shown");
+    assert!(
+        post_seek_pts.iter().all(|&pts| pts >= target),
+        "stale pre-seek output leaked across seek: {post_seek_pts:?}"
+    );
+    let expected = ffmpeg_video_frames_with(&bytes, &["-idct", "simple"]);
+    assert_eq!(post_seek_pts.last(), expected.last().map(|f| &f.0), "final post-seek picture lost");
+    for (pts, hash) in post_seek_pts.iter().zip(post_seek_md5) {
+        let reference = expected
+            .iter()
+            .find(|f| same_pts(f.0, *pts))
+            .expect("foreign post-seek timestamp");
+        assert_eq!(*hash, reference.1, "changed post-seek pixels at {pts:?}");
+    }
 }
 
 /// A platform-like output: takes MPEG-2 compressed and counts what it gets;

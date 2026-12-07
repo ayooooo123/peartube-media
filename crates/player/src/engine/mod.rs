@@ -3635,17 +3635,123 @@ enum PresentOutcome {
     Aborted,
 }
 
-/// One video session phase. The outer pump services control before every step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VideoPhase {
-    /// Accept packets from the lane / retained packet.
-    Feeding,
-    /// After EOF: drain the software decoder (flush already issued once).
-    DecoderDrain,
-    /// Seal sink input once; wait for finish.
-    SinkFinish,
-    /// Wait for first-picture readiness and presentation tail, then retire.
-    PresentationTail,
+mod video_eof {
+    use std::task::Poll;
+
+    use oxideav_core::Decoder;
+
+    use super::FelSoftwareComposer;
+    use crate::backend::{ProducerId, VideoError, VideoSink};
+
+    /// Private non-`Copy` token for active packet and frame feeding before EOF.
+    #[derive(Debug)]
+    pub(super) struct Feeding(());
+
+    /// Private non-`Copy` token proving demux EOF arrived and the single
+    /// decoder/FEL flush has not yet been issued for this EOF episode.
+    #[derive(Debug)]
+    pub(super) struct FlushPending(());
+
+    /// Private non-`Copy` token constructible only by consuming [`FlushPending`]
+    /// after issuing the one flush attempt.
+    #[derive(Debug)]
+    pub(super) struct Draining(());
+
+    /// Private non-`Copy` token proving decoder drain finished and sink finish
+    /// has not yet completed.
+    #[derive(Debug)]
+    pub(super) struct SinkFinish(());
+
+    /// Private non-`Copy` token constructible only by consuming [`SinkFinish`]
+    /// once `VideoSink::poll_finish` returns `Poll::Ready(Ok(()))`.
+    #[derive(Debug)]
+    pub(super) struct PresentationTail(());
+
+    /// Result of polling sink finish while in [`SinkFinish`].
+    pub(super) enum FinishPoll {
+        Pending(SinkFinish),
+        Ready(PresentationTail),
+        Err(VideoError),
+    }
+
+    impl Feeding {
+        pub(super) fn into_eof(self) -> FlushPending {
+            FlushPending(())
+        }
+    }
+
+    impl FlushPending {
+        /// Consumes the flush-pending token, issues the single flush attempt
+        /// (including FEL when present), and returns the draining token.
+        pub(super) fn flush(
+            self,
+            sw_decoder: Option<&mut Box<dyn Decoder>>,
+            fel_composer: Option<&mut FelSoftwareComposer>,
+        ) -> Draining {
+            if let Some(dec) = sw_decoder {
+                let _ = dec.flush();
+            }
+            if let Some(fel) = fel_composer {
+                fel.flush_el();
+            }
+            Draining(())
+        }
+    }
+
+    impl Draining {
+        pub(super) fn into_sink_finish(self) -> SinkFinish {
+            SinkFinish(())
+        }
+    }
+
+    impl SinkFinish {
+        /// Advances to [`PresentationTail`] only on `Poll::Ready(Ok(()))`;
+        /// `Poll::Pending` retains `self`.
+        pub(super) fn poll_finish(
+            self,
+            sink: &mut dyn VideoSink,
+            producer: ProducerId,
+        ) -> FinishPoll {
+            match sink.poll_finish(producer) {
+                Poll::Ready(Ok(())) => FinishPoll::Ready(PresentationTail(())),
+                Poll::Ready(Err(e)) => FinishPoll::Err(e),
+                Poll::Pending => FinishPoll::Pending(self),
+            }
+        }
+    }
+
+    /// One video session phase. The outer pump services control before every step.
+    ///
+    /// Non-`Copy` phase tokens enforce `Feeding -> FlushPending -> Draining ->
+    /// SinkFinish -> PresentationTail`, making draining-but-unflushed states and
+    /// reused flush tokens unrepresentable.
+    #[derive(Debug)]
+    pub(super) enum VideoPhase {
+        /// Accept packets from the lane / retained packet.
+        Feeding(Feeding),
+        /// After EOF: issue the single decoder/FEL flush before draining.
+        FlushPending(FlushPending),
+        /// After flush: drain remaining software decoder frames and retained frames.
+        Draining(Draining),
+        /// Decoder drained: poll sink finish until `Poll::Ready(Ok(()))`.
+        SinkFinish(SinkFinish),
+        /// Sink finish completed: wait for first-picture readiness and presentation tail, then retire.
+        PresentationTail(PresentationTail),
+    }
+
+    impl VideoPhase {
+        pub(super) fn feeding() -> Self {
+            Self::Feeding(Feeding(()))
+        }
+    }
+}
+
+use video_eof::{FinishPoll, VideoPhase};
+
+enum PhaseStep {
+    Continue(VideoPhase),
+    Break,
+    Return,
 }
 
 struct VideoSession {
@@ -3683,15 +3789,11 @@ struct VideoSession {
     retained_frame: Option<RetainedFrame>,
     pending_format_change: Option<Arc<CodecParameters>>,
     phase: VideoPhase,
-    /// Decoder flush issued once per EOF episode.
-    decoder_flushed: bool,
     /// A platform decoder that never showed a picture already got its one
     /// software rescue; a second silent deadline is a real failure.
     software_rescue_used: bool,
     /// Packets the software decoder refused in a row (damaged input).
     refused_packets: u32,
-    /// Sink finish sealed once per EOF episode.
-    sink_finish_sealed: bool,
     /// Tracks the first 12 output frame timestamps to populate `video_fps` when neither container
     /// nor sequence header carried it, letting TV displays lock HDMI VSYNC (e.g. 23.976 Hz).
     fps_probe: Option<(Duration, u32)>,
@@ -3770,11 +3872,9 @@ impl VideoSession {
             retained_packet: None,
             retained_frame: None,
             pending_format_change: None,
-            phase: VideoPhase::Feeding,
-            decoder_flushed: false,
+            phase: VideoPhase::feeding(),
             software_rescue_used: false,
             refused_packets: 0,
-            sink_finish_sealed: false,
             fps_probe: None,
             fps_resolved: shared.state.lock().video_fps.is_some(),
         }
@@ -3892,9 +3992,7 @@ impl VideoSession {
         self.packet_pts_seed = None;
         self.need_keyframe = true;
         self.refused_packets = 0;
-        self.phase = VideoPhase::Feeding;
-        self.decoder_flushed = false;
-        self.sink_finish_sealed = false;
+        self.phase = VideoPhase::feeding();
         self.fps_probe = None;
         self.sink_running = None;
         shared.pipe_pending(Pipe::Video, new_seek);
@@ -3966,9 +4064,7 @@ impl VideoSession {
         let _ = self.start_recovery_episode();
         self.first_picture_reported = false;
         shared.pipe_pending(Pipe::Video, self.seek_generation);
-        self.phase = VideoPhase::Feeding;
-        self.decoder_flushed = false;
-        self.sink_finish_sealed = false;
+        self.phase = VideoPhase::feeding();
         self.sink_running = None;
         let target = VideoTarget::Frames {
             params: Arc::clone(&self.params),
@@ -4034,9 +4130,7 @@ impl VideoSession {
         self.recovering = None;
         self.need_keyframe = true;
         self.refused_packets = 0;
-        self.phase = VideoPhase::Feeding;
-        self.decoder_flushed = false;
-        self.sink_finish_sealed = false;
+        self.phase = VideoPhase::feeding();
         self.sink_running = None;
         shared.pipe_primed(Pipe::Video, self.seek_generation);
         shared.video_caught_up(self.seek_generation);
@@ -4503,9 +4597,7 @@ fn run_video_thread(
                     session.retained_frame = None;
                     session.pending_format_change = None;
                     session.last_end = Duration::ZERO;
-                    session.phase = VideoPhase::Feeding;
-                    session.decoder_flushed = false;
-                    session.sink_finish_sealed = false;
+                    session.phase = VideoPhase::feeding();
                     session.first_picture_reported = true;
                     session.recovery_deadline = None;
                     shared.pipe_primed(Pipe::Video, gen_now);
@@ -4823,434 +4915,469 @@ fn run_video_thread(
         }
 
         // --- one phase step ---
-        match session.phase {
-            VideoPhase::Feeding => {
-                if session.retained_frame.is_some() {
-                    match session.try_present_retained_frame(&mut *sink, &shared, realtime, &retired) {
-                        PresentOutcome::Admitted => {}
-                        PresentOutcome::NeedsPump => continue,
-                        PresentOutcome::Aborted => return,
-                    }
+        let phase = std::mem::replace(&mut session.phase, VideoPhase::feeding());
+        match step_video_phase(
+            phase,
+            &mut session,
+            &mut *sink,
+            &lane,
+            &demux_cv,
+            &stream,
+            &shared,
+            realtime,
+            &retired,
+            &mut starved,
+        ) {
+            PhaseStep::Continue(next) => {
+                session.phase = next;
+                continue;
+            }
+            PhaseStep::Break => break 'pump,
+            PhaseStep::Return => return,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_video_phase(
+    phase: VideoPhase,
+    session: &mut VideoSession,
+    sink: &mut dyn VideoSink,
+    lane: &Lane,
+    demux_cv: &Condvar,
+    stream: &StreamInfo,
+    shared: &Arc<SharedState>,
+    realtime: bool,
+    retired: &Arc<AtomicBool>,
+    starved: &mut bool,
+) -> PhaseStep {
+    let quit = || {
+        shared.stopped.load(Ordering::SeqCst)
+            || shared.failed.load(Ordering::SeqCst)
+            || retired.load(Ordering::SeqCst)
+    };
+    match phase {
+        VideoPhase::Feeding(feeding) => {
+            if session.retained_frame.is_some() {
+                match session.try_present_retained_frame(sink, shared, realtime, retired) {
+                    PresentOutcome::Admitted => {}
+                    PresentOutcome::NeedsPump => return PhaseStep::Continue(VideoPhase::Feeding(feeding)),
+                    PresentOutcome::Aborted => return PhaseStep::Return,
                 }
+            }
 
-                if session.sw_decoder.is_some()
-                    && session.retained_frame.is_none()
-                    && session.pending_format_change.is_none()
-                {
-                    match session.drain_one_decoder_frame(&shared, &stream) {
-                        Ok(true) => continue,
-                        Ok(false) => {}
-                        Err(e) => {
-                            set_error(&shared, e);
-                            return;
-                        }
-                    }
-                }
-
-                let QueuedPacket { packet, metadata } =
-                    if let Some(queued) = session.retained_packet.take() {
-                        queued
-                    } else {
-                        let seen_seek = session.seek_generation;
-                        let ready_by = session.effective_deadline();
-                        let waiting = !session.first_picture_reported;
-                        let woken = || {
-                            quit()
-                                || Some(shared.running()) != session.sink_running
-                                || shared.video_wake.load(Ordering::SeqCst)
-                                || shared.seek_gen.load(Ordering::SeqCst) != seen_seek
-                                || shared.video_catchup_expired(seen_seek)
-                                // SOFTWARE and compressed: readiness deadline wakes the empty wait.
-                                || (waiting && session.control.active_now() >= ready_by)
-                        };
-                        let report = |dry| shared.pipe_starved(Pipe::Video, dry);
-                        match lane.pop(seen_seek, &demux_cv, woken, &mut starved, report) {
-                            Pop::Packet(p) => p,
-                            Pop::Wake => continue,
-                            Pop::Eof => {
-                                session.phase = VideoPhase::DecoderDrain;
-                                continue;
-                            }
-                        }
-                    };
-
-                if let Some(end) = packet_end_secs(&packet) {
-                    session.last_end = session.last_end.max(Duration::from_secs_f64(end.max(0.0)));
-                }
-                session.frame_clock.note_duration(packet.duration);
-
-                let random_access = packet.flags.keyframe || metadata.container_keyframe;
-                if session.need_keyframe && !random_access {
-                    // Drop dependents until a restart keyframe is accepted.
-                    continue;
-                }
-
-                if session.target_compressed && packet.pts.is_none() {
-                    match make_decoder(&shared.ctx, &stream.params) {
-                        Ok(d) => {
-                            session.sw_decoder = Some(d);
-                            // Retain the packet through software handoff; never clone.
-                            session.retained_packet = Some(QueuedPacket { packet, metadata });
-                            session.renew_after_decoder_switch();
-                            session.new_producer_for_software_fallback(&shared);
-                            continue;
-                        }
-                        Err(e) => {
-                            video_decoder_failed(&shared, e);
-                            return;
-                        }
-                    }
-                }
-
-                if session.target_compressed {
-                    let ticks = packet.pts.unwrap_or(0).max(0);
-                    let pts = Duration::from_secs_f64(stream.time_base.seconds_of(ticks).max(0.0));
-                    let seen_seek = session.seek_generation;
-                    if session.presenting_for != Some(seen_seek) {
-                        session.presenting_for = Some(seen_seek);
-                        session.recovering = None;
-                        session.presenting = show_from(&shared, seen_seek).unwrap_or(pts);
-                        match session.handle_present_from(&mut *sink, &shared, session.presenting) {
-                            PresentOutcome::Admitted => {}
-                            PresentOutcome::NeedsPump => {
-                                session.retained_packet = Some(QueuedPacket { packet, metadata });
-                                continue;
-                            }
-                            PresentOutcome::Aborted => return,
-                        }
-                    }
-                    if session.entered != Some(seen_seek) && random_access {
-                        session.entered = Some(seen_seek);
-                        if show_from(&shared, seen_seek).is_none()
-                            && matches!(
-                                entry::entry(&stream.params, &packet.data),
-                                entry::Entry::Recovery { .. }
-                            )
-                        {
-                            session.recovering = Some(entry::Recovery::new());
-                            session.presenting = Duration::MAX;
-                            match session.handle_present_from(&mut *sink, &shared, session.presenting) {
-                                PresentOutcome::Admitted => {}
-                                PresentOutcome::NeedsPump => {
-                                    session.retained_packet = Some(QueuedPacket { packet, metadata });
-                                    continue;
-                                }
-                                PresentOutcome::Aborted => return,
-                            }
-                        }
-                    }
-                    if let Some(recovery) = session.recovering.as_mut() {
-                        if recovery.recovered(&stream.params, &packet.data) {
-                            session.recovering = None;
-                            session.presenting = pts;
-                            match session.handle_present_from(&mut *sink, &shared, session.presenting) {
-                                PresentOutcome::Admitted => {}
-                                PresentOutcome::NeedsPump => {
-                                    session.retained_packet = Some(QueuedPacket { packet, metadata });
-                                    continue;
-                                }
-                                PresentOutcome::Aborted => return,
-                            }
-                        }
-                    }
-
-                    let waiting = !session.first_picture_reported;
-                    if waiting && session.control.active_now() >= session.effective_deadline() {
-                        if session.rescue_silent_platform_decoder(&shared, &stream) {
-                            continue;
-                        }
-                        set_error(
-                            &shared,
-                            "platform video decoder produced no presentable picture before the seek deadline"
-                                .into(),
-                        );
-                        return;
-                    }
-
-                    if realtime && !waiting {
-                        if let Err(e) = session.sync_playing(&mut *sink, &shared) {
-                            match VideoSession::map_control_error(&shared, "sync_video_sink failed", e) {
-                                PresentOutcome::Aborted => return,
-                                PresentOutcome::NeedsPump => {
-                                    session.retained_packet = Some(QueuedPacket { packet, metadata });
-                                    continue;
-                                }
-                                PresentOutcome::Admitted => {}
-                            }
-                        }
-                        match shared.preroll_video(
-                            pts,
-                            session.sink_running,
-                            None,
-                            seen_seek,
-                            &retired,
-                        ) {
-                            Preroll::Go => {}
-                            Preroll::Resync => {
-                                session.retained_packet = Some(QueuedPacket { packet, metadata });
-                                continue;
-                            }
-                            Preroll::Abort => return,
-                        }
-                    }
-
-                    if let Err(e) = session.sync_playing(&mut *sink, &shared) {
-                        match VideoSession::map_control_error(&shared, "sync_video_sink failed", e) {
-                            PresentOutcome::Aborted => return,
-                            PresentOutcome::NeedsPump => {
-                                session.retained_packet = Some(QueuedPacket { packet, metadata });
-                                continue;
-                            }
-                            PresentOutcome::Admitted => {}
-                        }
-                    }
-                    let mut pkt_opt = Some(packet);
-                    match sink.push_packet(session.producer, &mut pkt_opt, pts, random_access) {
-                        Ok(()) => {
-                            // Accepted: keyframe requirement satisfied.
-                            session.need_keyframe = false;
-                        }
-                        Err(VideoError::Sink(SinkError::WouldBlock)) => {
-                            if let Some(pkt) = pkt_opt {
-                                session.retained_packet = Some(QueuedPacket { packet: pkt, metadata });
-                            }
-                            if waiting && session.control.active_now() >= session.effective_deadline()
-                            {
-                                set_error(
-                                    &shared,
-                                    "platform video decoder stalled before its first presentable picture"
-                                        .into(),
-                                );
-                                return;
-                            }
-                            shared.video_wait_retry();
-                            continue;
-                        }
-                        Err(VideoError::Unsupported)
-                        | Err(VideoError::Sink(SinkError::Fallback(_))) => {
-                            // Retain owned input through software handoff; never clone.
-                            if let Some(pkt) = pkt_opt {
-                                session.retained_packet =
-                                    Some(QueuedPacket { packet: pkt, metadata });
-                            }
-                            match make_decoder(&shared.ctx, &stream.params) {
-                                Ok(d) => {
-                                    session.sw_decoder = Some(d);
-                                    session.renew_after_decoder_switch();
-                                    session.new_producer_for_software_fallback(&shared);
-                                    continue;
-                                }
-                                Err(e) => {
-                                    video_decoder_failed(&shared, e);
-                                    return;
-                                }
-                            }
-                        }
-                        Err(VideoError::Superseded) => {
-                            if let Some(pkt) = pkt_opt {
-                                session.retained_packet =
-                                    Some(QueuedPacket { packet: pkt, metadata });
-                            }
-                            continue;
-                        }
-                        Err(VideoError::Sink(SinkError::Unavailable)) => {
-                            if let Some(pkt) = pkt_opt {
-                                session.retained_packet =
-                                    Some(QueuedPacket { packet: pkt, metadata });
-                            }
-                            continue;
-                        }
-                        Err(VideoError::Sink(SinkError::Fatal(f))) => {
-                            set_error(&shared, format!("video fatal error: {f}"));
-                            return;
-                        }
-                    }
-                } else if session.sw_decoder.is_some() {
-                    if skips_before_target(&shared, &stream, &packet, session.shown_seek) {
-                        continue;
-                    }
-                    // Carry packet PTS for untimed decoded pictures.
-                    session.packet_pts_seed = packet.pts;
-                    let send_res = if let Some(fel) = session.fel_composer.as_mut() {
-                        let bl_pkt = fel.feed_stdl_packet(&packet);
-                        let decoder = session.sw_decoder.as_mut().unwrap();
-                        std::panic::catch_unwind(AssertUnwindSafe(|| decoder.send_packet(&bl_pkt)))
-                    } else {
-                        let decoder = session.sw_decoder.as_mut().unwrap();
-                        std::panic::catch_unwind(AssertUnwindSafe(|| decoder.send_packet(&packet)))
-                    };
-                    match send_res {
-                        Ok(Ok(())) => {
-                            session.need_keyframe = false;
-                            session.refused_packets = 0;
-                            match session.drain_one_decoder_frame(&shared, &stream) {
-                                Ok(_) => {}
-                                Err(e) => {
-                                    set_error(&shared, e);
-                                    return;
-                                }
-                            }
-                        }
-                        // A damaged packet is dropped, as FFmpeg drops one it
-                        // cannot decode; need_keyframe stays until a packet is
-                        // accepted. Three in a row retire the video stream.
-                        Ok(Err(e)) => {
-                            session.refused_packets += 1;
-                            if session.refused_packets >= 3 {
-                                retire_video(&shared, format!("video decoder refused 3 packets in a row: {e}"));
-                                return;
-                            }
-                        }
-                        Err(_) => {
-                            set_error(&shared, "video decoder send_packet panicked".into());
-                            return;
-                        }
+            if session.sw_decoder.is_some()
+                && session.retained_frame.is_none()
+                && session.pending_format_change.is_none()
+            {
+                match session.drain_one_decoder_frame(shared, stream) {
+                    Ok(true) => return PhaseStep::Continue(VideoPhase::Feeding(feeding)),
+                    Ok(false) => {}
+                    Err(e) => {
+                        set_error(shared, e);
+                        return PhaseStep::Return;
                     }
                 }
             }
 
-            VideoPhase::DecoderDrain => {
-                if !session.decoder_flushed {
-                    if let Some(dec) = session.sw_decoder.as_mut() {
-                        let _ = dec.flush();
-                    }
-                    if let Some(fel) = session.fel_composer.as_mut() {
-                        fel.flush_el();
-                    }
-                    session.decoder_flushed = true;
-                }
-                if session.retained_frame.is_some() {
-                    match session.try_present_retained_frame(&mut *sink, &shared, realtime, &retired)
-                    {
-                        PresentOutcome::Admitted => {}
-                        PresentOutcome::NeedsPump => continue,
-                        PresentOutcome::Aborted => return,
-                    }
-                }
-                if session.pending_format_change.is_some() {
-                    continue;
-                }
-                if session.sw_decoder.is_some() && session.retained_frame.is_none() {
-                    match session.drain_one_decoder_frame(&shared, &stream) {
-                        Ok(true) => continue,
-                        Ok(false) => {
-                            shared.video_caught_up(session.seek_generation);
-                            session.phase = VideoPhase::SinkFinish;
-                            continue;
-                        }
-                        Err(e) => {
-                            set_error(&shared, e);
-                            return;
-                        }
-                    }
-                } else if session.retained_frame.is_none() {
-                    shared.video_caught_up(session.seek_generation);
-                    session.phase = VideoPhase::SinkFinish;
-                    continue;
+            let QueuedPacket { packet, metadata } =
+                if let Some(queued) = session.retained_packet.take() {
+                    queued
                 } else {
-                    continue;
+                    let seen_seek = session.seek_generation;
+                    let ready_by = session.effective_deadline();
+                    let waiting = !session.first_picture_reported;
+                    let woken = || {
+                        quit()
+                            || Some(shared.running()) != session.sink_running
+                            || shared.video_wake.load(Ordering::SeqCst)
+                            || shared.seek_gen.load(Ordering::SeqCst) != seen_seek
+                            || shared.video_catchup_expired(seen_seek)
+                            // SOFTWARE and compressed: readiness deadline wakes the empty wait.
+                            || (waiting && session.control.active_now() >= ready_by)
+                    };
+                    let report = |dry| shared.pipe_starved(Pipe::Video, dry);
+                    match lane.pop(seen_seek, demux_cv, woken, starved, report) {
+                        Pop::Packet(p) => p,
+                        Pop::Wake => return PhaseStep::Continue(VideoPhase::Feeding(feeding)),
+                        Pop::Eof => {
+                            return PhaseStep::Continue(VideoPhase::FlushPending(feeding.into_eof()));
+                        }
+                    }
+                };
+
+            if let Some(end) = packet_end_secs(&packet) {
+                session.last_end = session.last_end.max(Duration::from_secs_f64(end.max(0.0)));
+            }
+            session.frame_clock.note_duration(packet.duration);
+
+            let random_access = packet.flags.keyframe || metadata.container_keyframe;
+            if session.need_keyframe && !random_access {
+                // Drop dependents until a restart keyframe is accepted.
+                return PhaseStep::Continue(VideoPhase::Feeding(feeding));
+            }
+
+            if session.target_compressed && packet.pts.is_none() {
+                match make_decoder(&shared.ctx, &stream.params) {
+                    Ok(d) => {
+                        session.sw_decoder = Some(d);
+                        // Retain the packet through software handoff; never clone.
+                        session.retained_packet = Some(QueuedPacket { packet, metadata });
+                        session.renew_after_decoder_switch();
+                        session.new_producer_for_software_fallback(shared);
+                        return PhaseStep::Continue(VideoPhase::feeding());
+                    }
+                    Err(e) => {
+                        video_decoder_failed(shared, e);
+                        return PhaseStep::Return;
+                    }
                 }
             }
 
-            VideoPhase::SinkFinish => {
-                if session.retained_frame.is_some() {
-                    match session.try_present_retained_frame(&mut *sink, &shared, realtime, &retired)
+            if session.target_compressed {
+                let ticks = packet.pts.unwrap_or(0).max(0);
+                let pts = Duration::from_secs_f64(stream.time_base.seconds_of(ticks).max(0.0));
+                let seen_seek = session.seek_generation;
+                if session.presenting_for != Some(seen_seek) {
+                    session.presenting_for = Some(seen_seek);
+                    session.recovering = None;
+                    session.presenting = show_from(shared, seen_seek).unwrap_or(pts);
+                    match session.handle_present_from(sink, shared, session.presenting) {
+                        PresentOutcome::Admitted => {}
+                        PresentOutcome::NeedsPump => {
+                            session.retained_packet = Some(QueuedPacket { packet, metadata });
+                            return PhaseStep::Continue(VideoPhase::Feeding(feeding));
+                        }
+                        PresentOutcome::Aborted => return PhaseStep::Return,
+                    }
+                }
+                if session.entered != Some(seen_seek) && random_access {
+                    session.entered = Some(seen_seek);
+                    if show_from(shared, seen_seek).is_none()
+                        && matches!(
+                            entry::entry(&stream.params, &packet.data),
+                            entry::Entry::Recovery { .. }
+                        )
                     {
-                        PresentOutcome::Admitted => {}
-                        PresentOutcome::NeedsPump => continue,
-                        PresentOutcome::Aborted => return,
-                    }
-                    if session.retained_frame.is_some() {
-                        continue;
-                    }
-                }
-                match sink.poll_transition(&session.request) {
-                    Poll::Ready(Err(e)) => {
-                        set_error(&shared, format!("video sink error during finish: {e}"));
-                        return;
-                    }
-                    _ => {}
-                }
-                if let Err(e) = session.sync_playing(&mut *sink, &shared) {
-                    match VideoSession::map_control_error(&shared, "sync_video_sink fatal", e) {
-                        PresentOutcome::Aborted => return,
-                        PresentOutcome::NeedsPump => continue,
-                        PresentOutcome::Admitted => {}
-                    }
-                }
-                match sink.poll_finish(session.producer) {
-                    Poll::Ready(Ok(())) => {
-                        session.sink_finish_sealed = true;
-                        session.phase = VideoPhase::PresentationTail;
-                        continue;
-                    }
-                    Poll::Ready(Err(e)) => {
-                        set_error(&shared, format!("video sink poll_finish failed: {e}"));
-                        return;
-                    }
-                    Poll::Pending => {
-                        if !session.first_picture_reported
-                            && session.control.active_now() >= session.effective_deadline()
-                        {
-                            set_error(&shared, "platform video decoder stalled while draining".into());
-                            return;
-                        }
-                        shared.video_wait_retry();
-                        continue;
-                    }
-                }
-            }
-
-            VideoPhase::PresentationTail => {
-                // Pending finish must consume readiness so playback may start.
-                if session.presenting_for == Some(session.seek_generation)
-                    && session.last_end > session.presenting
-                    && !session.first_picture_reported
-                {
-                    session.observe_readiness(&shared);
-                    if !session.first_picture_reported {
-                        if session.control.active_now() >= session.effective_deadline() {
-                            if session.rescue_silent_platform_decoder(&shared, &stream) {
-                                continue;
+                        session.recovering = Some(entry::Recovery::new());
+                        session.presenting = Duration::MAX;
+                        match session.handle_present_from(sink, shared, session.presenting) {
+                            PresentOutcome::Admitted => {}
+                            PresentOutcome::NeedsPump => {
+                                session.retained_packet = Some(QueuedPacket { packet, metadata });
+                                return PhaseStep::Continue(VideoPhase::Feeding(feeding));
                             }
-                            set_error(
-                                &shared,
-                                "platform video decoder produced no presentable picture before the seek deadline"
-                                    .into(),
-                            );
-                            return;
+                            PresentOutcome::Aborted => return PhaseStep::Return,
                         }
-                        shared.video_wait_retry();
-                        continue;
+                    }
+                }
+                if let Some(recovery) = session.recovering.as_mut() {
+                    if recovery.recovered(&stream.params, &packet.data) {
+                        session.recovering = None;
+                        session.presenting = pts;
+                        match session.handle_present_from(sink, shared, session.presenting) {
+                            PresentOutcome::Admitted => {}
+                            PresentOutcome::NeedsPump => {
+                                session.retained_packet = Some(QueuedPacket { packet, metadata });
+                                return PhaseStep::Continue(VideoPhase::Feeding(feeding));
+                            }
+                            PresentOutcome::Aborted => return PhaseStep::Return,
+                        }
                     }
                 }
 
-                if !session.first_picture_reported {
-                    // Empty-video EOF: retire without error when nothing was presentable.
-                    break 'pump;
+                let waiting = !session.first_picture_reported;
+                if waiting && session.control.active_now() >= session.effective_deadline() {
+                    if session.rescue_silent_platform_decoder(shared, stream) {
+                        return PhaseStep::Continue(VideoPhase::feeding());
+                    }
+                    set_error(
+                        shared,
+                        "platform video decoder produced no presentable picture before the seek deadline"
+                            .into(),
+                    );
+                    return PhaseStep::Return;
                 }
 
-                if realtime {
-                    if let Err(e) = session.sync_playing(&mut *sink, &shared) {
-                        match VideoSession::map_control_error(&shared, "sync_video_sink failed", e) {
-                            PresentOutcome::Aborted => return,
-                            PresentOutcome::NeedsPump => continue,
+                if realtime && !waiting {
+                    if let Err(e) = session.sync_playing(sink, shared) {
+                        match VideoSession::map_control_error(shared, "sync_video_sink failed", e) {
+                            PresentOutcome::Aborted => return PhaseStep::Return,
+                            PresentOutcome::NeedsPump => {
+                                session.retained_packet = Some(QueuedPacket { packet, metadata });
+                                return PhaseStep::Continue(VideoPhase::Feeding(feeding));
+                            }
                             PresentOutcome::Admitted => {}
                         }
                     }
                     match shared.preroll_video(
-                        session.last_end,
+                        pts,
                         session.sink_running,
-                        Some(Duration::ZERO),
-                        session.seek_generation,
-                        &retired,
+                        None,
+                        seen_seek,
+                        retired,
                     ) {
-                        Preroll::Resync => continue,
-                        Preroll::Go | Preroll::Abort => break 'pump,
+                        Preroll::Go => {}
+                        Preroll::Resync => {
+                            session.retained_packet = Some(QueuedPacket { packet, metadata });
+                            return PhaseStep::Continue(VideoPhase::Feeding(feeding));
+                        }
+                        Preroll::Abort => return PhaseStep::Return,
                     }
                 }
-                break 'pump;
+
+                if let Err(e) = session.sync_playing(sink, shared) {
+                    match VideoSession::map_control_error(shared, "sync_video_sink failed", e) {
+                        PresentOutcome::Aborted => return PhaseStep::Return,
+                        PresentOutcome::NeedsPump => {
+                            session.retained_packet = Some(QueuedPacket { packet, metadata });
+                            return PhaseStep::Continue(VideoPhase::Feeding(feeding));
+                        }
+                        PresentOutcome::Admitted => {}
+                    }
+                }
+                let mut pkt_opt = Some(packet);
+                match sink.push_packet(session.producer, &mut pkt_opt, pts, random_access) {
+                    Ok(()) => {
+                        // Accepted: keyframe requirement satisfied.
+                        session.need_keyframe = false;
+                    }
+                    Err(VideoError::Sink(SinkError::WouldBlock)) => {
+                        if let Some(pkt) = pkt_opt {
+                            session.retained_packet = Some(QueuedPacket { packet: pkt, metadata });
+                        }
+                        if waiting && session.control.active_now() >= session.effective_deadline() {
+                            set_error(
+                                shared,
+                                "platform video decoder stalled before its first presentable picture"
+                                    .into(),
+                            );
+                            return PhaseStep::Return;
+                        }
+                        shared.video_wait_retry();
+                        return PhaseStep::Continue(VideoPhase::Feeding(feeding));
+                    }
+                    Err(VideoError::Unsupported)
+                    | Err(VideoError::Sink(SinkError::Fallback(_))) => {
+                        // Retain owned input through software handoff; never clone.
+                        if let Some(pkt) = pkt_opt {
+                            session.retained_packet =
+                                Some(QueuedPacket { packet: pkt, metadata });
+                        }
+                        match make_decoder(&shared.ctx, &stream.params) {
+                            Ok(d) => {
+                                session.sw_decoder = Some(d);
+                                session.renew_after_decoder_switch();
+                                session.new_producer_for_software_fallback(shared);
+                                return PhaseStep::Continue(VideoPhase::feeding());
+                            }
+                            Err(e) => {
+                                video_decoder_failed(shared, e);
+                                return PhaseStep::Return;
+                            }
+                        }
+                    }
+                    Err(VideoError::Superseded) => {
+                        if let Some(pkt) = pkt_opt {
+                            session.retained_packet =
+                                Some(QueuedPacket { packet: pkt, metadata });
+                        }
+                        return PhaseStep::Continue(VideoPhase::Feeding(feeding));
+                    }
+                    Err(VideoError::Sink(SinkError::Unavailable)) => {
+                        if let Some(pkt) = pkt_opt {
+                            session.retained_packet =
+                                Some(QueuedPacket { packet: pkt, metadata });
+                        }
+                        return PhaseStep::Continue(VideoPhase::Feeding(feeding));
+                    }
+                    Err(VideoError::Sink(SinkError::Fatal(f))) => {
+                        set_error(shared, format!("video fatal error: {f}"));
+                        return PhaseStep::Return;
+                    }
+                }
+            } else if session.sw_decoder.is_some() {
+                if skips_before_target(shared, stream, &packet, session.shown_seek) {
+                    return PhaseStep::Continue(VideoPhase::Feeding(feeding));
+                }
+                // Carry packet PTS for untimed decoded pictures.
+                session.packet_pts_seed = packet.pts;
+                let send_res = if let Some(fel) = session.fel_composer.as_mut() {
+                    let bl_pkt = fel.feed_stdl_packet(&packet);
+                    let decoder = session.sw_decoder.as_mut().unwrap();
+                    std::panic::catch_unwind(AssertUnwindSafe(|| decoder.send_packet(&bl_pkt)))
+                } else {
+                    let decoder = session.sw_decoder.as_mut().unwrap();
+                    std::panic::catch_unwind(AssertUnwindSafe(|| decoder.send_packet(&packet)))
+                };
+                match send_res {
+                    Ok(Ok(())) => {
+                        session.need_keyframe = false;
+                        session.refused_packets = 0;
+                        match session.drain_one_decoder_frame(shared, stream) {
+                            Ok(_) => {}
+                            Err(e) => {
+                                set_error(shared, e);
+                                return PhaseStep::Return;
+                            }
+                        }
+                    }
+                    // A damaged packet is dropped, as FFmpeg drops one it
+                    // cannot decode; need_keyframe stays until a packet is
+                    // accepted. Three in a row retire the video stream.
+                    Ok(Err(e)) => {
+                        session.refused_packets += 1;
+                        if session.refused_packets >= 3 {
+                            retire_video(shared, format!("video decoder refused 3 packets in a row: {e}"));
+                            return PhaseStep::Return;
+                        }
+                    }
+                    Err(_) => {
+                        set_error(shared, "video decoder send_packet panicked".into());
+                        return PhaseStep::Return;
+                    }
+                }
             }
+            PhaseStep::Continue(VideoPhase::Feeding(feeding))
+        }
+
+        VideoPhase::FlushPending(pending) => {
+            let draining = pending.flush(session.sw_decoder.as_mut(), session.fel_composer.as_mut());
+            PhaseStep::Continue(VideoPhase::Draining(draining))
+        }
+
+        VideoPhase::Draining(draining) => {
+            if session.retained_frame.is_some() {
+                match session.try_present_retained_frame(sink, shared, realtime, retired) {
+                    PresentOutcome::Admitted => {}
+                    PresentOutcome::NeedsPump => {
+                        return PhaseStep::Continue(VideoPhase::Draining(draining));
+                    }
+                    PresentOutcome::Aborted => return PhaseStep::Return,
+                }
+            }
+            if session.pending_format_change.is_some() {
+                return PhaseStep::Continue(VideoPhase::Draining(draining));
+            }
+            if session.sw_decoder.is_some() && session.retained_frame.is_none() {
+                match session.drain_one_decoder_frame(shared, stream) {
+                    Ok(true) => PhaseStep::Continue(VideoPhase::Draining(draining)),
+                    Ok(false) => {
+                        shared.video_caught_up(session.seek_generation);
+                        PhaseStep::Continue(VideoPhase::SinkFinish(draining.into_sink_finish()))
+                    }
+                    Err(e) => {
+                        set_error(shared, e);
+                        PhaseStep::Return
+                    }
+                }
+            } else if session.retained_frame.is_none() {
+                shared.video_caught_up(session.seek_generation);
+                PhaseStep::Continue(VideoPhase::SinkFinish(draining.into_sink_finish()))
+            } else {
+                PhaseStep::Continue(VideoPhase::Draining(draining))
+            }
+        }
+
+        VideoPhase::SinkFinish(finish) => {
+            if session.retained_frame.is_some() {
+                match session.try_present_retained_frame(sink, shared, realtime, retired) {
+                    PresentOutcome::Admitted => {}
+                    PresentOutcome::NeedsPump => {
+                        return PhaseStep::Continue(VideoPhase::SinkFinish(finish));
+                    }
+                    PresentOutcome::Aborted => return PhaseStep::Return,
+                }
+                if session.retained_frame.is_some() {
+                    return PhaseStep::Continue(VideoPhase::SinkFinish(finish));
+                }
+            }
+            match sink.poll_transition(&session.request) {
+                Poll::Ready(Err(e)) => {
+                    set_error(shared, format!("video sink error during finish: {e}"));
+                    return PhaseStep::Return;
+                }
+                _ => {}
+            }
+            if let Err(e) = session.sync_playing(sink, shared) {
+                match VideoSession::map_control_error(shared, "sync_video_sink fatal", e) {
+                    PresentOutcome::Aborted => return PhaseStep::Return,
+                    PresentOutcome::NeedsPump => {
+                        return PhaseStep::Continue(VideoPhase::SinkFinish(finish));
+                    }
+                    PresentOutcome::Admitted => {}
+                }
+            }
+            match finish.poll_finish(sink, session.producer) {
+                FinishPoll::Ready(tail) => PhaseStep::Continue(VideoPhase::PresentationTail(tail)),
+                FinishPoll::Err(e) => {
+                    set_error(shared, format!("video sink poll_finish failed: {e}"));
+                    PhaseStep::Return
+                }
+                FinishPoll::Pending(finish) => {
+                    if !session.first_picture_reported
+                        && session.control.active_now() >= session.effective_deadline()
+                    {
+                        set_error(shared, "platform video decoder stalled while draining".into());
+                        return PhaseStep::Return;
+                    }
+                    shared.video_wait_retry();
+                    PhaseStep::Continue(VideoPhase::SinkFinish(finish))
+                }
+            }
+        }
+
+        VideoPhase::PresentationTail(tail) => {
+            // Pending finish must consume readiness so playback may start.
+            if session.presenting_for == Some(session.seek_generation)
+                && session.last_end > session.presenting
+                && !session.first_picture_reported
+            {
+                session.observe_readiness(shared);
+                if !session.first_picture_reported {
+                    if session.control.active_now() >= session.effective_deadline() {
+                        if session.rescue_silent_platform_decoder(shared, stream) {
+                            return PhaseStep::Continue(VideoPhase::feeding());
+                        }
+                        set_error(
+                            shared,
+                            "platform video decoder produced no presentable picture before the seek deadline"
+                                .into(),
+                        );
+                        return PhaseStep::Return;
+                    }
+                    shared.video_wait_retry();
+                    return PhaseStep::Continue(VideoPhase::PresentationTail(tail));
+                }
+            }
+
+            if !session.first_picture_reported {
+                // Empty-video EOF: retire without error when nothing was presentable.
+                return PhaseStep::Break;
+            }
+
+            if realtime {
+                if let Err(e) = session.sync_playing(sink, shared) {
+                    match VideoSession::map_control_error(shared, "sync_video_sink failed", e) {
+                        PresentOutcome::Aborted => return PhaseStep::Return,
+                        PresentOutcome::NeedsPump => {
+                            return PhaseStep::Continue(VideoPhase::PresentationTail(tail));
+                        }
+                        PresentOutcome::Admitted => {}
+                    }
+                }
+                match shared.preroll_video(
+                    session.last_end,
+                    session.sink_running,
+                    Some(Duration::ZERO),
+                    session.seek_generation,
+                    retired,
+                ) {
+                    Preroll::Resync => return PhaseStep::Continue(VideoPhase::PresentationTail(tail)),
+                    Preroll::Go | Preroll::Abort => return PhaseStep::Break,
+                }
+            }
+            PhaseStep::Break
         }
     }
 }
