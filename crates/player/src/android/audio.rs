@@ -1255,9 +1255,6 @@ impl AudioSink for AndroidAudioSink {
                 if drained > state.tracker.held_frames {
                     state.tracker.held_frames = drained.min(state.tracker.written as f64);
                 }
-                if drained > state.tracker.confirmed_frames {
-                    state.tracker.confirmed_frames = drained.min(state.tracker.written as f64);
-                }
             }
         }
         state.tracker.on_pause();
