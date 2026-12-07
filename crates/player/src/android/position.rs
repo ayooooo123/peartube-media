@@ -40,6 +40,11 @@ pub(super) struct ClockTracker {
     pub playing: bool,
     pub was_paused: bool,
     pub held_frames: f64,
+    /// Strictly hardware-confirmed presented frames (from raw
+    /// `timestamp.frame_position` or `frames_read()`), never advanced by
+    /// wall-clock extrapolation (`write_anchor`, `resume_anchor`, or
+    /// elapsed-time prediction).
+    pub confirmed_frames: f64,
     pub started_ns: i64,
     pub resume_read_frames: f64,
     pub last_read_frames: f64,
@@ -59,6 +64,7 @@ impl ClockTracker {
             playing: false,
             was_paused: false,
             held_frames: 0.0,
+            confirmed_frames: 0.0,
             started_ns: 0,
             resume_read_frames: 0.0,
             last_read_frames: 0.0,
@@ -113,6 +119,11 @@ impl ClockTracker {
     ) -> (f64, Option<(f64, i64)>, Option<FallbackKind>) {
         if !self.playing || self.base.is_none() {
             return (self.held_frames, None, None);
+        }
+        if let Some((ts_frame, _)) = timestamp.filter(|&(_, ns)| ns >= self.started_ns) {
+            self.confirmed_frames = ts_frame.clamp(self.confirmed_frames, self.written as f64);
+        } else {
+            self.confirmed_frames = read_frames.clamp(self.confirmed_frames, self.written as f64);
         }
         let observed = observe(
             self.held_frames,
@@ -199,6 +210,13 @@ impl ClockTracker {
         }
         self.held_frames = observed.0;
         (observed.0, None, None)
+    }
+
+    /// Hardware-confirmed presented media time without wall-clock extrapolation.
+    /// Returns `None` before any frames have been written to the stream.
+    pub fn confirmed_presented(&self) -> Option<Duration> {
+        let base = self.base?;
+        Some(base + Duration::from_secs_f64(self.confirmed_frames / f64::from(self.rate.max(1))))
     }
 
     pub fn monotonic_ns_at(

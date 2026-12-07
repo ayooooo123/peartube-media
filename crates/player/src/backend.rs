@@ -298,6 +298,17 @@ pub trait AudioSink: Send {
     /// The output's clock: the media time of the sample being heard. The
     /// playback's master clock while audio plays.
     fn clock(&self) -> Arc<dyn Clock>;
+    /// Confirmed presentation watermark: the latest media time the output
+    /// hardware has actually confirmed presenting, without wall-clock
+    /// extrapolation. Used to prune in-flight compressed packets safely on
+    /// passthrough fallback so a stalled sink whose sync clock extrapolated
+    /// ahead never drops unplayed audio.
+    ///
+    /// Defaults to `None` (conservative: never assumes unconfirmed packets
+    /// were presented unless the sink reports confirmed hardware progress).
+    fn confirmed_presentation(&mut self) -> Option<Duration> {
+        None
+    }
     /// Returns `Some(at)` when the platform output flushed or failed and lost
     /// already-queued audio (for example an Apple audio route auto-flush or
     /// renderer failure), so the engine can re-feed starting from `at`.

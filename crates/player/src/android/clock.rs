@@ -86,6 +86,15 @@ impl AudioClockState {
         }
         (frames, anchor)
     }
+
+    /// Returns the hardware-confirmed presented media time without wall-clock
+    /// extrapolation, observing the active stream first while playing.
+    pub fn confirmed_presented(&mut self) -> Option<Duration> {
+        if self.tracker.playing {
+            self.observe();
+        }
+        self.tracker.confirmed_presented()
+    }
 }
 
 #[derive(Clone)]

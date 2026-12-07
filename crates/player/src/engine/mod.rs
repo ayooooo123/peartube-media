@@ -2375,17 +2375,18 @@ fn run_audio_thread(
         }
         AudioOutputMode::BitPerfectPcm | AudioOutputMode::Stereo => false,
     };
-    let (mut pending, mut pending_eof, mut seen_seek) = if try_passthrough {
+    let (mut pending, mut pending_eof, mut seen_seek, present_from) = if try_passthrough {
         match play_compressed(&stream, sink, &lane, &demux_cv, &shared, realtime, &retired, start_at) {
             Passthrough::Played => return,
             Passthrough::Declined {
                 pending,
                 at_eof,
                 seek_gen,
-            } => (pending, at_eof, seek_gen),
+                present_from,
+            } => (pending, at_eof, seek_gen, present_from),
         }
     } else {
-        (VecDeque::new(), false, shared.seek_gen.load(Ordering::SeqCst))
+        (VecDeque::new(), false, shared.seek_gen.load(Ordering::SeqCst), None)
     };
     let decoder_delay = audio_trim::take_decoder_delay(&mut decoder_params);
     let mut decoder = match make_decoder(&shared.ctx, &decoder_params) {
@@ -2416,7 +2417,10 @@ fn run_audio_thread(
         written: Written::default(),
         seen_seek_target: 0,
         primed: None,
-        start_at,
+        start_at: match (start_at, present_from) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        },
     };
     // The output may come from the previous track: none of that plays on.
     sink.flush();
@@ -2492,15 +2496,15 @@ fn run_audio_thread(
         let applied = out.written.running;
         let woken = || quit() || Some(shared.running()) != applied;
         let report = |dry| shared.pipe_starved(Pipe::Audio, dry);
-        let popped = if let Some(replayed) = preseek_replay.pop_front() {
-            Pop::Packet(replayed)
+        let (popped, from_pending) = if let Some(replayed) = preseek_replay.pop_front() {
+            (Pop::Packet(replayed), false)
         } else if let Some(packet) = pending.pop_front() {
-            Pop::Packet(packet)
+            (Pop::Packet(packet), true)
         } else if pending_eof {
             pending_eof = false;
-            Pop::Eof
+            (Pop::Eof, false)
         } else {
-            lane.pop(seen_seek, &demux_cv, woken, &mut starved, report)
+            (lane.pop(seen_seek, &demux_cv, woken, &mut starved, report), false)
         };
         let QueuedPacket { packet, metadata } = match popped {
             Pop::Packet(p) => p,
@@ -2592,6 +2596,7 @@ fn run_audio_thread(
         // seek target so pre-seek audio fast-forwards in microseconds while still decoding
         // bit-exact lossless samples from the last Major Sync before `target`.
         if is_mlp_family
+            && !from_pending
             && preseek_replay.is_empty()
             && (out.start_at.is_some() || out.seen_seek_target != seen_seek)
         {
@@ -2701,29 +2706,101 @@ enum Passthrough {
     /// The output plays PCM: decode `pending` packets in order, and if `at_eof`
     /// is set, synthesize EOF after draining `pending` because `play_compressed`
     /// already consumed the lane's single EOF sentinel for `seek_gen`.
+    /// When `present_from` is `Some(at)`, leading packets in `pending` before `at`
+    /// are decode-only preroll (such as a TrueHD/MLP Major Sync group) whose
+    /// already-presented samples before `at` are trimmed during PCM presentation.
     Declined {
         pending: VecDeque<QueuedPacket>,
         at_eof: bool,
         seek_gen: u64,
+        present_from: Option<Duration>,
     },
 }
 
 struct InFlightPacket {
     packet: QueuedPacket,
+    /// Presentation start time (`at`) of this compressed packet.
+    start: Duration,
     /// Presentation end time (`at + span`) of this compressed packet.
     end: Duration,
 }
 
-/// Bounds unplayed compressed packet retention when a sink clock never advances.
-/// Covers a full 6-slot Dolby MAT ring (~144 TrueHD AUs) plus hardware DMA tail.
+/// Bounds unplayed compressed packet retention when a sink reports no confirmed
+/// presentation progress. Covers a full 6-slot Dolby MAT ring (~144 TrueHD AUs)
+/// plus hardware DMA tail.
 const MAX_IN_FLIGHT_PACKETS: usize = 256;
+/// Bounds retained TrueHD/MLP decode-only preroll packets since the latest Major Sync.
+const MAX_MLP_PREROLL_PACKETS: usize = 256;
 
-fn prune_heard_in_flight(in_flight: &mut VecDeque<InFlightPacket>, sink: &dyn AudioSink) {
-    if let Some(heard) = sink.clock().now() {
-        while in_flight.front().is_some_and(|p| p.end <= heard) {
-            in_flight.pop_front();
+#[inline]
+fn is_mlp_major_sync(data: &[u8]) -> bool {
+    data.len() >= 8
+        && (u32::from_be_bytes([data[4], data[5], data[6], data[7]]) & 0xffff_fffe) == 0xf872_6fba
+}
+
+fn record_mlp_preroll(mlp_preroll: &mut Vec<InFlightPacket>, pruned: InFlightPacket) {
+    if is_mlp_major_sync(&pruned.packet.packet.data) {
+        mlp_preroll.clear();
+        mlp_preroll.push(pruned);
+    } else if !mlp_preroll.is_empty() && mlp_preroll.len() < MAX_MLP_PREROLL_PACKETS {
+        mlp_preroll.push(pruned);
+    }
+}
+
+/// Prunes in-flight packets strictly against the sink's hardware-confirmed
+/// presentation watermark (never wall-clock extrapolation) so a stalled sink
+/// cannot drop unplayed audio. For TrueHD/MLP, retains pruned packets since the
+/// latest Major Sync as decode-only preroll for dependent minor-sync tail frames.
+fn prune_confirmed_in_flight(
+    in_flight: &mut VecDeque<InFlightPacket>,
+    mlp_preroll: &mut Vec<InFlightPacket>,
+    is_mlp_family: bool,
+    sink: &mut dyn AudioSink,
+) {
+    let Some(confirmed) = sink.confirmed_presentation() else {
+        return;
+    };
+    while in_flight.front().is_some_and(|p| p.end <= confirmed) {
+        let Some(pruned) = in_flight.pop_front() else {
+            break;
+        };
+        if is_mlp_family {
+            record_mlp_preroll(mlp_preroll, pruned);
         }
     }
+}
+
+fn build_fallback_pending(
+    in_flight: VecDeque<InFlightPacket>,
+    mlp_preroll: Vec<InFlightPacket>,
+    triggering: Option<(QueuedPacket, Duration)>,
+    is_mlp_family: bool,
+) -> (VecDeque<QueuedPacket>, Option<Duration>) {
+    let first_unplayed_start = in_flight
+        .front()
+        .map(|p| p.start)
+        .or_else(|| triggering.as_ref().map(|&(_, start)| start));
+    let first_unplayed_is_major_sync = in_flight
+        .front()
+        .map(|p| is_mlp_major_sync(&p.packet.packet.data))
+        .or_else(|| triggering.as_ref().map(|(q, _)| is_mlp_major_sync(&q.packet.data)))
+        .unwrap_or(true);
+
+    let mut pending = VecDeque::new();
+    let mut present_from = None;
+    if is_mlp_family && !first_unplayed_is_major_sync && !mlp_preroll.is_empty() {
+        let last_preroll_end = mlp_preroll.last().map(|p| p.end);
+        present_from = match (first_unplayed_start, last_preroll_end) {
+            (Some(start), Some(end)) => Some(start.max(end)),
+            (a, b) => a.or(b),
+        };
+        pending.extend(mlp_preroll.into_iter().map(|p| p.packet));
+    }
+    pending.extend(in_flight.into_iter().map(|p| p.packet));
+    if let Some((q, _)) = triggering {
+        pending.push_back(q);
+    }
+    (pending, present_from)
 }
 
 /// Plays `stream` compressed through `sink`, packet by packet, with the
@@ -2747,7 +2824,9 @@ fn play_compressed(
     let mut seen_seek_target = 0;
     let mut starved = false;
     let mut opened = false;
+    let is_mlp_family = matches!(stream.params.codec_id.as_str(), "truehd" | "mlp");
     let mut in_flight: VecDeque<InFlightPacket> = VecDeque::new();
+    let mut mlp_preroll: Vec<InFlightPacket> = Vec::new();
     sink.flush();
     'packets: while !quit() {
         if !realtime {
@@ -2766,6 +2845,7 @@ fn play_compressed(
         if gen_now != seen_seek {
             seen_seek = gen_now;
             in_flight.clear();
+            mlp_preroll.clear();
             sink.flush();
             written.running = None;
             written.end = None;
@@ -2787,24 +2867,37 @@ fn play_compressed(
                     match sink.drain() {
                         Ok(true) => break,
                         Err(SinkError::Fallback(_)) => {
-                            prune_heard_in_flight(&mut in_flight, sink);
+                            prune_confirmed_in_flight(
+                                &mut in_flight,
+                                &mut mlp_preroll,
+                                is_mlp_family,
+                                sink,
+                            );
                             written.reopen(shared);
                             if in_flight.is_empty() {
-                                // Every packet was already heard before EOF drain fell back:
+                                // Every packet was confirmed presented before EOF drain fell back:
                                 // finish cleanly without replaying already-heard audio to PCM.
                                 if shared.seek_gen.load(Ordering::SeqCst) != seen_seek {
                                     return Passthrough::Declined {
                                         pending: VecDeque::new(),
                                         at_eof: false,
                                         seek_gen: seen_seek,
+                                        present_from: None,
                                     };
                                 }
                                 return Passthrough::Played;
                             }
+                            let (pending, present_from) = build_fallback_pending(
+                                in_flight,
+                                mlp_preroll,
+                                None,
+                                is_mlp_family,
+                            );
                             return Passthrough::Declined {
-                                pending: in_flight.into_iter().map(|p| p.packet).collect(),
+                                pending,
                                 at_eof: true,
                                 seek_gen: seen_seek,
+                                present_from,
                             };
                         }
                         Err(_) => {
@@ -2866,6 +2959,7 @@ fn play_compressed(
                         pending,
                         at_eof: false,
                         seek_gen: seen_seek,
+                        present_from: None,
                     };
                 }
             }
@@ -2924,10 +3018,23 @@ fn play_compressed(
                         shared.pipe_primed(Pipe::Audio, seen_seek);
                     }
                     if in_flight.len() >= MAX_IN_FLIGHT_PACKETS {
-                        in_flight.pop_front();
+                        if let Some(dropped) = in_flight.pop_front() {
+                            if is_mlp_family {
+                                record_mlp_preroll(&mut mlp_preroll, dropped);
+                            }
+                        }
                     }
-                    in_flight.push_back(InFlightPacket { packet: queued, end });
-                    prune_heard_in_flight(&mut in_flight, sink);
+                    in_flight.push_back(InFlightPacket {
+                        packet: queued,
+                        start: at,
+                        end,
+                    });
+                    prune_confirmed_in_flight(
+                        &mut in_flight,
+                        &mut mlp_preroll,
+                        is_mlp_family,
+                        sink,
+                    );
                     break;
                 }
                 Ok(false) => {
@@ -2949,20 +3056,28 @@ fn play_compressed(
                 }
                 Err(SinkError::Fallback(_)) => {
                     // Passthrough route declined or lost: preserve any still-unplayed
-                    // sink-buffered packets (in realtime mode) plus the triggering packet
-                    // so software PCM decoding resumes without dropping buffered tail audio.
-                    prune_heard_in_flight(&mut in_flight, sink);
-                    let mut pending: VecDeque<QueuedPacket> = if realtime {
-                        in_flight.into_iter().map(|p| p.packet).collect()
-                    } else {
-                        VecDeque::with_capacity(1)
-                    };
-                    pending.push_back(queued);
+                    // sink-buffered packets (in realtime mode), TrueHD/MLP Major Sync
+                    // preroll if needed, plus the triggering packet so software PCM
+                    // decoding resumes cleanly without dropping buffered tail audio.
+                    prune_confirmed_in_flight(
+                        &mut in_flight,
+                        &mut mlp_preroll,
+                        is_mlp_family,
+                        sink,
+                    );
+                    let unplayed = if realtime { in_flight } else { VecDeque::new() };
+                    let (pending, present_from) = build_fallback_pending(
+                        unplayed,
+                        mlp_preroll,
+                        Some((queued, at)),
+                        is_mlp_family,
+                    );
                     written.reopen(shared);
                     return Passthrough::Declined {
                         pending,
                         at_eof: false,
                         seek_gen: seen_seek,
+                        present_from,
                     };
                 }
                 Err(_) => {
@@ -2972,6 +3087,7 @@ fn play_compressed(
                         pending: VecDeque::new(),
                         at_eof: false,
                         seek_gen: seen_seek,
+                        present_from: None,
                     };
                 }
             }
@@ -6291,20 +6407,19 @@ mod passthrough_fallback_tests {
         );
     }
 
-    /// Clock that reports a fixed compressed heard position (e.g. 0 ms when nothing
-    /// has played, 32 ms after packet 1 played, or 100 ms after all packets played)
-    /// while compressed passthrough is active, then switches to a live FreeRunningClock
-    /// once PCM opens.
+    /// Clock that reports a configurable compressed sync clock position (which may
+    /// extrapolate ahead when the output stalls) while compressed passthrough is active,
+    /// then switches to a live FreeRunningClock once PCM opens.
     struct SwitchableClock {
         compressed_active: AtomicBool,
-        compressed_heard_ms: AtomicU64,
+        compressed_clock_ns: AtomicU64,
         live: FreeRunningClock,
     }
 
     impl Clock for SwitchableClock {
         fn now(&self) -> Option<Duration> {
             if self.compressed_active.load(Ordering::SeqCst) {
-                Some(Duration::from_millis(self.compressed_heard_ms.load(Ordering::SeqCst)))
+                Some(Duration::from_nanos(self.compressed_clock_ns.load(Ordering::SeqCst)))
             } else {
                 self.live.now()
             }
@@ -6320,9 +6435,13 @@ mod passthrough_fallback_tests {
 
     struct EofDrainFallbackSink {
         clock: Arc<SwitchableClock>,
+        /// Separate hardware-confirmed presentation watermark (may lag behind the
+        /// extrapolated `clock.now()` when the output stalls).
+        compressed_confirmed_ns: Option<u64>,
         compressed_drain_calls: usize,
         pcm_opens: usize,
         pcm_tags: Vec<i16>,
+        pcm_frames: usize,
     }
 
     impl AudioSink for EofDrainFallbackSink {
@@ -6350,7 +6469,9 @@ mod passthrough_fallback_tests {
                 self.pcm_tags
                     .push(i16::from_le_bytes([pcm.data[0], pcm.data[1]]));
             }
-            Ok(pcm.frames())
+            let frames = pcm.frames();
+            self.pcm_frames += frames;
+            Ok(frames)
         }
         fn open_compressed_with_mode(
             &mut self,
@@ -6380,11 +6501,14 @@ mod passthrough_fallback_tests {
         fn clock(&self) -> Arc<dyn Clock> {
             Arc::clone(&self.clock) as Arc<dyn Clock>
         }
+        fn confirmed_presentation(&mut self) -> Option<Duration> {
+            self.compressed_confirmed_ns.map(Duration::from_nanos)
+        }
     }
 
     #[test]
     fn passthrough_fallback_on_eof_drain_preserves_multi_packet_unplayed_tail_without_wedging() {
-        // Case A: 3 packets buffered before EOF (none heard yet: heard = 0 ms).
+        // Case A: 3 packets buffered before EOF (none confirmed yet: confirmed = 0 ms).
         // All 3 packets must decode to PCM in order before clean synthesized EOF exit.
         let (stream, shared) = make_eac3_stream_and_shared();
         let lane = Lane::new();
@@ -6398,12 +6522,14 @@ mod passthrough_fallback_tests {
         let mut sink = EofDrainFallbackSink {
             clock: Arc::new(SwitchableClock {
                 compressed_active: AtomicBool::new(true),
-                compressed_heard_ms: AtomicU64::new(0),
+                compressed_clock_ns: AtomicU64::new(0),
                 live: FreeRunningClock::new(),
             }),
+            compressed_confirmed_ns: Some(0),
             compressed_drain_calls: 0,
             pcm_opens: 0,
             pcm_tags: Vec::new(),
+            pcm_frames: 0,
         };
         let retired = Arc::new(AtomicBool::new(false));
         let started = Instant::now();
@@ -6420,7 +6546,7 @@ mod passthrough_fallback_tests {
             "multi-packet EOF fallback must finish promptly via PCM without wedging on the emptied lane"
         );
 
-        // Case B: packet 10 (0..32 ms) already played (heard = 32 ms), while packets 20 (32..64 ms)
+        // Case B: packet 10 (0..32 ms) confirmed presented (32 ms), while packets 20 (32..64 ms)
         // and 30 (64..96 ms) are still buffered/unplayed when EOF drain falls back.
         // Only [20, 30] must replay to PCM (packet 10 must not duplicate).
         let (stream, shared) = make_eac3_stream_and_shared();
@@ -6435,12 +6561,14 @@ mod passthrough_fallback_tests {
         let mut sink = EofDrainFallbackSink {
             clock: Arc::new(SwitchableClock {
                 compressed_active: AtomicBool::new(true),
-                compressed_heard_ms: AtomicU64::new(32),
+                compressed_clock_ns: AtomicU64::new(32_000_000),
                 live: FreeRunningClock::new(),
             }),
+            compressed_confirmed_ns: Some(32_000_000),
             compressed_drain_calls: 0,
             pcm_opens: 0,
             pcm_tags: Vec::new(),
+            pcm_frames: 0,
         };
         let retired = Arc::new(AtomicBool::new(false));
         let started = Instant::now();
@@ -6465,17 +6593,19 @@ mod passthrough_fallback_tests {
         lane.push(make_tagged_packet(20, 32));
         lane.push_eof();
 
-        // Compressed clock has already advanced past packet 20's end (64 ms -> heard = 100 ms)
+        // Hardware confirmed presentation has already advanced past packet 20's end (64 ms -> 100 ms)
         // when EOF drain triggers SinkError::Fallback.
         let mut sink = EofDrainFallbackSink {
             clock: Arc::new(SwitchableClock {
                 compressed_active: AtomicBool::new(true),
-                compressed_heard_ms: AtomicU64::new(100),
+                compressed_clock_ns: AtomicU64::new(100_000_000),
                 live: FreeRunningClock::new(),
             }),
+            compressed_confirmed_ns: Some(100_000_000),
             compressed_drain_calls: 0,
             pcm_opens: 0,
             pcm_tags: Vec::new(),
+            pcm_frames: 0,
         };
         let retired = Arc::new(AtomicBool::new(false));
         let started = Instant::now();
@@ -6496,6 +6626,267 @@ mod passthrough_fallback_tests {
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "already-heard EOF drain fallback must terminate cleanly without wedging"
+        );
+    }
+
+    #[test]
+    fn passthrough_fallback_stalled_output_extrapolated_clock_does_not_drop_unplayed_tail() {
+        let (stream, shared) = make_eac3_stream_and_shared();
+        let lane = Lane::new();
+        let demux_cv = Arc::new(Condvar::new());
+        let _consumer = Consumer::new(&lane, &demux_cv);
+        lane.push(make_tagged_packet(10, 0));
+        lane.push(make_tagged_packet(20, 32));
+        lane.push(make_tagged_packet(30, 64));
+        lane.push_eof();
+
+        // Simulate a stalled output whose extrapolated sync clock ran ahead to 150 ms
+        // (past all 3 packets' 96 ms end), while hardware-confirmed presentation stayed
+        // at 32 ms (only packet 10 confirmed; packets 20 and 30 were never presented).
+        let mut sink = EofDrainFallbackSink {
+            clock: Arc::new(SwitchableClock {
+                compressed_active: AtomicBool::new(true),
+                compressed_clock_ns: AtomicU64::new(150_000_000),
+                live: FreeRunningClock::new(),
+            }),
+            compressed_confirmed_ns: Some(32_000_000),
+            compressed_drain_calls: 0,
+            pcm_opens: 0,
+            pcm_tags: Vec::new(),
+            pcm_frames: 0,
+        };
+        let retired = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        run_audio_thread(stream, &mut sink, lane, demux_cv, shared, true, retired, None);
+
+        assert_eq!(sink.compressed_drain_calls, 1);
+        assert!(sink.pcm_opens >= 1);
+        assert_eq!(
+            sink.pcm_tags,
+            vec![20, 30],
+            "extrapolated sync clock must never prune unconfirmed packets 20 and 30 on a stalled output"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stalled-output fallback must finish cleanly via PCM without wedging"
+        );
+    }
+
+    #[test]
+    fn passthrough_fallback_truehd_retains_major_sync_preroll_for_dependent_minor_sync_tail() {
+        static FED_TAGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        FED_TAGS.lock().clear();
+
+        /// Stateful TrueHD test decoder mirroring real TrueHD/MLP dependency:
+        /// refuses minor-sync packets until a Major Sync (`0xF872_6FBA`) initializes
+        /// decoder state, records every packet fed in order, and emits 40 stereo S16
+        /// samples per AU stamped with the packet's tag.
+        struct StatefulTrueHdDecoder {
+            id: CodecId,
+            synced: bool,
+            pending: Option<AudioFrame>,
+        }
+
+        impl Decoder for StatefulTrueHdDecoder {
+            fn codec_id(&self) -> &CodecId {
+                &self.id
+            }
+
+            fn send_packet(&mut self, packet: &Packet) -> oxideav_core::Result<()> {
+                let d = &packet.data;
+                let is_major = d.len() >= 8
+                    && (u32::from_be_bytes([d[4], d[5], d[6], d[7]]) & 0xffff_fffe) == 0xf872_6fba;
+                if is_major {
+                    self.synced = true;
+                }
+                if !self.synced {
+                    return Err(oxideav_core::Error::InvalidData(
+                        "TrueHD minor-sync packet received without Major Sync".into(),
+                    ));
+                }
+                let tag = *d.get(8).unwrap_or(&0);
+                FED_TAGS.lock().push(tag);
+                let sample = i16::from(tag).to_le_bytes();
+                let mut pcm = Vec::with_capacity(40 * 4);
+                for _ in 0..40 {
+                    pcm.extend_from_slice(&[sample[0], sample[1], sample[0], sample[1]]);
+                }
+                self.pending = Some(AudioFrame {
+                    samples: 40,
+                    pts: packet.pts,
+                    data: vec![pcm],
+                });
+                Ok(())
+            }
+
+            fn receive_frame(&mut self) -> oxideav_core::Result<Frame> {
+                self.pending
+                    .take()
+                    .map(Frame::Audio)
+                    .ok_or(oxideav_core::Error::NeedMore)
+            }
+
+            fn output_audio_format(&self) -> Option<AudioFormat> {
+                Some(AudioFormat {
+                    sample_format: SampleFormat::S16,
+                    sample_rate: 48_000,
+                    channels: 2,
+                })
+            }
+
+            fn flush(&mut self) -> oxideav_core::Result<()> {
+                self.synced = false;
+                self.pending = None;
+                Ok(())
+            }
+        }
+
+        let mut ctx = RuntimeContext::new();
+        let id = CodecId::new("truehd");
+        ctx.codecs.register(
+            CodecInfo::new(id.clone())
+                .capabilities(CodecCapabilities::audio("test_truehd"))
+                .decoder(|_| {
+                    Ok(Box::new(StatefulTrueHdDecoder {
+                        id: CodecId::new("truehd"),
+                        synced: false,
+                        pending: None,
+                    }))
+                }),
+        );
+
+        let mut params = CodecParameters::audio(id);
+        params.sample_rate = Some(48_000);
+        params.channels = Some(2);
+        params.sample_format = Some(SampleFormat::S16);
+        let stream = StreamInfo {
+            index: 0,
+            time_base: TimeBase::new(1, 48_000),
+            duration: None,
+            start_time: None,
+            params,
+        };
+        let shared = Arc::new(SharedState {
+            state: Mutex::new(State {
+                playing: true,
+                buffering: false,
+                ..State::default()
+            }),
+            stopped: Arc::new(AtomicBool::new(false)),
+            failed: AtomicBool::new(false),
+            condvar: Condvar::new(),
+            on_event: Arc::new(|_| {}),
+            last_changed: Mutex::new(Instant::now() - Duration::from_secs(1)),
+            source: Mutex::new(None),
+            seek_gen: AtomicU64::new(0),
+            seek_target: Mutex::new(None),
+            active_seek: Mutex::new(None),
+            video_wake: AtomicBool::new(false),
+            background_audio: AtomicBool::new(false),
+            wanted_audio: Mutex::new(AudioChoice::Default),
+            wanted_video: Mutex::new(None),
+            wanted_subtitle: Mutex::new(None),
+            select_gen: AtomicU64::new(1),
+            beside_media: AtomicBool::new(false),
+            backend: crate::Headless::new(),
+            master: Arc::new(MasterClock::new()),
+            audio_sink: Mutex::new(None),
+            transport: Mutex::new(Transport::new()),
+            transport_cv: Condvar::new(),
+            running: AtomicBool::new(false),
+            lanes: Mutex::new(Vec::new()),
+            ctx: Arc::new(ctx),
+            soundfont: None,
+            audio_mode: AudioOutputMode::Auto,
+            frame_rate_mode: FrameRateMode::default(),
+            prefer_fel_12bit: false,
+            steep_dsd_filter: false,
+        });
+        shared.pipelines_started();
+
+        let make_truehd_pkt = |major: bool, tag: u8, pts_samples: i64| -> QueuedPacket {
+            let mut data = vec![0u8; 12];
+            if major {
+                data[4..8].copy_from_slice(&0xf872_6fbau32.to_be_bytes());
+            }
+            data[8] = tag;
+            QueuedPacket {
+                packet: Packet {
+                    stream_index: 0,
+                    data,
+                    pts: Some(pts_samples),
+                    dts: Some(pts_samples),
+                    duration: Some(40),
+                    time_base: TimeBase::new(1, 48_000),
+                    flags: Default::default(),
+                },
+                metadata: Default::default(),
+            }
+        };
+
+        let lane = Lane::new();
+        let demux_cv = Arc::new(Condvar::new());
+        let _consumer = Consumer::new(&lane, &demux_cv);
+        // Packet 0: Major Sync (0..40 samples), Packet 1: Minor Sync (40..80),
+        // Packet 2: Minor Sync (80..120), Packet 3: Minor Sync (120..160).
+        lane.push(make_truehd_pkt(true, 10, 0));
+        lane.push(make_truehd_pkt(false, 20, 40));
+        lane.push(make_truehd_pkt(false, 30, 80));
+        lane.push(make_truehd_pkt(false, 40, 120));
+        lane.push_eof();
+
+        // Confirm presentation at exactly 80 samples (1_666_667 ns) so BOTH the Major Sync
+        // (packet 0) and Minor Sync (packet 1) are pruned as already presented before EOF
+        // drain falls back, leaving dependent Minor Sync packets [30, 40] unplayed.
+        let confirmed_80_samples_ns = Duration::from_secs_f64(80.0 / 48_000.0).as_nanos() as u64;
+        let mut sink = EofDrainFallbackSink {
+            clock: Arc::new(SwitchableClock {
+                compressed_active: AtomicBool::new(true),
+                compressed_clock_ns: AtomicU64::new(confirmed_80_samples_ns),
+                live: FreeRunningClock::new(),
+            }),
+            compressed_confirmed_ns: Some(confirmed_80_samples_ns),
+            compressed_drain_calls: 0,
+            pcm_opens: 0,
+            pcm_tags: Vec::new(),
+            pcm_frames: 0,
+        };
+        let retired = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        run_audio_thread(
+            stream,
+            &mut sink,
+            lane,
+            demux_cv,
+            Arc::clone(&shared),
+            true,
+            retired,
+            None,
+        );
+
+        assert!(
+            !shared.failed.load(Ordering::SeqCst),
+            "fresh TrueHD decoder must not fail on dependent minor-sync tail"
+        );
+        assert_eq!(sink.compressed_drain_calls, 1);
+        assert!(sink.pcm_opens >= 1);
+        assert_eq!(
+            *FED_TAGS.lock(),
+            vec![10, 20, 30, 40],
+            "fresh TrueHD decoder must receive Major Sync group preroll [10, 20] before dependent tail [30, 40]"
+        );
+        assert_eq!(
+            sink.pcm_tags,
+            vec![30, 40],
+            "already-presented Major Sync preroll samples must be trimmed so only unplayed tail [30, 40] plays to PCM"
+        );
+        assert_eq!(
+            sink.pcm_frames, 80,
+            "exactly 80 unplayed samples (40 for tag 30 + 40 for tag 40) must reach PCM with zero duplicate output"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "TrueHD EOF fallback with Major Sync preroll must terminate promptly without wedging"
         );
     }
 }

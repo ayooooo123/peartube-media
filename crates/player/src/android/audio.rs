@@ -1255,6 +1255,9 @@ impl AudioSink for AndroidAudioSink {
                 if drained > state.tracker.held_frames {
                     state.tracker.held_frames = drained.min(state.tracker.written as f64);
                 }
+                if drained > state.tracker.confirmed_frames {
+                    state.tracker.confirmed_frames = drained.min(state.tracker.written as f64);
+                }
             }
         }
         state.tracker.on_pause();
@@ -1293,6 +1296,10 @@ impl AudioSink for AndroidAudioSink {
     }
 
     fn clock(&self) -> Arc<dyn Clock> { Arc::new(self.clock.clone()) }
+
+    fn confirmed_presentation(&mut self) -> Option<Duration> {
+        self.clock.inner.lock().confirmed_presented()
+    }
 
     fn output_channels(&self) -> Option<u16> {
         (self.output_channels > 0).then_some(self.output_channels)

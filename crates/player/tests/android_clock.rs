@@ -153,4 +153,47 @@ mod tests {
             "drained audio buffer must not extrapolate future video targets"
         );
     }
+
+    #[test]
+    fn confirmed_presentation_does_not_advance_on_extrapolation_when_stalled() {
+        use std::time::Duration;
+        let mut tracker = super::position::ClockTracker::new();
+        tracker.rate = 48_000;
+        tracker.base = Some(Duration::ZERO);
+        tracker.written = 48_000; // 1.0 s written
+        tracker.on_play(1_000_000_000, 0.0);
+
+        // 1) write_anchor extrapolation advances held_frames when frames_read stays at 0,
+        //    but confirmed_frames must stay strictly at 0.
+        tracker.write_anchor = Some((24_000.0, 1_000_000_000));
+        let (extrap, _, _) = tracker.observe_at(1_500_000_000, None, 0.0);
+        assert_eq!(extrap, 48_000.0, "sync clock extrapolates to written");
+        assert_eq!(tracker.confirmed_frames, 0.0, "write_anchor must never advance confirmed_frames");
+        assert_eq!(tracker.confirmed_presented(), Some(Duration::ZERO));
+
+        // 2) Hardware confirms 4,800 frames (100 ms) via frames_read, then stalls while
+        //    read_anchor extrapolates 300 ms ahead: confirmed_presented stays at 100 ms.
+        tracker.write_anchor = None;
+        let _ = tracker.observe_at(1_600_000_000, None, 4_800.0);
+        assert_eq!(tracker.confirmed_frames, 4_800.0);
+        assert_eq!(tracker.confirmed_presented(), Some(Duration::from_millis(100)));
+
+        let (stalled_extrap, _, _) = tracker.observe_at(1_900_000_000, None, 4_800.0);
+        assert!(stalled_extrap > 4_800.0, "read_anchor extrapolates sync clock while stalled");
+        assert_eq!(
+            tracker.confirmed_presented(),
+            Some(Duration::from_millis(100)),
+            "confirmed_presented must stay at hardware-confirmed 100 ms during stall"
+        );
+
+        // 3) Hardware timestamp reports 9,600 frames (200 ms) at t=2.0 s, then stalls until t=2.5 s:
+        //    sync clock extrapolates to 700 ms, while confirmed_presented stays at 200 ms.
+        let (ts_extrap, _, _) = tracker.observe_at(2_500_000_000, Some((9_600.0, 2_000_000_000)), 9_600.0);
+        assert!(ts_extrap >= 33_600.0, "timestamp wall-clock extrapolation advances sync clock");
+        assert_eq!(
+            tracker.confirmed_frames, 9_600.0,
+            "confirmed_frames must use raw timestamp.frame_position without wall-clock extrapolation"
+        );
+        assert_eq!(tracker.confirmed_presented(), Some(Duration::from_millis(200)));
+    }
 }
