@@ -23,16 +23,25 @@
 
 mod alac;
 mod getbits;
+#[cfg(feature = "legacy")]
 mod mace;
+#[cfg(feature = "legacy")]
 mod qdm2;
+#[cfg(feature = "legacy")]
 mod qdmc;
+#[cfg(feature = "legacy")]
 mod tx;
+#[cfg(feature = "legacy")]
 mod vlc;
 
 use oxideav_core::{CodecCapabilities, CodecId, CodecInfo, CodecRegistry, CodecTag, RuntimeContext};
 
 /// The codec ids this crate decodes.
+#[cfg(feature = "legacy")]
 pub const CODEC_IDS: [&str; 5] = ["alac", "qdm2", "qdmc", "mace3", "mace6"];
+/// The codec ids this crate decodes (`alac` only when `legacy` is disabled).
+#[cfg(not(feature = "legacy"))]
+pub const CODEC_IDS: [&str; 1] = ["alac"];
 
 fn audio_info(id: &str, caps: CodecCapabilities) -> CodecInfo {
     CodecInfo::new(CodecId::new(id))
@@ -50,26 +59,29 @@ pub fn register_codecs(reg: &mut CodecRegistry) {
         .decoder(alac::make_decoder)
         .tags([CodecTag::fourcc(b"alac"), CodecTag::matroska("A_ALAC")]),
     );
-    reg.register(
-        audio_info("qdm2", CodecCapabilities::audio("qdm2_sw").with_lossy(true).with_max_channels(2))
-            .decoder(qdm2::make_decoder)
-            .tags([CodecTag::fourcc(b"QDM2")]),
-    );
-    reg.register(
-        audio_info("qdmc", CodecCapabilities::audio("qdmc_sw").with_lossy(true).with_max_channels(2))
-            .decoder(qdmc::make_decoder)
-            .tags([CodecTag::fourcc(b"QDMC")]),
-    );
-    reg.register(
-        audio_info("mace3", CodecCapabilities::audio("mace3_sw").with_lossy(true).with_max_channels(2))
-            .decoder(mace::make_decoder)
-            .tags([CodecTag::fourcc(b"MAC3")]),
-    );
-    reg.register(
-        audio_info("mace6", CodecCapabilities::audio("mace6_sw").with_lossy(true).with_max_channels(2))
-            .decoder(mace::make_decoder)
-            .tags([CodecTag::fourcc(b"MAC6")]),
-    );
+    #[cfg(feature = "legacy")]
+    {
+        reg.register(
+            audio_info("qdm2", CodecCapabilities::audio("qdm2_sw").with_lossy(true).with_max_channels(2))
+                .decoder(qdm2::make_decoder)
+                .tags([CodecTag::fourcc(b"QDM2")]),
+        );
+        reg.register(
+            audio_info("qdmc", CodecCapabilities::audio("qdmc_sw").with_lossy(true).with_max_channels(2))
+                .decoder(qdmc::make_decoder)
+                .tags([CodecTag::fourcc(b"QDMC")]),
+        );
+        reg.register(
+            audio_info("mace3", CodecCapabilities::audio("mace3_sw").with_lossy(true).with_max_channels(2))
+                .decoder(mace::make_decoder)
+                .tags([CodecTag::fourcc(b"MAC3")]),
+        );
+        reg.register(
+            audio_info("mace6", CodecCapabilities::audio("mace6_sw").with_lossy(true).with_max_channels(2))
+                .decoder(mace::make_decoder)
+                .tags([CodecTag::fourcc(b"MAC6")]),
+        );
+    }
 }
 
 /// Unified registration entry point.

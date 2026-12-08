@@ -1,3 +1,4 @@
+#![cfg(feature = "full")]
 //! Full-output HEVC references through the unchanged production registry.
 //! Standard inputs: corpus/perf-inputs.sh from the performance audit; no caps.
 

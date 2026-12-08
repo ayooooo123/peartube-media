@@ -427,6 +427,12 @@ pub trait VideoSink: Send {
     fn platform_decoder(&self) -> &'static str {
         "platform decoder"
     }
+    /// Requests that subsequent `VideoTarget::Compressed` transitions prefer
+    /// the platform's software decoder (e.g. `c2.android.*.decoder`). Returns
+    /// `true` when supported by this sink, `false` otherwise.
+    fn prefer_software_decoder(&mut self, _prefer: bool) -> bool {
+        false
+    }
     /// Continues to expose producer-tagged failures after configuration, even
     /// after the last input. Pending is not unsupported or a fallback request.
     /// A retired result requires cleanup and owner exit/reaping, not a stop flag.

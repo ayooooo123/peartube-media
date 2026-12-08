@@ -3671,7 +3671,7 @@ mod video_eof {
     pub(super) enum FinishPoll {
         Pending(SinkFinish),
         Ready(PresentationTail),
-        Err(VideoError),
+        Err(SinkFinish, VideoError),
     }
 
     impl Feeding {
@@ -3714,7 +3714,7 @@ mod video_eof {
         ) -> FinishPoll {
             match sink.poll_finish(producer) {
                 Poll::Ready(Ok(())) => FinishPoll::Ready(PresentationTail(())),
-                Poll::Ready(Err(e)) => FinishPoll::Err(e),
+                Poll::Ready(Err(e)) => FinishPoll::Err(self, e),
                 Poll::Pending => FinishPoll::Pending(self),
             }
         }
@@ -3792,6 +3792,9 @@ struct VideoSession {
     /// A platform decoder that never showed a picture already got its one
     /// software rescue; a second silent deadline is a real failure.
     software_rescue_used: bool,
+    /// A platform hardware decoder that failed or stalled already got its one
+    /// retry via the platform software decoder (`c2.android.*`).
+    platform_sw_rescue_used: bool,
     /// Packets the software decoder refused in a row (damaged input).
     refused_packets: u32,
     /// Tracks the first 12 output frame timestamps to populate `video_fps` when neither container
@@ -3874,6 +3877,7 @@ impl VideoSession {
             pending_format_change: None,
             phase: VideoPhase::feeding(),
             software_rescue_used: false,
+            platform_sw_rescue_used: false,
             refused_packets: 0,
             fps_probe: None,
             fps_resolved: shared.state.lock().video_fps.is_some(),
@@ -4024,6 +4028,50 @@ impl VideoSession {
         self.deadline = self.control.active_now() + READY_TIMEOUT;
     }
 
+    /// Retries `VideoTarget::Compressed` once with `prefer_software_decoder(true)`
+    /// (e.g. `c2.android.*.decoder`) before falling back to Rust software decode.
+    fn try_platform_software_fallback(
+        &mut self,
+        sink: &mut dyn VideoSink,
+        shared: &SharedState,
+    ) -> bool {
+        if !self.target_compressed || self.platform_sw_rescue_used {
+            return false;
+        }
+        if !sink.prefer_software_decoder(true) {
+            return false;
+        }
+        self.platform_sw_rescue_used = true;
+        self.renew_after_decoder_switch();
+        self.new_producer_for_platform_software_fallback(shared);
+        true
+    }
+
+    fn new_producer_for_platform_software_fallback(&mut self, shared: &SharedState) {
+        self.target_compressed = true;
+        self.sw_decoder = None;
+        self.producer = next_producer_id();
+        self.control.set_active_producer(self.producer);
+        self.output_watch.reset();
+        self.need_keyframe = true;
+        self.mode = None;
+        let (obs, ready) = self.make_ready_callback();
+        self.first_picture_observed = obs;
+        let _ = self.start_recovery_episode();
+        self.first_picture_reported = false;
+        self.sink_running = None;
+        self.retained_frame = None;
+        self.refused_packets = 0;
+        self.phase = VideoPhase::feeding();
+        shared.pipe_pending(Pipe::Video, self.seek_generation);
+        let target = VideoTarget::Compressed {
+            params: Arc::clone(&self.params),
+            ready,
+            present_from: self.presenting,
+        };
+        self.rebuild_request(target, self.effective_deadline());
+    }
+
     /// A platform decoder that accepted the stream and then showed nothing is
     /// a device fault, not a reason to end the film: measured on LineageOS
     /// Android TV (Pi 4), MediaCodec configured H.264, delivered no picture,
@@ -4031,8 +4079,19 @@ impl VideoSession {
     /// the `ndk` crate panicked. The software decoder played the same clip to
     /// the end with zero dropped frames. Returns true when the rescue was
     /// armed and the caller should continue; one rescue per session.
-    fn rescue_silent_platform_decoder(&mut self, shared: &SharedState, stream: &StreamInfo) -> bool {
-        if !self.target_compressed || self.software_rescue_used || self.mode.is_none() {
+    fn rescue_silent_platform_decoder(
+        &mut self,
+        sink: &mut dyn VideoSink,
+        shared: &SharedState,
+        stream: &StreamInfo,
+    ) -> bool {
+        if !self.target_compressed || self.mode.is_none() {
+            return false;
+        }
+        if self.try_platform_software_fallback(sink, shared) {
+            return true;
+        }
+        if self.software_rescue_used {
             return false;
         }
         self.software_rescue_used = true;
@@ -4046,6 +4105,53 @@ impl VideoSession {
             Err(e) => {
                 video_decoder_failed(shared, e);
                 true
+            }
+        }
+    }
+
+    /// Arms a fallback decoder during `SinkFinish` (after `Pop::Eof`) by issuing
+    /// an internal recovery seek back to `self.presenting` so the demuxer re-feeds
+    /// packets rather than jumping directly to `VideoPhase::feeding()` at EOF.
+    ///
+    /// Returns `Some(true)` if a fallback was armed, `Some(false)` if no fallback
+    /// is applicable, or `None` if Rust `make_decoder` failed (`video_decoder_failed`
+    /// already handled retirement/error and the caller should return).
+    fn arm_eof_fallback(
+        &mut self,
+        sink: &mut dyn VideoSink,
+        shared: &SharedState,
+        stream: &StreamInfo,
+    ) -> Option<bool> {
+        if !self.target_compressed || self.first_picture_reported {
+            return Some(false);
+        }
+        if self.try_platform_software_fallback(sink, shared) {
+            let _ = shared.request_recovery_seek(
+                self.presenting,
+                self.effective_deadline(),
+                self.seek_generation,
+            );
+            return Some(true);
+        }
+        if self.software_rescue_used {
+            return Some(false);
+        }
+        self.software_rescue_used = true;
+        match make_decoder(&shared.ctx, &stream.params) {
+            Ok(d) => {
+                self.sw_decoder = Some(d);
+                self.target_compressed = false;
+                self.renew_after_decoder_switch();
+                let _ = shared.request_recovery_seek(
+                    self.presenting,
+                    self.effective_deadline(),
+                    self.seek_generation,
+                );
+                Some(true)
+            }
+            Err(e) => {
+                video_decoder_failed(shared, e);
+                None
             }
         }
     }
@@ -4830,8 +4936,29 @@ fn run_video_thread(
                 }
                 true
             }
-            Poll::Ready(Err(VideoError::Unsupported))
-            | Poll::Ready(Err(VideoError::Sink(SinkError::Fallback(_)))) => {
+            Poll::Ready(Err(VideoError::Sink(SinkError::Fallback(_)))) => {
+                if session.try_platform_software_fallback(&mut *sink, &shared) {
+                    continue;
+                }
+                if session.target_compressed {
+                    match make_decoder(&shared.ctx, &stream.params) {
+                        Ok(d) => {
+                            session.sw_decoder = Some(d);
+                            session.renew_after_decoder_switch();
+                            session.new_producer_for_software_fallback(&shared);
+                            continue;
+                        }
+                        Err(e) => {
+                            video_decoder_failed(&shared, e);
+                            return;
+                        }
+                    }
+                } else {
+                    set_error(&shared, "video frame sink unsupported".into());
+                    return;
+                }
+            }
+            Poll::Ready(Err(VideoError::Unsupported)) => {
                 if session.target_compressed {
                     match make_decoder(&shared.ctx, &stream.params) {
                         Ok(d) => {
@@ -4865,7 +4992,10 @@ fn run_video_thread(
         if (session.mode.is_none() || !session.first_picture_reported)
             && session.control.active_now() >= session.effective_deadline()
         {
-            if session.rescue_silent_platform_decoder(&shared, &stream) {
+            if session.rescue_silent_platform_decoder(&mut *sink, &shared, &stream) {
+                if shared.state.lock().video.is_none() || shared.failed.load(Ordering::SeqCst) {
+                    return;
+                }
                 continue;
             }
             set_error(
@@ -5088,7 +5218,10 @@ fn step_video_phase(
 
                 let waiting = !session.first_picture_reported;
                 if waiting && session.control.active_now() >= session.effective_deadline() {
-                    if session.rescue_silent_platform_decoder(shared, stream) {
+                    if session.rescue_silent_platform_decoder(sink, shared, stream) {
+                        if shared.state.lock().video.is_none() || shared.failed.load(Ordering::SeqCst) {
+                            return PhaseStep::Return;
+                        }
                         return PhaseStep::Continue(VideoPhase::feeding());
                     }
                     set_error(
@@ -5157,8 +5290,29 @@ fn step_video_phase(
                         shared.video_wait_retry();
                         return PhaseStep::Continue(VideoPhase::Feeding(feeding));
                     }
-                    Err(VideoError::Unsupported)
-                    | Err(VideoError::Sink(SinkError::Fallback(_))) => {
+                    Err(VideoError::Sink(SinkError::Fallback(_))) => {
+                        // Retain owned input through software handoff; never clone.
+                        if let Some(pkt) = pkt_opt {
+                            session.retained_packet =
+                                Some(QueuedPacket { packet: pkt, metadata });
+                        }
+                        if session.try_platform_software_fallback(sink, shared) {
+                            return PhaseStep::Continue(VideoPhase::feeding());
+                        }
+                        match make_decoder(&shared.ctx, &stream.params) {
+                            Ok(d) => {
+                                session.sw_decoder = Some(d);
+                                session.renew_after_decoder_switch();
+                                session.new_producer_for_software_fallback(shared);
+                                return PhaseStep::Continue(VideoPhase::feeding());
+                            }
+                            Err(e) => {
+                                video_decoder_failed(shared, e);
+                                return PhaseStep::Return;
+                            }
+                        }
+                    }
+                    Err(VideoError::Unsupported) => {
                         // Retain owned input through software handoff; never clone.
                         if let Some(pkt) = pkt_opt {
                             session.retained_packet =
@@ -5293,6 +5447,16 @@ fn step_video_phase(
                 }
             }
             match sink.poll_transition(&session.request) {
+                Poll::Ready(Err(VideoError::Sink(SinkError::Fallback(e)))) => {
+                    match session.arm_eof_fallback(sink, shared, stream) {
+                        Some(true) => return PhaseStep::Continue(VideoPhase::SinkFinish(finish)),
+                        Some(false) => {
+                            set_error(shared, format!("video sink error during finish: {e}"));
+                            return PhaseStep::Return;
+                        }
+                        None => return PhaseStep::Return,
+                    }
+                }
                 Poll::Ready(Err(e)) => {
                     set_error(shared, format!("video sink error during finish: {e}"));
                     return PhaseStep::Return;
@@ -5310,7 +5474,17 @@ fn step_video_phase(
             }
             match finish.poll_finish(sink, session.producer) {
                 FinishPoll::Ready(tail) => PhaseStep::Continue(VideoPhase::PresentationTail(tail)),
-                FinishPoll::Err(e) => {
+                FinishPoll::Err(finish, VideoError::Sink(SinkError::Fallback(e))) => {
+                    match session.arm_eof_fallback(sink, shared, stream) {
+                        Some(true) => PhaseStep::Continue(VideoPhase::SinkFinish(finish)),
+                        Some(false) => {
+                            set_error(shared, format!("video sink poll_finish failed: {e}"));
+                            PhaseStep::Return
+                        }
+                        None => PhaseStep::Return,
+                    }
+                }
+                FinishPoll::Err(_, e) => {
                     set_error(shared, format!("video sink poll_finish failed: {e}"));
                     PhaseStep::Return
                 }
@@ -5318,6 +5492,19 @@ fn step_video_phase(
                     if !session.first_picture_reported
                         && session.control.active_now() >= session.effective_deadline()
                     {
+                        if session.rescue_silent_platform_decoder(sink, shared, stream) {
+                            if shared.state.lock().video.is_none()
+                                || shared.failed.load(Ordering::SeqCst)
+                            {
+                                return PhaseStep::Return;
+                            }
+                            let _ = shared.request_recovery_seek(
+                                session.presenting,
+                                session.effective_deadline(),
+                                session.seek_generation,
+                            );
+                            return PhaseStep::Continue(VideoPhase::SinkFinish(finish));
+                        }
                         set_error(shared, "platform video decoder stalled while draining".into());
                         return PhaseStep::Return;
                     }
@@ -5336,8 +5523,18 @@ fn step_video_phase(
                 session.observe_readiness(shared);
                 if !session.first_picture_reported {
                     if session.control.active_now() >= session.effective_deadline() {
-                        if session.rescue_silent_platform_decoder(shared, stream) {
-                            return PhaseStep::Continue(VideoPhase::feeding());
+                        if session.rescue_silent_platform_decoder(sink, shared, stream) {
+                            if shared.state.lock().video.is_none()
+                                || shared.failed.load(Ordering::SeqCst)
+                            {
+                                return PhaseStep::Return;
+                            }
+                            let _ = shared.request_recovery_seek(
+                                session.presenting,
+                                session.effective_deadline(),
+                                session.seek_generation,
+                            );
+                            return PhaseStep::Continue(VideoPhase::PresentationTail(tail));
                         }
                         set_error(
                             shared,
@@ -7297,5 +7494,625 @@ mod passthrough_fallback_tests {
             "mid-AU confirmation at sample 100 of an 80..120 AU must trim 80..99 and emit strictly 100..159"
         );
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod platform_sw_fallback_tests {
+    use super::*;
+    use crate::backend::{
+        ProducerId, SinkError, VideoError, VideoMode, VideoOutput, VideoRequest, VideoSink,
+        VideoTarget,
+    };
+    use oxideav_core::{
+        CodecCapabilities, CodecId, CodecInfo, CodecParameters, Decoder, Frame, Packet,
+        PixelFormat, StreamInfo, TimeBase, VideoFrame, VideoPlane,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct DummySwVideoDecoder {
+        id: CodecId,
+        pending: Option<VideoFrame>,
+    }
+
+    impl Decoder for DummySwVideoDecoder {
+        fn codec_id(&self) -> &CodecId {
+            &self.id
+        }
+
+        fn send_packet(&mut self, packet: &Packet) -> oxideav_core::Result<()> {
+            self.pending = Some(VideoFrame {
+                pts: packet.pts,
+                planes: vec![
+                    VideoPlane { stride: 2, data: vec![0; 4] },
+                    VideoPlane { stride: 1, data: vec![0; 1] },
+                    VideoPlane { stride: 1, data: vec![0; 1] },
+                ],
+            });
+            Ok(())
+        }
+
+        fn receive_frame(&mut self) -> oxideav_core::Result<Frame> {
+            self.pending
+                .take()
+                .map(Frame::Video)
+                .ok_or(oxideav_core::Error::NeedMore)
+        }
+
+        fn output_video_dimensions(&self) -> Option<(u32, u32)> {
+            Some((2, 2))
+        }
+
+        fn output_pixel_format(&self) -> Option<PixelFormat> {
+            Some(PixelFormat::Yuv420P)
+        }
+
+        fn flush(&mut self) -> oxideav_core::Result<()> {
+            self.pending = None;
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum FailurePoint {
+        TransitionFallback,
+        TransitionUnsupported,
+        PushFallback,
+        PushUnsupported,
+        SilentTimeout,
+    }
+
+    struct MockPlatformSink {
+        supports_prefer_sw: bool,
+        prefer_sw: bool,
+        prefer_sw_calls: Arc<AtomicUsize>,
+        compressed_transitions: Arc<Mutex<Vec<(ProducerId, u64, bool)>>>,
+        frames_transitions: Arc<Mutex<Vec<ProducerId>>>,
+        pushed_packets: Arc<AtomicUsize>,
+        pushed_frames: Arc<AtomicUsize>,
+        hw_behavior: FailurePoint,
+        sw_also_fails: bool,
+        ready_cb: Option<PictureReady>,
+        active_producer: Option<ProducerId>,
+    }
+
+    impl MockPlatformSink {
+        fn new(hw_behavior: FailurePoint, sw_also_fails: bool) -> Self {
+            Self {
+                supports_prefer_sw: true,
+                prefer_sw: false,
+                prefer_sw_calls: Arc::new(AtomicUsize::new(0)),
+                compressed_transitions: Arc::new(Mutex::new(Vec::new())),
+                frames_transitions: Arc::new(Mutex::new(Vec::new())),
+                pushed_packets: Arc::new(AtomicUsize::new(0)),
+                pushed_frames: Arc::new(AtomicUsize::new(0)),
+                hw_behavior,
+                sw_also_fails,
+                ready_cb: None,
+                active_producer: None,
+            }
+        }
+    }
+
+    impl VideoSink for MockPlatformSink {
+        fn output(&self) -> VideoOutput {
+            VideoOutput {
+                revision: 1,
+                available: true,
+            }
+        }
+
+        fn platform_decoder(&self) -> &'static str {
+            if self.prefer_sw {
+                "MediaCodec (c2.android)"
+            } else {
+                "MediaCodec (HW)"
+            }
+        }
+
+        fn prefer_software_decoder(&mut self, prefer: bool) -> bool {
+            if !self.supports_prefer_sw {
+                return false;
+            }
+            self.prefer_sw_calls.fetch_add(1, Ordering::SeqCst);
+            self.prefer_sw = prefer;
+            true
+        }
+
+        fn poll_transition(
+            &mut self,
+            request: &VideoRequest,
+        ) -> Poll<Result<VideoMode, VideoError>> {
+            match &request.target {
+                VideoTarget::Compressed { ready, .. } => {
+                    self.active_producer = Some(request.producer);
+                    self.ready_cb = Some(ready.clone());
+                    {
+                        let mut list = self.compressed_transitions.lock();
+                        if list.last().is_none_or(|(p, _, _)| *p != request.producer) {
+                            list.push((request.producer, request.seek_generation, self.prefer_sw));
+                        }
+                    }
+                    if !self.prefer_sw {
+                        match self.hw_behavior {
+                            FailurePoint::TransitionFallback => {
+                                return Poll::Ready(Err(VideoError::Sink(SinkError::Fallback(
+                                    "hw configure failed".into(),
+                                ))));
+                            }
+                            FailurePoint::TransitionUnsupported => {
+                                return Poll::Ready(Err(VideoError::Unsupported));
+                            }
+                            _ => {}
+                        }
+                    } else if self.sw_also_fails {
+                        return Poll::Ready(Err(VideoError::Sink(SinkError::Fallback(
+                            "platform sw configure failed".into(),
+                        ))));
+                    }
+                    Poll::Ready(Ok(VideoMode::Compressed))
+                }
+                VideoTarget::Frames { ready, .. } => {
+                    self.active_producer = Some(request.producer);
+                    self.ready_cb = Some(ready.clone());
+                    let mut list = self.frames_transitions.lock();
+                    if list.last().is_none_or(|p| *p != request.producer) {
+                        list.push(request.producer);
+                    }
+                    Poll::Ready(Ok(VideoMode::Frames))
+                }
+                VideoTarget::Retired => Poll::Ready(Ok(VideoMode::Retired)),
+            }
+        }
+
+        fn push_packet(
+            &mut self,
+            producer: ProducerId,
+            packet: &mut Option<Packet>,
+            pts: Duration,
+            _random_access: bool,
+        ) -> Result<(), VideoError> {
+            if self.active_producer != Some(producer) {
+                return Err(VideoError::Superseded);
+            }
+            if !self.prefer_sw {
+                match self.hw_behavior {
+                    FailurePoint::PushFallback => {
+                        return Err(VideoError::Sink(SinkError::Fallback(
+                            "hw enqueue failed".into(),
+                        )));
+                    }
+                    FailurePoint::PushUnsupported => {
+                        return Err(VideoError::Unsupported);
+                    }
+                    FailurePoint::SilentTimeout => {
+                        // Accept packet silently without ever calling ready.
+                        let _ = packet.take();
+                        self.pushed_packets.fetch_add(1, Ordering::SeqCst);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            } else if self.sw_also_fails {
+                return Err(VideoError::Sink(SinkError::Fallback(
+                    "platform sw enqueue failed".into(),
+                )));
+            }
+            let _ = packet.take();
+            self.pushed_packets.fetch_add(1, Ordering::SeqCst);
+            if let Some(ready) = &self.ready_cb {
+                ready.ready(pts);
+            }
+            Ok(())
+        }
+
+        fn push_frame(
+            &mut self,
+            producer: ProducerId,
+            frame: &mut Option<VideoFrame>,
+            pts: Duration,
+        ) -> Result<(), VideoError> {
+            if self.active_producer != Some(producer) {
+                return Err(VideoError::Superseded);
+            }
+            let _ = frame.take();
+            self.pushed_frames.fetch_add(1, Ordering::SeqCst);
+            if let Some(ready) = &self.ready_cb {
+                ready.ready(pts);
+            }
+            Ok(())
+        }
+
+        fn present_from(&mut self, _: ProducerId, _: Duration) -> Result<(), VideoError> {
+            Ok(())
+        }
+
+        fn set_playing(&mut self, _: ProducerId, _: bool) -> Result<(), VideoError> {
+            Ok(())
+        }
+
+        fn frame_lead(&self) -> Duration {
+            Duration::ZERO
+        }
+
+        fn poll_finish(&mut self, producer: ProducerId) -> Poll<Result<(), VideoError>> {
+            if self.active_producer == Some(producer) {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Ready(Err(VideoError::Superseded))
+            }
+        }
+    }
+
+    thread_local! {
+        static RUST_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn reset_rust_opens() {
+        RUST_OPENS.with(|c| c.set(0));
+    }
+
+    fn rust_opens() -> usize {
+        RUST_OPENS.with(|c| c.get())
+    }
+
+    fn open_dummy_sw_decoder(_: &CodecParameters) -> oxideav_core::Result<Box<dyn Decoder>> {
+        RUST_OPENS.with(|c| c.set(c.get() + 1));
+        Ok(Box::new(DummySwVideoDecoder {
+            id: CodecId::new("h265"),
+            pending: None,
+        }))
+    }
+
+    fn make_video_stream_and_shared(with_rust_decoder: bool) -> (StreamInfo, Arc<SharedState>) {
+        reset_rust_opens();
+        let mut ctx = RuntimeContext::new();
+        let id = CodecId::new("h265");
+        if with_rust_decoder {
+            ctx.codecs.register(
+                CodecInfo::new(id.clone())
+                    .capabilities(CodecCapabilities::video("test_h265"))
+                    .decoder(open_dummy_sw_decoder),
+            );
+        }
+        let mut params = CodecParameters::video(id);
+        params.width = Some(2);
+        params.height = Some(2);
+        params.pixel_format = Some(PixelFormat::Yuv420P);
+        let stream = StreamInfo {
+            index: 0,
+            time_base: TimeBase::new(1, 1_000),
+            duration: None,
+            start_time: None,
+            params,
+        };
+        let shared = smoothness_tests::test_shared();
+        let shared = Arc::new(SharedState {
+            state: Mutex::new(State {
+                playing: true,
+                buffering: false,
+                video: Some(0),
+                ..State::default()
+            }),
+            stopped: Arc::clone(&shared.stopped),
+            failed: AtomicBool::new(false),
+            condvar: Condvar::new(),
+            on_event: Arc::new(|_| {}),
+            last_changed: Mutex::new(Instant::now() - Duration::from_secs(1)),
+            source: Mutex::new(None),
+            seek_gen: AtomicU64::new(0),
+            seek_target: Mutex::new(None),
+            active_seek: Mutex::new(None),
+            video_wake: AtomicBool::new(false),
+            background_audio: AtomicBool::new(false),
+            wanted_audio: Mutex::new(AudioChoice::Default),
+            wanted_video: Mutex::new(None),
+            wanted_subtitle: Mutex::new(None),
+            select_gen: AtomicU64::new(1),
+            beside_media: AtomicBool::new(false),
+            backend: crate::Headless::new(),
+            master: Arc::new(MasterClock::new()),
+            audio_sink: Mutex::new(None),
+            transport: Mutex::new(Transport::new()),
+            transport_cv: Condvar::new(),
+            running: AtomicBool::new(false),
+            lanes: Mutex::new(Vec::new()),
+            ctx: Arc::new(ctx),
+            soundfont: None,
+            audio_mode: AudioOutputMode::Auto,
+            frame_rate_mode: FrameRateMode::default(),
+            prefer_fel_12bit: false,
+            steep_dsd_filter: false,
+        });
+        shared.pipelines_started();
+        (stream, shared)
+    }
+
+    fn make_keyframe_packet(pts_ms: i64) -> QueuedPacket {
+        let mut pkt = Packet::new(0, TimeBase::new(1, 1_000), vec![0x01, 0x02, 0x03]);
+        pkt.pts = Some(pts_ms);
+        pkt.dts = Some(pts_ms);
+        pkt.duration = Some(33);
+        pkt.flags.keyframe = true;
+        QueuedPacket {
+            packet: pkt,
+            metadata: PacketMetadata::default(),
+        }
+    }
+
+    #[test]
+    fn fallback_retries_compressed_with_prefer_software_before_rust_decoder() {
+        for hw_behavior in [FailurePoint::TransitionFallback, FailurePoint::PushFallback] {
+            let (stream, shared) = make_video_stream_and_shared(true);
+            let lane = Lane::new();
+            let demux_cv = Arc::new(Condvar::new());
+            let _consumer = Consumer::new(&lane, &demux_cv);
+            lane.push(make_keyframe_packet(0));
+            lane.push_eof();
+
+            let sink = MockPlatformSink::new(hw_behavior, false);
+            let prefer_sw_calls = Arc::clone(&sink.prefer_sw_calls);
+            let compressed = Arc::clone(&sink.compressed_transitions);
+            let frames = Arc::clone(&sink.frames_transitions);
+            let pushed_packets = Arc::clone(&sink.pushed_packets);
+
+            let retired = Arc::new(AtomicBool::new(false));
+            run_video_thread(stream, Box::new(sink), lane, demux_cv, Arc::clone(&shared), false, retired);
+
+            assert!(!shared.failed.load(Ordering::SeqCst));
+            assert_eq!(prefer_sw_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(rust_opens(), 0, "must not open Rust SW decoder when c2.android.* succeeds");
+            assert_eq!(frames.lock().len(), 0);
+            assert_eq!(pushed_packets.load(Ordering::SeqCst), 1, "retained packet must reach platform SW decoder");
+            let list = compressed.lock();
+            assert_eq!(list.len(), 2, "must try HW then platform SW compressed transition");
+            assert!(!list[0].2);
+            assert!(list[1].2);
+            assert_ne!(list[0].0, list[1].0);
+            assert_eq!(list[0].1, list[1].1);
+        }
+    }
+
+    #[test]
+    fn fallback_proceeds_to_rust_or_clean_retire_when_both_hw_and_platform_sw_fail() {
+        // Case 1: Rust decoder present (e.g. H.264 / MPEG-4) -> falls back to Rust Frames.
+        let (stream, shared) = make_video_stream_and_shared(true);
+        let lane = Lane::new();
+        let demux_cv = Arc::new(Condvar::new());
+        let _consumer = Consumer::new(&lane, &demux_cv);
+        lane.push(make_keyframe_packet(0));
+        lane.push_eof();
+
+        let sink = MockPlatformSink::new(FailurePoint::TransitionFallback, true);
+        let prefer_sw_calls = Arc::clone(&sink.prefer_sw_calls);
+        let compressed = Arc::clone(&sink.compressed_transitions);
+        let frames = Arc::clone(&sink.frames_transitions);
+        let pushed_frames = Arc::clone(&sink.pushed_frames);
+
+        let retired = Arc::new(AtomicBool::new(false));
+        run_video_thread(stream, Box::new(sink), lane, demux_cv, Arc::clone(&shared), false, retired);
+
+        assert!(!shared.failed.load(Ordering::SeqCst));
+        assert_eq!(prefer_sw_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(compressed.lock().len(), 2);
+        assert_eq!(rust_opens(), 1);
+        assert_eq!(frames.lock().len(), 1);
+        assert_eq!(pushed_frames.load(Ordering::SeqCst), 1);
+
+        // Case 2: Rust decoder pruned (e.g. Android HEVC/AV1) -> clean retire_video without fatal crash.
+        let (stream_pruned, shared_pruned) = make_video_stream_and_shared(false);
+        let lane2 = Lane::new();
+        let demux_cv2 = Arc::new(Condvar::new());
+        let _consumer2 = Consumer::new(&lane2, &demux_cv2);
+        lane2.push(make_keyframe_packet(0));
+        lane2.push_eof();
+
+        let sink2 = MockPlatformSink::new(FailurePoint::PushFallback, true);
+        let prefer_sw_calls2 = Arc::clone(&sink2.prefer_sw_calls);
+        let compressed2 = Arc::clone(&sink2.compressed_transitions);
+
+        let retired2 = Arc::new(AtomicBool::new(false));
+        run_video_thread(
+            stream_pruned,
+            Box::new(sink2),
+            lane2,
+            demux_cv2,
+            Arc::clone(&shared_pruned),
+            false,
+            retired2,
+        );
+
+        assert!(!shared_pruned.failed.load(Ordering::SeqCst));
+        assert_eq!(prefer_sw_calls2.load(Ordering::SeqCst), 1);
+        assert_eq!(compressed2.lock().len(), 2);
+        let st = shared_pruned.state.lock();
+        assert!(st.video.is_none(), "pruned video stream must retire cleanly");
+        assert!(st.error.as_deref().is_some_and(|e| e.contains("no video decoder found")));
+    }
+
+    #[test]
+    fn unsupported_skips_platform_software_fallback_and_uses_rust_decoder() {
+        for hw_behavior in [FailurePoint::TransitionUnsupported, FailurePoint::PushUnsupported] {
+            let (stream, shared) = make_video_stream_and_shared(true);
+            let lane = Lane::new();
+            let demux_cv = Arc::new(Condvar::new());
+            let _consumer = Consumer::new(&lane, &demux_cv);
+            lane.push(make_keyframe_packet(0));
+            lane.push_eof();
+
+            let sink = MockPlatformSink::new(hw_behavior, false);
+            let prefer_sw_calls = Arc::clone(&sink.prefer_sw_calls);
+            let compressed = Arc::clone(&sink.compressed_transitions);
+            let frames = Arc::clone(&sink.frames_transitions);
+            let pushed_frames = Arc::clone(&sink.pushed_frames);
+
+            let retired = Arc::new(AtomicBool::new(false));
+            run_video_thread(stream, Box::new(sink), lane, demux_cv, Arc::clone(&shared), false, retired);
+
+            assert!(!shared.failed.load(Ordering::SeqCst));
+            assert_eq!(prefer_sw_calls.load(Ordering::SeqCst), 0, "Unsupported must skip prefer_software_decoder");
+            assert_eq!(compressed.lock().len(), 1);
+            assert_eq!(rust_opens(), 1);
+            assert_eq!(frames.lock().len(), 1);
+            assert_eq!(pushed_frames.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn silent_deadline_rescue_tries_platform_software_before_rust_decoder() {
+        let (stream, shared) = make_video_stream_and_shared(true);
+        // Arm an already-expired recovery deadline for generation 0 so HW times out immediately.
+        *shared.active_seek.lock() = Some(Seek {
+            generation: 0,
+            target: 0.0,
+            show_from: 0.0,
+            origin: SeekOrigin::InternalRecovery {
+                deadline: Instant::now() - Duration::from_millis(20),
+            },
+        });
+
+        let lane = Lane::new();
+        let demux_cv = Arc::new(Condvar::new());
+        let _consumer = Consumer::new(&lane, &demux_cv);
+        lane.push(make_keyframe_packet(0));
+        lane.push(make_keyframe_packet(33));
+        lane.push_eof();
+
+        let sink = MockPlatformSink::new(FailurePoint::SilentTimeout, false);
+        let prefer_sw_calls = Arc::clone(&sink.prefer_sw_calls);
+        let compressed = Arc::clone(&sink.compressed_transitions);
+        let frames = Arc::clone(&sink.frames_transitions);
+
+        let retired = Arc::new(AtomicBool::new(false));
+        run_video_thread(stream, Box::new(sink), lane, demux_cv, Arc::clone(&shared), false, retired);
+
+        assert!(!shared.failed.load(Ordering::SeqCst));
+        assert_eq!(prefer_sw_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(rust_opens(), 0, "silent HW rescue must try platform SW before Rust decoder");
+        assert_eq!(frames.lock().len(), 0);
+        let list = compressed.lock();
+        assert_eq!(list.len(), 2);
+        assert!(!list[0].2);
+        assert!(list[1].2);
+
+        // Also verify a second silent rescue on the same session falls back to Rust `make_decoder`.
+        let (stream2, shared2) = make_video_stream_and_shared(true);
+        let retired2 = Arc::new(AtomicBool::new(false));
+        let mut sink2 = MockPlatformSink::new(FailurePoint::SilentTimeout, false);
+        let mut session = VideoSession::new(
+            &stream2,
+            &shared2,
+            &retired2,
+            0,
+            1,
+            Instant::now() + READY_TIMEOUT,
+            true,
+        );
+        session.mode = Some(VideoMode::Compressed);
+        assert!(session.rescue_silent_platform_decoder(&mut sink2, &shared2, &stream2));
+        assert!(session.target_compressed);
+        assert!(session.platform_sw_rescue_used);
+        assert!(!session.software_rescue_used);
+        assert!(session.sw_decoder.is_none());
+        assert_eq!(rust_opens(), 0);
+
+        session.mode = Some(VideoMode::Compressed);
+        assert!(session.rescue_silent_platform_decoder(&mut sink2, &shared2, &stream2));
+        assert!(!session.target_compressed);
+        assert!(session.software_rescue_used);
+        assert!(session.sw_decoder.is_some());
+        assert_eq!(rust_opens(), 1);
+    }
+
+    #[test]
+    fn sink_finish_fallback_triggers_recovery_seek_instead_of_feeding_at_eof() {
+        struct EofFallbackSink {
+            prefer_sw: bool,
+            prefer_sw_calls: usize,
+        }
+        impl VideoSink for EofFallbackSink {
+            fn output(&self) -> VideoOutput {
+                VideoOutput { revision: 1, available: true }
+            }
+            fn prefer_software_decoder(&mut self, prefer: bool) -> bool {
+                self.prefer_sw_calls += 1;
+                self.prefer_sw = prefer;
+                true
+            }
+            fn poll_transition(&mut self, _: &VideoRequest) -> Poll<Result<VideoMode, VideoError>> {
+                Poll::Ready(Ok(VideoMode::Compressed))
+            }
+            fn push_packet(&mut self, _: ProducerId, _: &mut Option<Packet>, _: Duration, _: bool) -> Result<(), VideoError> {
+                Ok(())
+            }
+            fn push_frame(&mut self, _: ProducerId, _: &mut Option<VideoFrame>, _: Duration) -> Result<(), VideoError> {
+                Ok(())
+            }
+            fn present_from(&mut self, _: ProducerId, _: Duration) -> Result<(), VideoError> {
+                Ok(())
+            }
+            fn set_playing(&mut self, _: ProducerId, _: bool) -> Result<(), VideoError> {
+                Ok(())
+            }
+            fn frame_lead(&self) -> Duration {
+                Duration::ZERO
+            }
+            fn poll_finish(&mut self, _: ProducerId) -> Poll<Result<(), VideoError>> {
+                Poll::Ready(Err(VideoError::Sink(SinkError::Fallback("late EOF codec error".into()))))
+            }
+        }
+
+        let (stream, shared) = make_video_stream_and_shared(true);
+        let retired = Arc::new(AtomicBool::new(false));
+        let lane = Lane::new();
+        let demux_cv = Condvar::new();
+        let mut starved = false;
+
+        let mut sink = EofFallbackSink {
+            prefer_sw: false,
+            prefer_sw_calls: 0,
+        };
+        let mut session = VideoSession::new(
+            &stream,
+            &shared,
+            &retired,
+            0,
+            1,
+            Instant::now() + READY_TIMEOUT,
+            true,
+        );
+        session.mode = Some(VideoMode::Compressed);
+        session.presenting = Duration::from_secs(12);
+
+        let sink_finish = VideoPhase::feeding();
+        let VideoPhase::Feeding(f) = sink_finish else { unreachable!() };
+        let finish_phase = VideoPhase::SinkFinish(f.into_eof().flush(None, None).into_sink_finish());
+
+        let step = step_video_phase(
+            finish_phase,
+            &mut session,
+            &mut sink,
+            &lane,
+            &demux_cv,
+            &stream,
+            &shared,
+            false,
+            &retired,
+            &mut starved,
+        );
+
+        assert!(
+            matches!(step, PhaseStep::Continue(VideoPhase::SinkFinish(_))),
+            "SinkFinish fallback must keep SinkFinish until pump services the recovery seek (never jump to Feeding at EOF)"
+        );
+        assert_eq!(sink.prefer_sw_calls, 1);
+        assert!(sink.prefer_sw);
+        assert!(session.platform_sw_rescue_used);
+        assert!(session.target_compressed);
+        assert_eq!(rust_opens(), 0);
+        assert_eq!(shared.seek_gen.load(Ordering::SeqCst), 1);
+        let seek_target = shared.seek_target.lock().expect("recovery seek must be scheduled");
+        assert_eq!(seek_target.target, Duration::from_secs(12));
+        assert!(matches!(seek_target.origin, SeekOrigin::InternalRecovery { .. }));
     }
 }

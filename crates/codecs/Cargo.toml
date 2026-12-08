@@ -6,80 +6,158 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["full"]
+android = [
+    "dep:oxideav-h264",
+    "dep:oxideav-mpeg4video",
+    "dep:oxideav-mpeg12video",
+    "dep:codec-wmv",
+    "dep:oxideav-aac",
+    "dep:oxideav-opus",
+    "dep:oxideav-flac",
+    "dep:oxideav-vorbis",
+    "dep:oxideav-mp3",
+    "dep:codec-mp2",
+    "dep:oxideav-ac3",
+    "dep:codec-dca",
+    "dep:codec-mlp",
+    "dep:codec-apple-audio",
+    "dep:oxideav-g711",
+    "dep:codec-lpcm",
+    "dep:codec-midi",
+    "dep:oxideav-adpcm",
+    "dep:codec-ape",
+    "dep:codec-wavpack",
+    "dep:oxideav-mkv",
+    "dep:oxideav-mp4",
+    "dep:oxideav-mov",
+    "dep:oxideav-mpegts",
+    "dep:oxideav-flv",
+    "dep:oxideav-avi",
+    "dep:oxideav-ogg",
+    "dep:oxideav-basic",
+    "dep:oxideav-dvd",
+    "dep:demux-asf",
+    "dep:demux-misc",
+    "dep:oxideav-subtitle",
+    "dep:subs-text",
+    "dep:subs-cc",
+    "dep:subs-bitmap",
+]
+full = [
+    "android",
+    "codec-apple-audio/legacy",
+    "dep:codec-wma",
+    "dep:oxideav-av1",
+    "dep:oxideav-h265",
+    "dep:oxideav-vp9",
+    "dep:oxideav-vp8",
+    "dep:oxideav-mjpeg",
+    "dep:oxideav-cinepak",
+    "dep:oxideav-dirac",
+    "dep:oxideav-h261",
+    "dep:oxideav-h263",
+    "dep:oxideav-indeo",
+    "dep:oxideav-theora",
+    "dep:oxideav-vc2",
+    "dep:codec-rv",
+    "dep:codec-vp3",
+    "dep:codec-vp56",
+    "dep:codec-svq1",
+    "dep:codec-svq3",
+    "dep:codec-dv",
+    "dep:codec-ra",
+    "dep:codec-speech",
+    "dep:codec-atrac",
+    "dep:codec-speex",
+    "dep:codec-musepack",
+    "dep:codec-gsm",
+    "dep:codec-tta",
+    "dep:codec-shorten",
+    "dep:codec-tak",
+    "dep:codec-als",
+    "dep:codec-mp1",
+    "dep:codec-tracker",
+    "dep:oxideav-iff",
+    "dep:demux-rm",
+    "dep:demux-mxf",
+]
+
 [dependencies]
 # The player never encodes or muxes: OxideAV siblings' register functions
 # then leave their encoders and muxers unreferenced, and LTO drops them.
 oxideav-core = { workspace = true, features = ["decode-only"] }
 oxideav-pixfmt = { workspace = true, features = ["decode-only"] }
-oxideav-avi.workspace = true
-oxideav-basic.workspace = true
-oxideav-dvd.workspace = true
-oxideav-flv.workspace = true
-oxideav-iff.workspace = true
-oxideav-mkv.workspace = true
-oxideav-mov.workspace = true
-oxideav-mp4.workspace = true
-oxideav-mpegts.workspace = true
-oxideav-ogg.workspace = true
-oxideav-av1.workspace = true
-oxideav-cinepak.workspace = true
-oxideav-dirac.workspace = true
-oxideav-h261.workspace = true
-oxideav-h263.workspace = true
-oxideav-h264.workspace = true
-oxideav-h265.workspace = true
-oxideav-indeo.workspace = true
-oxideav-mjpeg.workspace = true
-oxideav-mpeg12video.workspace = true
-oxideav-mpeg4video.workspace = true
-oxideav-theora.workspace = true
-oxideav-vc2.workspace = true
-oxideav-vp8.workspace = true
-oxideav-vp9.workspace = true
-oxideav-aac.workspace = true
-oxideav-ac3.workspace = true
-oxideav-adpcm.workspace = true
-oxideav-flac.workspace = true
-oxideav-g711.workspace = true
-codec-midi = { path = "../codec-midi" }
-codec-mp2 = { path = "../codec-mp2" }
-oxideav-mp3.workspace = true
-oxideav-opus.workspace = true
-oxideav-vorbis.workspace = true
-oxideav-subtitle.workspace = true
-demux-asf = { path = "../demux-asf" }
-codec-mlp = { path = "../codec-mlp" }
-demux-misc = { path = "../demux-misc" }
-demux-rm = { path = "../demux-rm" }
-demux-mxf = { path = "../demux-mxf" }
-codec-dca = { path = "../codec-dca" }
-subs-text = { path = "../subs-text" }
-subs-cc = { path = "../subs-cc" }
-codec-ra = { path = "../codec-ra" }
-codec-rv = { path = "../codec-rv" }
-codec-vp3 = { path = "../codec-vp3" }
-codec-wmv = { path = "../codec-wmv" }
-codec-wma = { path = "../codec-wma" }
-subs-bitmap = { path = "../subs-bitmap" }
-codec-apple-audio = { path = "../codec-apple-audio" }
-codec-speech = { path = "../codec-speech" }
-codec-dv = { path = "../codec-dv" }
-codec-atrac = { path = "../codec-atrac" }
-codec-vp56 = { path = "../codec-vp56" }
-codec-speex = { path = "../codec-speex" }
-codec-svq1 = { path = "../codec-svq1" }
-codec-svq3 = { path = "../codec-svq3" }
-codec-ape = { path = "../codec-ape" }
-codec-wavpack = { path = "../codec-wavpack" }
-codec-musepack = { path = "../codec-musepack" }
-codec-lpcm = { path = "../codec-lpcm" }
-codec-gsm = { path = "../codec-gsm" }
-codec-tta = { path = "../codec-tta" }
-codec-shorten = { path = "../codec-shorten" }
-codec-tak = { path = "../codec-tak" }
-codec-als = { path = "../codec-als" }
-codec-mp1 = { path = "../codec-mp1" }
-codec-tracker = { path = "../codec-tracker" }
+oxideav-avi = { workspace = true, optional = true }
+oxideav-basic = { workspace = true, optional = true }
+oxideav-dvd = { workspace = true, optional = true }
+oxideav-flv = { workspace = true, optional = true }
+oxideav-iff = { workspace = true, optional = true }
+oxideav-mkv = { workspace = true, optional = true }
+oxideav-mov = { workspace = true, optional = true }
+oxideav-mp4 = { workspace = true, optional = true }
+oxideav-mpegts = { workspace = true, optional = true }
+oxideav-ogg = { workspace = true, optional = true }
+oxideav-av1 = { workspace = true, optional = true }
+oxideav-cinepak = { workspace = true, optional = true }
+oxideav-dirac = { workspace = true, optional = true }
+oxideav-h261 = { workspace = true, optional = true }
+oxideav-h263 = { workspace = true, optional = true }
+oxideav-h264 = { workspace = true, optional = true }
+oxideav-h265 = { workspace = true, optional = true }
+oxideav-indeo = { workspace = true, optional = true }
+oxideav-mjpeg = { workspace = true, optional = true }
+oxideav-mpeg12video = { workspace = true, optional = true }
+oxideav-mpeg4video = { workspace = true, optional = true }
+oxideav-theora = { workspace = true, optional = true }
+oxideav-vc2 = { workspace = true, optional = true }
+oxideav-vp8 = { workspace = true, optional = true }
+oxideav-vp9 = { workspace = true, optional = true }
+oxideav-aac = { workspace = true, optional = true }
+oxideav-ac3 = { workspace = true, optional = true }
+oxideav-adpcm = { workspace = true, optional = true }
+oxideav-flac = { workspace = true, optional = true }
+oxideav-g711 = { workspace = true, optional = true }
+codec-midi = { path = "../codec-midi", optional = true }
+codec-mp2 = { path = "../codec-mp2", optional = true }
+oxideav-mp3 = { workspace = true, optional = true }
+oxideav-opus = { workspace = true, optional = true }
+oxideav-vorbis = { workspace = true, optional = true }
+oxideav-subtitle = { workspace = true, optional = true }
+demux-asf = { path = "../demux-asf", optional = true }
+codec-mlp = { path = "../codec-mlp", optional = true }
+demux-misc = { path = "../demux-misc", optional = true }
+demux-rm = { path = "../demux-rm", optional = true }
+demux-mxf = { path = "../demux-mxf", optional = true }
+codec-dca = { path = "../codec-dca", optional = true }
+subs-text = { path = "../subs-text", optional = true }
+subs-cc = { path = "../subs-cc", optional = true }
+codec-ra = { path = "../codec-ra", optional = true }
+codec-rv = { path = "../codec-rv", optional = true }
+codec-vp3 = { path = "../codec-vp3", optional = true }
+codec-wmv = { path = "../codec-wmv", optional = true }
+codec-wma = { path = "../codec-wma", optional = true }
+subs-bitmap = { path = "../subs-bitmap", optional = true }
+codec-apple-audio = { path = "../codec-apple-audio", default-features = false, optional = true }
+codec-speech = { path = "../codec-speech", optional = true }
+codec-dv = { path = "../codec-dv", optional = true }
+codec-atrac = { path = "../codec-atrac", optional = true }
+codec-vp56 = { path = "../codec-vp56", optional = true }
+codec-speex = { path = "../codec-speex", optional = true }
+codec-svq1 = { path = "../codec-svq1", optional = true }
+codec-svq3 = { path = "../codec-svq3", optional = true }
+codec-ape = { path = "../codec-ape", optional = true }
+codec-wavpack = { path = "../codec-wavpack", optional = true }
+codec-musepack = { path = "../codec-musepack", optional = true }
+codec-lpcm = { path = "../codec-lpcm", optional = true }
+codec-gsm = { path = "../codec-gsm", optional = true }
+codec-tta = { path = "../codec-tta", optional = true }
+codec-shorten = { path = "../codec-shorten", optional = true }
+codec-tak = { path = "../codec-tak", optional = true }
+codec-als = { path = "../codec-als", optional = true }
+codec-mp1 = { path = "../codec-mp1", optional = true }
+codec-tracker = { path = "../codec-tracker", optional = true }
 
 [dev-dependencies]
 refcheck = { path = "../refcheck" }

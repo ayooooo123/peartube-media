@@ -29,8 +29,19 @@ jobs:
         run: cargo test -p player --lib -- android_audio_policy
       - name: Run engine passthrough PCM fallback consumer tests
         run: cargo test -p player --lib -- passthrough_fallback
+      - name: Run engine platform software fallback tests
+        run: cargo test -p player --lib -- platform_sw_fallback
       - name: Run Android audio clock tracker tests
         run: cargo test -p player --test android_clock
+      - name: Check Android slim codecs and codec-apple-audio compile
+        run: |
+          cargo check -p codec-apple-audio --no-default-features --target aarch64-linux-android
+          cargo check -p codecs --no-default-features --features android --tests --target aarch64-linux-android
+          cargo check -p codecs --tests
+      - name: Run codec-apple-audio unit tests (full and no-default-features)
+        run: |
+          cargo test -p codec-apple-audio --lib
+          cargo test -p codec-apple-audio --lib --no-default-features
       - name: Check Android arm64 player tests compile
         run: cargo check -p player --lib --tests --target aarch64-linux-android
       - name: Check Android armv7 player tests compile
