@@ -6,6 +6,10 @@ rust-version = "1.85"
 license = "LGPL-2.1-or-later"
 description = "Apple audio decoders: alac, qdm2, qdmc, mace3, mace6"
 
+[features]
+default = ["legacy"]
+legacy = []
+
 [dependencies]
 oxideav-core.workspace = true
 

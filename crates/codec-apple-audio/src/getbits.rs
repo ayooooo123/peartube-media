@@ -84,6 +84,7 @@ impl<'a> GetBits<'a> {
     }
 }
 
+#[cfg(feature = "legacy")]
 pub struct GetBitsLe<'a> {
     /// The bytes from the reader's start: what FFmpeg's reader sees in
     /// memory, which can run past its size (zeros past them).
@@ -94,6 +95,7 @@ pub struct GetBitsLe<'a> {
     index: usize,
 }
 
+#[cfg(feature = "legacy")]
 impl<'a> GetBitsLe<'a> {
     pub fn new(data: &'a [u8]) -> Self {
         Self { data, size_bits: data.len() * 8, index: 0 }
@@ -159,7 +161,9 @@ impl<'a> GetBitsLe<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GetBits, GetBitsLe};
+    use super::GetBits;
+    #[cfg(feature = "legacy")]
+    use super::GetBitsLe;
 
     #[test]
     fn reads_msb_first_and_pads_with_zeros() {
@@ -184,6 +188,7 @@ mod tests {
         assert_eq!(ones.bits_left(), 16 - 9);
     }
 
+    #[cfg(feature = "legacy")]
     #[test]
     fn reads_lsb_first_and_pads_with_zeros() {
         let mut gb = GetBitsLe::new(&[0b1010_0101, 0x01, 0x80]);

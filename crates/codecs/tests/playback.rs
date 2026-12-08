@@ -1,3 +1,4 @@
+#![cfg(feature = "full")]
 //! Exercise the app's combined registry, not a codec's isolated registrar.
 use oxideav_core::MediaType;
 

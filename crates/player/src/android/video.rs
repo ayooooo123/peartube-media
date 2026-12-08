@@ -238,6 +238,7 @@ pub struct VideoMailbox {
     wake_owner: Condvar,
     /// Real current request control wake; never a no-op stand-in once set.
     wake_frontend: Mutex<Option<Arc<dyn VideoControl>>>,
+    prefer_software: AtomicBool,
 }
 
 impl VideoMailbox {
@@ -262,7 +263,16 @@ impl VideoMailbox {
             }),
             wake_owner: Condvar::new(),
             wake_frontend: Mutex::new(None),
+            prefer_software: AtomicBool::new(false),
         }
+    }
+
+    pub fn set_prefer_software(&self, prefer: bool) {
+        self.prefer_software.store(prefer, Ordering::SeqCst);
+    }
+
+    pub fn prefer_software(&self) -> bool {
+        self.prefer_software.load(Ordering::SeqCst)
     }
 
     fn wake_frontend_outside(&self) {
@@ -840,6 +850,7 @@ impl AndroidVideoSink {
 
     pub fn prefer_software_decoder(&mut self, prefer: bool) {
         self.prefer_software = prefer;
+        self.mailbox.set_prefer_software(prefer);
     }
 
     pub fn on_output_invalidated(&mut self) {
@@ -870,6 +881,11 @@ impl VideoSink for AndroidVideoSink {
 
     fn platform_decoder(&self) -> &'static str {
         "MediaCodec"
+    }
+
+    fn prefer_software_decoder(&mut self, prefer: bool) -> bool {
+        AndroidVideoSink::prefer_software_decoder(self, prefer);
+        true
     }
 
     fn poll_transition(
@@ -952,7 +968,6 @@ impl VideoSink for AndroidVideoSink {
             let mailbox = self.mailbox.clone();
             let backend = self.backend.clone();
             let clock = self.clock.clone();
-            let prefer_sw = self.prefer_software;
             let frame_rate_mode = self.frame_rate_mode;
             let wake = {
                 let ctrl = request.control.clone();
@@ -960,7 +975,7 @@ impl VideoSink for AndroidVideoSink {
             };
 
             match try_spawn(
-                move || run_video_owner(mailbox, backend, clock, prefer_sw, frame_rate_mode),
+                move || run_video_owner(mailbox, backend, clock, frame_rate_mode),
                 wake,
             ) {
                 Ok(ticket) => self.owner_ticket = Some(ticket),
@@ -1285,7 +1300,6 @@ fn run_codec_session(
     backend: &BackendView,
     mailbox: &Arc<VideoMailbox>,
     clock: &Arc<dyn Clock>,
-    prefer_software: bool,
     eos_input_queued: &mut Option<(ProducerId, u64)>,
     accepted_in_flight: &mut bool,
 ) -> SessionOutcome {
@@ -1328,6 +1342,7 @@ fn run_codec_session(
                 match &req.target {
                     VideoTarget::Compressed { params, .. } => {
                         let current_surf_id = backend.current_surface_id();
+                        let prefer_software = mailbox.prefer_software();
                         if session_can_reuse(
                             meta,
                             params,
@@ -2000,7 +2015,6 @@ fn run_video_owner(
     mailbox: Arc<VideoMailbox>,
     backend: BackendView,
     clock: Arc<dyn Clock>,
-    prefer_software: bool,
     frame_rate_mode: FrameRateMode,
 ) -> Result<(), String> {
     let mut active_codec: Option<CodecSession> = None;
@@ -2056,7 +2070,6 @@ fn run_video_owner(
                 &backend,
                 &mailbox,
                 &clock,
-                prefer_software,
                 &mut eos_input_queued,
                 &mut accepted_in_flight,
             ) {
@@ -2181,6 +2194,7 @@ fn run_video_owner(
                                                     continue;
                                                 }
                                                 let epoch = mailbox.bump_codec_epoch();
+                                                let prefer_software = mailbox.prefer_software();
                                                 match configure_and_start_codec(
                                                     params,
                                                     &backend,
@@ -3343,7 +3357,7 @@ fn codec_id_to_mime(codec_id: &str) -> Option<&'static str> {
         "vp8" => Some("video/x-vnd.on2.vp8"),
         "vp9" => Some("video/x-vnd.on2.vp9"),
         "av1" => Some("video/av01"),
-        "mpeg4" | "mp4v-es" => Some("video/mp4v-es"),
+        "mpeg4" | "mpeg4video" | "mp4v-es" => Some("video/mp4v-es"),
         "h263" | "3gpp" => Some("video/3gpp"),
         "mpeg2video" | "mpeg2" => Some("video/mpeg2"),
         _ => None,

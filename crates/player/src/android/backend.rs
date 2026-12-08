@@ -449,6 +449,11 @@ impl VideoSink for VideoSinkWrapper {
         self.inner.lock().platform_decoder()
     }
 
+    fn prefer_software_decoder(&mut self, prefer: bool) -> bool {
+        self.inner.lock().prefer_software_decoder(prefer);
+        true
+    }
+
     fn poll_transition(
         &mut self,
         request: &VideoRequest,
