@@ -6,7 +6,7 @@
     "clippy::let_underscore_future",
     "clippy::let_underscore_must_use"
   ],
-  "total": 58,
+  "total": 57,
   "files": {
     "crates/codec-als/src/decoder.rs": {
       "clippy::let_underscore_must_use": 1
@@ -52,9 +52,6 @@
     },
     "crates/e2e/src/tool.rs": {
       "clippy::let_underscore_must_use": 3
-    },
-    "crates/perf/src/main.rs": {
-      "clippy::let_underscore_must_use": 1
     },
     "crates/player/src/ass.rs": {
       "clippy::let_underscore_must_use": 7
