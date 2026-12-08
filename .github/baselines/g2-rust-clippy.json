@@ -6,7 +6,7 @@
     "clippy::let_underscore_future",
     "clippy::let_underscore_must_use"
   ],
-  "total": 45,
+  "total": 58,
   "files": {
     "crates/codec-als/src/decoder.rs": {
       "clippy::let_underscore_must_use": 1
@@ -42,6 +42,18 @@
       "clippy::let_underscore_must_use": 1
     },
     "crates/demux-rm/src/demuxer.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "crates/e2e/src/http.rs": {
+      "clippy::let_underscore_must_use": 5
+    },
+    "crates/e2e/src/main.rs": {
+      "clippy::let_underscore_must_use": 4
+    },
+    "crates/e2e/src/tool.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "crates/perf/src/main.rs": {
       "clippy::let_underscore_must_use": 1
     },
     "crates/player/src/ass.rs": {
