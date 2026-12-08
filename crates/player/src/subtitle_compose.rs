@@ -188,33 +188,15 @@ pub fn compose_straight_uninit(
     );
 }
 
-/// Target HDR subtitle white point in Android `ADATASPACE_SCRGB_LINEAR` units
-/// (where `1.0` = 80 nits): `3.125` ≈ 250 nits — bright and legible over HDR10 /
-/// Dolby Vision highlights without flashbanging in dark scenes.
-pub const HDR_SUBTITLE_SCRGB_WHITE_SCALE: f32 = 250.0 / 80.0;
+/// Target HDR subtitle peak luminance in nits (`250 nits` ≈ `0.6015` ST2084 PQ) —
+/// crisp, steady white over HDR10 / HDR10+ / Dolby Vision highlights without
+/// flashbanging in dark scenes, and independent of SurfaceFlinger SDR dimming.
+pub const HDR_SUBTITLE_PEAK_NITS: f32 = 250.0;
 
-/// Detects UHD Blu-ray PGS bitmap cues whose palette was pre-attenuated to mid-grey
-/// (commonly `Y ≈ 140–185`, sRGB `~145–195`) and returns a linear gain factor to lift
-/// peak subtitle white toward `235` before HDR scaling. Leaves already-bright cues
-/// (`>= 216`, e.g. text SRT/ASS at `255`) and empty/dark cues untouched (`1.0`).
-pub fn uhd_pgs_luma_gain(images: &[SubtitleImage]) -> f32 {
-    let mut peak: u8 = 0;
-    for img in images {
-        for px in img.rgba.chunks_exact(4) {
-            if px[3] >= 128 {
-                peak = peak.max(px[0].max(px[1]).max(px[2]));
-                if peak > 215 {
-                    return 1.0;
-                }
-            }
-        }
-    }
-    if (80..=215).contains(&peak) {
-        (235.0 / f32::from(peak)).clamp(1.0, 1.85)
-    } else {
-        1.0
-    }
-}
+/// Smooth pixel-local sRGB luma lift applied to HDR subtitles so pre-attenuated
+/// UHD Blu-ray PGS palettes (commonly `Y ≈ 160–185`) land cleanly around
+/// `200–250 nits` without per-cue peak sniffing or fade-frame step jumps.
+pub const HDR_SUBTITLE_LUMA_LIFT: f32 = 1.30;
 
 /// Converts an 8-bit sRGB channel value (optionally lifted by `luma_gain`) to
 /// scene-linear `[0.0, 1.0]` using the IEC 61966-2-1 transfer function.
@@ -228,30 +210,34 @@ pub fn srgb_u8_to_linear(v: u8, luma_gain: f32) -> f32 {
     }
 }
 
-/// Encodes a non-negative finite `f32` to IEEE 754 binary16 (`f16`) bits.
+/// Converts linear BT.709 / sRGB primaries to linear BT.2020 primaries (ITU-R BT.2087).
 #[inline]
-pub fn f32_to_f16_bits(v: f32) -> u16 {
-    if !(v > 0.0) {
-        return 0;
+pub fn bt709_to_bt2020_linear(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let r2020 = 0.627_404 * r + 0.329_282 * g + 0.043_314 * b;
+    let g2020 = 0.069_097 * r + 0.919_540 * g + 0.011_363 * b;
+    let b2020 = 0.016_392 * r + 0.088_013 * g + 0.895_595 * b;
+    (
+        r2020.clamp(0.0, 1.0),
+        g2020.clamp(0.0, 1.0),
+        b2020.clamp(0.0, 1.0),
+    )
+}
+
+/// Encodes absolute linear luminance in nits (`0.0..=10000.0`) to normalized
+/// SMPTE ST 2084 (PQ) `[0.0, 1.0]`.
+#[inline]
+pub fn linear_nits_to_pq(nits: f32) -> f32 {
+    if !(nits > 0.0) {
+        return 0.0;
     }
-    let bits = v.to_bits();
-    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
-    let mant = bits & 0x007F_FFFF;
-    if exp > 15 {
-        return 0x7BFF; // max finite half-float (65504.0)
-    }
-    if exp < -14 {
-        // Subnormal half-float
-        let shift = -14 - exp;
-        if shift > 10 {
-            return 0;
-        }
-        let full_mant = 0x0080_0000 | mant;
-        return (full_mant >> (13 + shift)) as u16;
-    }
-    let h_exp = ((exp + 15) as u16) << 10;
-    let h_mant = ((mant + 0x0000_1000) >> 13) as u16;
-    h_exp.saturating_add(h_mant)
+    const M1: f32 = 2610.0 / 16384.0;
+    const M2: f32 = 2523.0 / 32.0;
+    const C1: f32 = 3424.0 / 4096.0;
+    const C2: f32 = 2413.0 / 128.0;
+    const C3: f32 = 2392.0 / 128.0;
+    let y = (nits / 10_000.0).clamp(0.0, 1.0);
+    let ym = y.powf(M1);
+    ((C1 + C2 * ym) / (1.0 + C3 * ym)).powf(M2).clamp(0.0, 1.0)
 }
 
 trait ByteSlot {
@@ -331,101 +317,90 @@ pub fn compose_premul_uninit(
     compose_premul_slots(dst, dst_stride, dst_height, images, video_width, luma_gain, row_scratch);
 }
 
-fn compose_hdr_scrgb_f16_slots<S: ByteSlot>(
+fn compose_hdr_bt2020_pq_slots<S: ByteSlot>(
     dst: &mut [S],
     dst_stride: usize,
     dst_height: usize,
     images: &[SubtitleImage],
     video_width: u32,
-    luma_gain: f32,
-    scrgb_white_scale: f32,
+    peak_nits: f32,
+    luma_lift: f32,
     row_scratch: &mut Vec<u8>,
 ) {
-    let max_x = dst_stride.min(video_width as usize) as i64;
-    if max_x <= 0 || images.is_empty() {
-        return;
-    }
-    let gain = if luma_gain > 1.0 { luma_gain } else { 1.0 };
-    let mut linear_lut = [0.0f32; 256];
-    for (i, slot) in linear_lut.iter_mut().enumerate() {
-        *slot = srgb_u8_to_linear(i as u8, gain) * scrgb_white_scale;
-    }
     let dst_len = dst.len();
-    for target_y in 0..dst_height {
-        let ty = target_y as i64;
-        let overlaps = images.iter().any(|img| {
-            img.width > 0
-                && img.height > 0
-                && !img.rgba.is_empty()
-                && ty >= i64::from(img.y)
-                && ty < i64::from(img.y) + i64::from(img.height)
-        });
-        if !overlaps {
-            continue;
-        }
-        let Some(row_start) = target_y
-            .checked_mul(dst_stride)
-            .and_then(|px| px.checked_mul(8))
-        else {
-            break;
-        };
-        if row_start >= dst_len {
-            break;
-        }
-        let avail_px = ((dst_len - row_start) / 8)
-            .min(dst_stride)
-            .min(max_x as usize);
-        if avail_px == 0 {
-            continue;
-        }
-        row_scratch.clear();
-        row_scratch.resize(avail_px * 4, 0);
-        compose_row(row_scratch, ty, avail_px as i64, images);
-        let out_row = &mut dst[row_start..row_start + avail_px * 8];
-        for (dst_px, src_px) in out_row.chunks_exact_mut(8).zip(row_scratch.chunks_exact(4)) {
-            let a = src_px[3];
-            if a == 0 {
-                continue;
-            }
-            let af = f32::from(a) / 255.0;
-            let r = f32_to_f16_bits(linear_lut[src_px[0] as usize] * af).to_le_bytes();
-            let g = f32_to_f16_bits(linear_lut[src_px[1] as usize] * af).to_le_bytes();
-            let b = f32_to_f16_bits(linear_lut[src_px[2] as usize] * af).to_le_bytes();
-            let ab = f32_to_f16_bits(af).to_le_bytes();
-            dst_px[0].set(r[0]);
-            dst_px[1].set(r[1]);
-            dst_px[2].set(g[0]);
-            dst_px[3].set(g[1]);
-            dst_px[4].set(b[0]);
-            dst_px[5].set(b[1]);
-            dst_px[6].set(ab[0]);
-            dst_px[7].set(ab[1]);
-        }
+    let lift = if luma_lift > 1.0 { luma_lift } else { 1.0 };
+    let nits = peak_nits.clamp(80.0, 1000.0);
+    let mut linear_lut = [0.0f32; 256];
+    let mut neutral_pq_lut = [0u16; 256];
+    for i in 0..256 {
+        let lin = srgb_u8_to_linear(i as u8, lift);
+        linear_lut[i] = lin;
+        neutral_pq_lut[i] = (linear_nits_to_pq(lin * nits) * 255.0).round() as u16;
     }
+    compose_straight_scanlines(
+        dst_len,
+        dst_stride,
+        dst_height,
+        images,
+        video_width,
+        row_scratch,
+        |row_start, pixels| {
+            let out_slice = &mut dst[row_start..row_start + pixels.len()];
+            for (dst_px, src_px) in out_slice.chunks_exact_mut(4).zip(pixels.chunks_exact(4)) {
+                let a = src_px[3];
+                if a == 0 {
+                    continue;
+                }
+                let au = u16::from(a);
+                let (pr, pg, pb) = if src_px[0] == src_px[1] && src_px[1] == src_px[2] {
+                    let v = neutral_pq_lut[src_px[0] as usize];
+                    (v, v, v)
+                } else {
+                    let (r2020, g2020, b2020) = bt709_to_bt2020_linear(
+                        linear_lut[src_px[0] as usize],
+                        linear_lut[src_px[1] as usize],
+                        linear_lut[src_px[2] as usize],
+                    );
+                    (
+                        (linear_nits_to_pq(r2020 * nits) * 255.0).round() as u16,
+                        (linear_nits_to_pq(g2020 * nits) * 255.0).round() as u16,
+                        (linear_nits_to_pq(b2020 * nits) * 255.0).round() as u16,
+                    )
+                };
+                // Premultiply in buffer space so SurfaceFlinger HWC and Skia RenderEngine
+                // both unpremultiply before applying the ST2084 PQ EOTF.
+                dst_px[0].set(((pr * au + 127) / 255) as u8);
+                dst_px[1].set(((pg * au + 127) / 255) as u8);
+                dst_px[2].set(((pb * au + 127) / 255) as u8);
+                dst_px[3].set(a);
+            }
+        },
+    );
 }
 
-/// Paints premultiplied `RGBA16F` (`R16G16B16A16_FLOAT`) linear scRGB subtitle
-/// cues onto an already-zeroed `MaybeUninit<u8>` buffer (`8` bytes per pixel)
-/// for `ADATASPACE_SCRGB_LINEAR`, bypassing Android SurfaceFlinger SDR dimming
-/// over HDR10 / Dolby Vision video.
-pub fn compose_hdr_scrgb_f16_uninit(
+/// Paints premultiplied `RGBA8888` subtitle cues encoded as absolute-luminance
+/// `ADATASPACE_BT2020_PQ` (`ST2084`) onto an already-zeroed `MaybeUninit<u8>`
+/// buffer, so Android HWC and GPU `RenderEngine` render steady ~250-nit HDR
+/// subtitles over HDR10 / HDR10+ / Dolby Vision video without SDR dimming or
+/// composition-path flashing.
+pub fn compose_hdr_bt2020_pq_uninit(
     dst: &mut [std::mem::MaybeUninit<u8>],
     dst_stride: usize,
     dst_height: usize,
     images: &[SubtitleImage],
     video_width: u32,
-    luma_gain: f32,
-    scrgb_white_scale: f32,
+    peak_nits: f32,
+    luma_lift: f32,
     row_scratch: &mut Vec<u8>,
 ) {
-    compose_hdr_scrgb_f16_slots(
+    compose_hdr_bt2020_pq_slots(
         dst,
         dst_stride,
         dst_height,
         images,
         video_width,
-        luma_gain,
-        scrgb_white_scale,
+        peak_nits,
+        luma_lift,
         row_scratch,
     );
 }
@@ -434,48 +409,12 @@ pub fn compose_hdr_scrgb_f16_uninit(
 mod tests {
     use super::*;
 
-    fn f16_bits_to_f32(bits: u16) -> f32 {
-        let exp = ((bits >> 10) & 0x1F) as i32;
-        let mant = (bits & 0x03FF) as u32;
-        if exp == 0 {
-            if mant == 0 {
-                return 0.0;
-            }
-            return (mant as f32) * 2.0f32.powi(-24);
-        }
-        let f_exp = ((exp - 15 + 127) as u32) << 23;
-        let f_mant = mant << 13;
-        f32::from_bits(f_exp | f_mant)
-    }
-
     #[test]
-    fn f32_to_f16_roundtrips_hdr_subtitle_values() {
-        for &v in &[0.0f32, 0.5, 1.0, 2.5, HDR_SUBTITLE_SCRGB_WHITE_SCALE, 3.5] {
-            let rt = f16_bits_to_f32(f32_to_f16_bits(v));
-            assert!((rt - v).abs() < 0.01, "v={v} rt={rt}");
-        }
-    }
-
-    #[test]
-    fn uhd_pgs_luma_gain_lifts_dimmed_grey_and_leaves_bright_white_alone() {
-        let dimmed = SubtitleImage {
-            x: 0,
-            y: 0,
-            width: 1,
-            height: 1,
-            rgba: vec![160, 160, 160, 255],
-        };
-        let gain = uhd_pgs_luma_gain(&[dimmed]);
-        assert!((gain - (235.0 / 160.0)).abs() < 0.01, "gain={gain}");
-
-        let bright = SubtitleImage {
-            x: 0,
-            y: 0,
-            width: 1,
-            height: 1,
-            rgba: vec![255, 255, 255, 255],
-        };
-        assert_eq!(uhd_pgs_luma_gain(&[bright]), 1.0);
+    fn linear_nits_to_pq_matches_st2084_reference_points() {
+        assert_eq!(linear_nits_to_pq(0.0), 0.0);
+        assert!((linear_nits_to_pq(100.0) - 0.5081).abs() < 0.002);
+        assert!((linear_nits_to_pq(250.0) - 0.6015).abs() < 0.002);
+        assert!((linear_nits_to_pq(10_000.0) - 1.0).abs() < 0.0001);
     }
 
     #[test]
@@ -494,31 +433,57 @@ mod tests {
     }
 
     #[test]
-    fn compose_hdr_scrgb_f16_emits_calibrated_hdr_white_for_dimmed_pgs() {
-        let dimmed_pgs = SubtitleImage {
+    fn compose_hdr_bt2020_pq_emits_steady_neutral_hdr_white_and_monotonic_ramp() {
+        let mut scratch = Vec::new();
+        let mut prev = 0u8;
+        for v in [0u8, 80, 140, 160, 180, 200, 215, 216, 235, 255] {
+            let img = SubtitleImage {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+                rgba: vec![v, v, v, 255],
+            };
+            let mut out = vec![0u8; 4];
+            compose_hdr_bt2020_pq_slots(
+                &mut out,
+                1,
+                1,
+                &[img],
+                1,
+                HDR_SUBTITLE_PEAK_NITS,
+                HDR_SUBTITLE_LUMA_LIFT,
+                &mut scratch,
+            );
+            assert_eq!(out[0], out[1]);
+            assert_eq!(out[1], out[2]);
+            assert_eq!(out[3], 255);
+            assert!(out[0] >= prev, "non-monotonic PQ output at v={v}: {} < {prev}", out[0]);
+            prev = out[0];
+        }
+        // Full white at 250 nits encodes to PQ ~0.6015 * 255 ≈ 153
+        assert!((151..=156).contains(&prev), "expected ~153 PQ white, got {prev}");
+
+        // Translucent pixel premultiplies PQ-encoded value cleanly
+        let semi = SubtitleImage {
             x: 0,
             y: 0,
             width: 1,
             height: 1,
-            rgba: vec![160, 160, 160, 255],
+            rgba: vec![255, 255, 255, 128],
         };
-        let gain = uhd_pgs_luma_gain(std::slice::from_ref(&dimmed_pgs));
-        let mut bytes = vec![0u8; 8];
-        let mut scratch = Vec::new();
-        compose_hdr_scrgb_f16_slots(
-            &mut bytes,
+        let mut out = vec![0u8; 4];
+        compose_hdr_bt2020_pq_slots(
+            &mut out,
             1,
             1,
-            &[dimmed_pgs],
+            &[semi],
             1,
-            gain,
-            HDR_SUBTITLE_SCRGB_WHITE_SCALE,
+            HDR_SUBTITLE_PEAK_NITS,
+            HDR_SUBTITLE_LUMA_LIFT,
             &mut scratch,
         );
-        let r = f16_bits_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]));
-        let a = f16_bits_to_f32(u16::from_le_bytes([bytes[6], bytes[7]]));
-        // Lifted from 160 -> 235 (~0.83 linear) * 3.125 ≈ 2.60 scRGB linear (~208 nits)
-        assert!(r > 2.3 && r < 3.2, "expected bright HDR subtitle white, got r={r}");
-        assert!((a - 1.0).abs() < 0.001, "expected alpha=1.0, got a={a}");
+        assert!((75..=79).contains(&out[0]), "expected ~77 premul PQ, got {}", out[0]);
+        assert_eq!(out[3], 128);
     }
 }
