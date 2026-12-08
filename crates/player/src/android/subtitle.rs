@@ -3,8 +3,8 @@ use super::surface::owner_capacity_changed;
 use crate::backend::{SubtitleImage, SubtitleSink};
 #[cfg(target_os = "android")]
 use crate::subtitle_compose::{
-    compose_hdr_scrgb_f16_uninit, compose_premul_uninit, fit_canvas, uhd_pgs_luma_gain,
-    HDR_SUBTITLE_SCRGB_WHITE_SCALE,
+    compose_hdr_bt2020_pq_uninit, compose_premul_uninit, fit_canvas, HDR_SUBTITLE_LUMA_LIFT,
+    HDR_SUBTITLE_PEAK_NITS,
 };
 #[cfg(target_os = "android")]
 use crate::suspend_scope::{prepare_overlay_lease, OverlayLeaseStep};
@@ -239,8 +239,6 @@ fn run_subtitle_owner(
     #[cfg(target_os = "android")]
     let mut row_scratch: Vec<u8> = Vec::new();
     #[cfg(target_os = "android")]
-    let mut hdr_f16_unsupported = false;
-    #[cfg(target_os = "android")]
     let mut last_overlay: Option<DesiredOverlay> = None;
     #[cfg(target_os = "android")]
     let mut last_hdr_mode: Option<bool> = None;
@@ -302,7 +300,6 @@ fn run_subtitle_owner(
             // Observe surface loss/replacement around native work (C3).
             let binding = backend.subtitle_surface_binding();
             let surface_id = binding.as_ref().map(|b| b.id());
-            let prev_leased_id = leased_id;
             match prepare_overlay_lease(
                 backend.is_suspended(),
                 surface_id,
@@ -316,12 +313,7 @@ fn run_subtitle_owner(
                         .try_acquire_lease()
                 },
             ) {
-                OverlayLeaseStep::DropOverlay => {
-                    if leased_id != prev_leased_id {
-                        hdr_f16_unsupported = false;
-                    }
-                    continue;
-                }
+                OverlayLeaseStep::DropOverlay => continue,
                 OverlayLeaseStep::RetryBusy => {
                     if let Some(binding) = binding {
                         // Capacity/lease busy: register wake and retry via capacity seam.
@@ -338,11 +330,7 @@ fn run_subtitle_owner(
                     }
                     continue;
                 }
-                OverlayLeaseStep::Ready => {
-                    if leased_id != prev_leased_id {
-                        hdr_f16_unsupported = false;
-                    }
-                }
+                OverlayLeaseStep::Ready => {}
             }
 
             let lease = match active_lease.as_ref() {
@@ -392,102 +380,41 @@ fn run_subtitle_owner(
                     .unwrap_or((geom_w, geom_h, 0, 0))
             };
 
-            // Over HDR10 / Dolby Vision video, Android SurfaceFlinger dims untagged SDR
-            // surfaces (often 20-33% of HDR peak). Use linear scRGB RGBA16F when HDR is
-            // active so subtitles render at ~250 nits; fall back cleanly to sRGB RGBA8888
-            // if the device's gralloc cannot lock RGBA16F on CPU.
+            // Propagate geometry failure (C4).
+            // Always use RGBA8888 (full 8-bit alpha, zero format-switch churn). Over HDR10 /
+            // HDR10+ / Dolby Vision video, tag the surface as absolute-luminance BT2020_PQ
+            // (ST2084) so both HWC and GPU RenderEngine render steady ~250-nit subtitles with
+            // zero SDR dimming and zero composition-path brightness flashing.
             let hdr_mode = backend.is_video_hdr();
-            let mut locked_hdr_f16 = false;
-            let mut guard = if hdr_mode && !hdr_f16_unsupported {
-                let try_f16 = window
-                    .set_buffers_geometry(
-                        buf_w as i32,
-                        buf_h as i32,
-                        Some(HardwareBufferFormat::R16G16B16A16_FLOAT),
-                    )
-                    .and_then(|()| window.set_buffers_data_space(DataSpace::ScrgbLinear))
-                    .and_then(|()| {
-                        if backend.is_suspended()
-                            || backend.subtitle_surface_binding().map(|b| b.id()) != leased_id
-                        {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::Interrupted,
-                                "subtitle surface changed",
-                            ));
-                        }
-                        window.lock(None)
-                    });
-                match try_f16 {
-                    Ok(g)
-                        if g.format() == HardwareBufferFormat::R16G16B16A16_FLOAT
-                            && g.format().bytes_per_pixel() == Some(8) =>
-                    {
-                        locked_hdr_f16 = true;
-                        g
-                    }
-                    Ok(g) => {
-                        drop(g);
-                        hdr_f16_unsupported = true;
-                        window
-                            .set_buffers_geometry(
-                                buf_w as i32,
-                                buf_h as i32,
-                                Some(HardwareBufferFormat::R8G8B8A8_UNORM),
-                            )
-                            .map_err(|e| format!("subtitle geometry: {e:?}"))?;
-                        let _ = window.set_buffers_data_space(DataSpace::Srgb);
-                        if backend.is_suspended()
-                            || backend.subtitle_surface_binding().map(|b| b.id()) != leased_id
-                        {
-                            continue;
-                        }
-                        window
-                            .lock(None)
-                            .map_err(|e| format!("subtitle lock: {e:?}"))?
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        hdr_f16_unsupported = true;
-                        window
-                            .set_buffers_geometry(
-                                buf_w as i32,
-                                buf_h as i32,
-                                Some(HardwareBufferFormat::R8G8B8A8_UNORM),
-                            )
-                            .map_err(|e| format!("subtitle geometry: {e:?}"))?;
-                        let _ = window.set_buffers_data_space(DataSpace::Srgb);
-                        if backend.is_suspended()
-                            || backend.subtitle_surface_binding().map(|b| b.id()) != leased_id
-                        {
-                            continue;
-                        }
-                        window
-                            .lock(None)
-                            .map_err(|e| format!("subtitle lock: {e:?}"))?
-                    }
+            window
+                .set_buffers_geometry(
+                    buf_w as i32,
+                    buf_h as i32,
+                    Some(HardwareBufferFormat::R8G8B8A8_UNORM),
+                )
+                .map_err(|e| format!("subtitle geometry: {e:?}"))?;
+            let use_hdr_pq = if hdr_mode {
+                if window.set_buffers_data_space(DataSpace::Bt2020Pq).is_ok() {
+                    true
+                } else {
+                    let _ = window.set_buffers_data_space(DataSpace::Srgb);
+                    false
                 }
             } else {
-                // Propagate geometry failure (C4).
-                window
-                    .set_buffers_geometry(
-                        buf_w as i32,
-                        buf_h as i32,
-                        Some(HardwareBufferFormat::R8G8B8A8_UNORM),
-                    )
-                    .map_err(|e| format!("subtitle geometry: {e:?}"))?;
                 let _ = window.set_buffers_data_space(DataSpace::Srgb);
-
-                // Recheck after geometry.
-                if backend.is_suspended()
-                    || backend.subtitle_surface_binding().map(|b| b.id()) != leased_id
-                {
-                    continue;
-                }
-
-                window
-                    .lock(None)
-                    .map_err(|e| format!("subtitle lock: {e:?}"))?
+                false
             };
+
+            // Recheck after geometry.
+            if backend.is_suspended()
+                || backend.subtitle_surface_binding().map(|b| b.id()) != leased_id
+            {
+                continue;
+            }
+
+            let mut guard = window
+                .lock(None)
+                .map_err(|e| format!("subtitle lock: {e:?}"))?;
 
             // Use actual locked buffer format/dims/pitch/bounded length (C4).
             let Some(bpp) = guard.format().bytes_per_pixel() else {
@@ -522,26 +449,26 @@ fn run_subtitle_owner(
                 };
                 let init = &mut dst[..expected];
                 let start = ((y * pitch_px + x) * bpp).min(init.len());
-                let luma_gain = uhd_pgs_luma_gain(&overlay.images);
-                if locked_hdr_f16 {
-                    compose_hdr_scrgb_f16_uninit(
+                if use_hdr_pq {
+                    compose_hdr_bt2020_pq_uninit(
                         &mut init[start..],
                         pitch_px,
                         (dst_height - y).min(geom_h as usize),
                         &overlay.images,
                         overlay.video_width.max(1),
-                        luma_gain,
-                        HDR_SUBTITLE_SCRGB_WHITE_SCALE,
+                        HDR_SUBTITLE_PEAK_NITS,
+                        HDR_SUBTITLE_LUMA_LIFT,
                         &mut row_scratch,
                     );
                 } else {
+                    let sdr_lift = if hdr_mode { HDR_SUBTITLE_LUMA_LIFT } else { 1.0 };
                     compose_premul_uninit(
                         &mut init[start..],
                         pitch_px,
                         (dst_height - y).min(geom_h as usize),
                         &overlay.images,
                         overlay.video_width.max(1),
-                        luma_gain,
+                        sdr_lift,
                         &mut row_scratch,
                     );
                 }
