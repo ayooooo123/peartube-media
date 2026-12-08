@@ -6,6 +6,70 @@
     "clippy::let_underscore_future",
     "clippy::let_underscore_must_use"
   ],
-  "total": 0,
-  "files": {}
+  "total": 45,
+  "files": {
+    "crates/codec-als/src/decoder.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "crates/codec-ape/src/demuxer.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "crates/codec-apple-audio/src/qdm2.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "crates/codec-rv/src/rv34/dsp.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "crates/codec-wma/src/wmapro.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "crates/codec-wmv/src/vc1/mod.rs": {
+      "clippy::let_underscore_must_use": 5
+    },
+    "crates/demux-misc/src/dsd.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "crates/demux-misc/src/h264_parse.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "crates/demux-misc/src/nut.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "crates/demux-mxf/src/demuxer.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "crates/demux-mxf/src/sets.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "crates/demux-rm/src/demuxer.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "crates/player/src/ass.rs": {
+      "clippy::let_underscore_must_use": 7
+    },
+    "crates/player/src/engine/mod.rs": {
+      "clippy::let_underscore_must_use": 5
+    },
+    "crates/player/src/source.rs": {
+      "clippy::let_underscore_must_use": 4
+    },
+    "crates/player/src/suspend_scope.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "crates/subs-text/src/ass_text.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "crates/subs-text/src/cmml.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "crates/subs-text/src/kate.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "crates/subs-text/src/mov_text.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "crates/subs-text/src/usf.rs": {
+      "clippy::let_underscore_must_use": 1
+    }
+  }
 }
