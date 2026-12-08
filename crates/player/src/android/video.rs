@@ -851,6 +851,18 @@ impl AndroidVideoSink {
     }
 }
 
+fn params_is_hdr(params: &CodecParameters) -> bool {
+    let has_dovi = crate::headers::codec::container_dovi_record(params)
+        .or_else(|| crate::headers::codec::find_dovi_box(&params.extradata).map(|b| b.to_vec()))
+        .is_some_and(|rec| rec.len() >= 4);
+    has_dovi
+        || matches!(
+            params.color_signal.transfer,
+            TransferCharacteristics::SMPTE_ST2084 | TransferCharacteristics::ARIB_STD_B67
+        )
+        || crate::headers::codec::container_mdcv(params).is_some()
+}
+
 impl VideoSink for AndroidVideoSink {
     fn output(&self) -> VideoOutput {
         self.backend.video_output()
@@ -865,6 +877,7 @@ impl VideoSink for AndroidVideoSink {
         request: &VideoRequest,
     ) -> Poll<Result<VideoMode, VideoError>> {
         if matches!(request.target, VideoTarget::Retired) {
+            self.backend.set_video_hdr(false);
             if self.terminally_retired {
                 if let Some(err) = &self.terminal_error {
                     return Poll::Ready(Err(err.clone()));
@@ -958,6 +971,13 @@ impl VideoSink for AndroidVideoSink {
                     return Poll::Ready(Err(VideoError::Sink(SinkError::Fatal(e))));
                 }
             }
+        }
+
+        match &request.target {
+            VideoTarget::Compressed { params, .. } | VideoTarget::Frames { params, .. } => {
+                self.backend.set_video_hdr(params_is_hdr(params));
+            }
+            VideoTarget::Retired => {}
         }
 
         self.mailbox.set_request(request.clone());
@@ -1770,6 +1790,7 @@ fn run_codec_session(
                                                         hdr_params.set_buffer("hdr-static-info", &static_info);
                                                         let _ = codec.set_parameters(hdr_params);
                                                         meta.has_hdr_static_info = true;
+                                                        backend.set_video_hdr(true);
                                                     }
                                                 }
                                                 if cid != "avc" {

@@ -23,6 +23,7 @@ use std::time::Duration;
 pub struct BackendShared {
     pub output_revision: AtomicU64,
     pub output_available: AtomicBool,
+    pub video_is_hdr: AtomicBool,
     pub video_surface: RwLock<Option<Arc<SurfaceBinding>>>,
     pub subtitle_surface: RwLock<Option<Arc<SurfaceBinding>>>,
     pub active_audio: Mutex<Option<Weak<Mutex<AndroidAudioSink>>>>,
@@ -82,6 +83,17 @@ impl BackendShared {
 
     pub fn subtitle_surface_binding(&self) -> Option<Arc<SurfaceBinding>> {
         self.subtitle_surface.read().clone()
+    }
+
+    pub fn set_video_hdr(&self, hdr: bool) {
+        let prev = self.video_is_hdr.swap(hdr, Ordering::SeqCst);
+        if prev != hdr {
+            self.notify_subtitle_sinks_changed();
+        }
+    }
+
+    pub fn is_video_hdr(&self) -> bool {
+        self.video_is_hdr.load(Ordering::SeqCst)
     }
 
     pub fn current_surface_id(&self) -> Option<SurfaceId> {
@@ -197,6 +209,14 @@ impl BackendView {
         self.shared.subtitle_surface_binding()
     }
 
+    pub(crate) fn set_video_hdr(&self, hdr: bool) {
+        self.shared.set_video_hdr(hdr);
+    }
+
+    pub(crate) fn is_video_hdr(&self) -> bool {
+        self.shared.is_video_hdr()
+    }
+
     pub(crate) fn current_surface_id(&self) -> Option<SurfaceId> {
         self.shared.current_surface_id()
     }
@@ -226,6 +246,7 @@ impl AndroidBackend {
         let shared = Arc::new(BackendShared {
             output_revision: AtomicU64::new(1),
             output_available: AtomicBool::new(false),
+            video_is_hdr: AtomicBool::new(false),
             video_surface: RwLock::new(None),
             subtitle_surface: RwLock::new(None),
             active_audio: Mutex::new(None),
