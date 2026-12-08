@@ -85,7 +85,7 @@ jobs:
           python3 scripts/ci/check_audit_baseline.py \
             --gate G2 --tool clippy \
             --base "$BASE" \
-            --cmd "cargo clippy --workspace --lib --no-deps --message-format=json -- -W clippy::let_underscore_must_use -W clippy::let_underscore_future" \
+            --cmd "cargo clippy --workspace --lib --no-deps --message-format=json -- --cap-lints=warn -W clippy::let_underscore_must_use -W clippy::let_underscore_future" \
             --rule clippy::let_underscore_must_use \
             --rule clippy::let_underscore_future \
             --baseline .github/baselines/g2-rust-clippy.json
