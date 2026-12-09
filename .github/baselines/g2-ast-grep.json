@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "gate": "G2",
+  "tool": "ast-grep",
+  "rules": [
+    "no-discarded-io-result"
+  ],
+  "total": 114,
+  "files": {
+    "crates/check-aac/tests/mutations.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/check-h263/tests/damage.rs": {
+      "no-discarded-io-result": 3
+    },
+    "crates/codec-dca/tests/streaming.rs": {
+      "no-discarded-io-result": 4
+    },
+    "crates/codec-dv/tests/dvaudio.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/codec-dv/tests/player.rs": {
+      "no-discarded-io-result": 7
+    },
+    "crates/codec-gsm/tests/robustness.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/codec-mlp/tests/seek.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/codec-rv/tests/robustness.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/codec-shorten/tests/robustness.rs": {
+      "no-discarded-io-result": 2
+    },
+    "crates/codec-speex/tests/robustness.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/codec-vp3/tests/robustness.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/codec-wavpack/tests/regressions.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/codec-wavpack/tests/robustness.rs": {
+      "no-discarded-io-result": 2
+    },
+    "crates/codec-wmv/tests/robustness.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/codec-wmv/tests/seek.rs": {
+      "no-discarded-io-result": 2
+    },
+    "crates/demux-misc/tests/mpeg2_damage.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/demux-misc/tests/reference.rs": {
+      "no-discarded-io-result": 6
+    },
+    "crates/demux-misc/tests/robustness.rs": {
+      "no-discarded-io-result": 3
+    },
+    "crates/demux-misc/tests/seek_allowance.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/demux-misc/tests/units.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/demux-mxf/tests/player.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/e2e/src/http.rs": {
+      "no-discarded-io-result": 2
+    },
+    "crates/e2e/src/main.rs": {
+      "no-discarded-io-result": 2
+    },
+    "crates/player/examples/android_probe.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/player/examples/apple_play.rs": {
+      "no-discarded-io-result": 4
+    },
+    "crates/player/src/apple/audio.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/player/src/engine/mod.rs": {
+      "no-discarded-io-result": 2
+    },
+    "crates/player/src/source.rs": {
+      "no-discarded-io-result": 24
+    },
+    "crates/player/tests/amr_3gp.rs": {
+      "no-discarded-io-result": 2
+    },
+    "crates/player/tests/audio_trim.rs": {
+      "no-discarded-io-result": 4
+    },
+    "crates/player/tests/audio_trim_formats.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/player/tests/captions.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/player/tests/dune_lossless.rs": {
+      "no-discarded-io-result": 8
+    },
+    "crates/player/tests/headless.rs": {
+      "no-discarded-io-result": 2
+    },
+    "crates/player/tests/iron_man_relay_smooth.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/player/tests/lpcm.rs": {
+      "no-discarded-io-result": 6
+    },
+    "crates/player/tests/mov_video.rs": {
+      "no-discarded-io-result": 2
+    },
+    "crates/player/tests/ogg_video.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/player/tests/pixel_aspect.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/player/tests/support/bitmap.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/refcheck/src/lib.rs": {
+      "no-discarded-io-result": 2
+    },
+    "crates/subs-bitmap/tests/pgs_mutations.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/subs-cc/tests/robustness.rs": {
+      "no-discarded-io-result": 2
+    },
+    "crates/subs-text/tests/robustness.rs": {
+      "no-discarded-io-result": 1
+    }
+  }
+}
