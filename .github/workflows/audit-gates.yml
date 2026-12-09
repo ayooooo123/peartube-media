@@ -107,6 +107,7 @@ jobs:
             --head "$HEAD" \
             --config sgconfig.audit.yml \
             --rule no-discarded-io-result \
+            --print-baseline \
             --baseline .github/baselines/g2-ast-grep.json
 
   rust-clippy:
@@ -136,4 +137,5 @@ jobs:
             --rule clippy::let_underscore_must_use \
             --rule clippy::let_underscore_future \
             --exclude-prefix target/ \
+            --print-baseline \
             --baseline .github/baselines/g2-rust-clippy.json
