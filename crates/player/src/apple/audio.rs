@@ -517,6 +517,8 @@ pub struct AppleAudioSink {
     /// Format reopens preserve it; unanchored `play`/`pause` record intent.
     anchored: bool,
     playing: bool,
+    /// True while `audio_renderer` volume has been ramped to 0 for a de-click fade-out.
+    faded_out: bool,
     /// `format_desc` is E-AC-3 and packets arrive through `write_packet`.
     compressed: bool,
     /// The default output device's rate before this playback moved it, if it
@@ -570,6 +572,7 @@ impl AppleAudioSink {
             ready_queue: DispatchQueue::new("peartube.audio.ready", DispatchQueueAttr::SERIAL),
             anchored: false,
             playing: false,
+            faded_out: false,
             compressed: false,
             device_rate_before: None,
             dump: std::env::var_os("PEARTUBE_AUDIO_DUMP")
@@ -614,6 +617,52 @@ impl AppleAudioSink {
         !self.recovery_pending() && !self.ahead_exceeded(emit_secs)
     }
 
+    /// Ramps `AVSampleBufferAudioRenderer` volume to 0 before pausing, flushing,
+    /// or retiring an active PCM renderer so CoreAudio does not hard-cut mid-buffer.
+    fn fade_out_if_playing(&mut self) {
+        if !self.playing || self.compressed || self.faded_out {
+            return;
+        }
+        unsafe {
+            let renderer: &AVSampleBufferAudioRenderer = &self.audio_renderer;
+            let muted: bool = objc2::msg_send![renderer, isMuted];
+            if muted {
+                return;
+            }
+            for &gain in &[0.75f32, 0.5f32, 0.25f32, 0.0f32] {
+                let _: () = objc2::msg_send![renderer, setVolume: gain];
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.faded_out = true;
+    }
+
+    fn restore_volume(&mut self) {
+        if !self.faded_out {
+            return;
+        }
+        unsafe {
+            let renderer: &AVSampleBufferAudioRenderer = &self.audio_renderer;
+            let _: () = objc2::msg_send![renderer, setVolume: 1.0f32];
+        }
+        self.faded_out = false;
+    }
+
+    fn fade_in_if_faded(&mut self) {
+        if !self.faded_out {
+            return;
+        }
+        unsafe {
+            let renderer: &AVSampleBufferAudioRenderer = &self.audio_renderer;
+            for &gain in &[0.25f32, 0.5f32, 0.75f32, 1.0f32] {
+                let _: () = objc2::msg_send![renderer, setVolume: gain];
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        self.faded_out = false;
+    }
+
     fn replace_failed_renderer(&mut self) {
         if let Some(obs) = self.auto_flush_obs.take() {
             unsafe {
@@ -647,6 +696,7 @@ impl AppleAudioSink {
             ));
             self.audio_renderer = SendSync(fresh);
         }
+        self.faded_out = false;
     }
 
     #[cfg(target_os = "macos")]
@@ -1185,10 +1235,14 @@ impl AudioSink for AppleAudioSink {
                 let sync: &AVSampleBufferRenderSynchronizer = &self.synchronizer;
                 let _: () = objc2::msg_send![sync, setRate: 1.0f32];
             }
+            self.fade_in_if_faded();
+        } else {
+            self.restore_volume();
         }
     }
 
     fn pause(&mut self) {
+        self.fade_out_if_playing();
         self.playing = false;
         #[cfg(target_os = "macos")]
         self.end_playback_activity();
@@ -1199,6 +1253,7 @@ impl AudioSink for AppleAudioSink {
     }
 
     fn flush(&mut self) {
+        self.fade_out_if_playing();
         self.clear_pending();
         self.clock_anchor.reset();
         self.auto_flush.pending.store(false, Ordering::Release);
@@ -1214,6 +1269,7 @@ impl AudioSink for AppleAudioSink {
             let renderer: &AVSampleBufferAudioRenderer = &self.audio_renderer;
             let _: () = objc2::msg_send![renderer, flush];
         }
+        self.restore_volume();
         self.anchored = false;
         let (lock, cvar) = &*self.ready;
         *lock.lock().expect("ready lock") = true;
@@ -1266,6 +1322,7 @@ impl Drop for AppleAudioSink {
         }
         // Video may still own this synchronizer. Retire only the audio
         // renderer; stopping the shared clock would freeze the video tail.
+        self.fade_out_if_playing();
         unsafe {
             let renderer = objc2::runtime::ProtocolObject::from_ref(&*self.audio_renderer.0);
             let _: () = objc2::msg_send![&*self.audio_renderer.0, flush];

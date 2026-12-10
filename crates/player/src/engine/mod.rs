@@ -2409,6 +2409,7 @@ fn run_audio_thread(
         .sample_format
         .map(PcmFormat::from_sample_format)
         .unwrap_or(PcmFormat::F32);
+    let use_declick = realtime && shared.audio_mode != AudioOutputMode::BitPerfectPcm;
     let mut out = AudioOut {
         rate: stream.params.sample_rate.unwrap_or(48000),
         layout: stream.params.resolved_layout().unwrap_or(ChannelLayout::Stereo),
@@ -2420,6 +2421,11 @@ fn run_audio_thread(
         start_at: match (start_at, present_from) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
+        },
+        fade_in: if use_declick && start_at.is_some() {
+            crate::declick::PcmFadeIn::armed()
+        } else {
+            crate::declick::PcmFadeIn::idle()
         },
     };
     // The output may come from the previous track: none of that plays on.
@@ -2476,6 +2482,9 @@ fn run_audio_thread(
             out.written.running = None;
             out.start_at = None;
             out.written.end = None;
+            if use_declick {
+                out.fade_in.arm();
+            }
             trimmer.reset();
             decoded_end = None;
             preseek_mlp_gop.clear();
@@ -3225,6 +3234,7 @@ struct AudioOut {
     start_at: Option<Duration>,
     /// The seek generation a failed output last let the playback go for.
     primed: Option<u64>,
+    fade_in: crate::declick::PcmFadeIn,
 }
 
 /// Hands what the trimmer released to the sink, in order. False when the
@@ -3329,6 +3339,7 @@ fn present_audio(
         }
         return true;
     }
+    out.fade_in.apply(&mut bytes, format, channels.max(1), sample_rate);
     let chunk_pts = Duration::from_secs_f64(pts_secs);
     let pts = match out.written.end {
         Some(end) if (pts_secs - end.as_secs_f64()).abs() < AUDIO_ALIGN_SECS => end,
