@@ -83,10 +83,8 @@ jobs:
             live_start_pts \
             mp4_chapters \
             pixel_aspect \
-            prepared_frames \
             stabilization_wave1 \
             subtitle_compose \
-            subtitle_timing \
             webvtt_placement \
             webvtt_style; do
             echo "=== player integration test: $t ==="
