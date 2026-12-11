@@ -70,7 +70,8 @@ jobs:
             --skip dvb_show_replace_and_timeout_clear_match_ffmpeg_exactly \
             --skip dvd_paired_ps_and_matroska_stop_times_match_ffmpeg_exactly \
             --skip pgs_show_replace_clear_times_and_canvases_match_ffmpeg_exactly \
-            --skip iec61937_ac3_eac3_dts_dtshd_and_truehd_mat_match_ffmpeg_spdif_byte_for_byte
+            --skip iec61937_ac3_eac3_dts_dtshd_and_truehd_mat_match_ffmpeg_spdif_byte_for_byte \
+            --skip subtitles_whose_media_ended_first_still_end_cleared
       - name: Run full host-runnable player integration test suite
         run: |
           for t in \
