@@ -304,6 +304,10 @@ impl VideoMailbox {
                 state.frame_epoch = state.frame_epoch.checked_add(1).expect("frame epoch exhausted");
                 state.preparation = None;
             }
+            // Seed present_from from the immutable compressed request (parity with Apple).
+            if let VideoTarget::Compressed { present_from, .. } = &request.target {
+                state.present_from = *present_from;
+            }
         }
         *self.wake_frontend.lock() = Some(request.control.clone());
         state.current_request = Some(request);
@@ -768,6 +772,11 @@ impl VideoMailbox {
         self.state.lock().next_prepared_id = id;
     }
 
+    #[cfg(test)]
+    pub fn present_from_for_test(&self) -> Duration {
+        self.state.lock().present_from
+    }
+
     pub fn codec_epoch(&self) -> u64 {
         self.state.lock().codec_epoch
     }
@@ -1107,6 +1116,7 @@ struct CodecMeta {
     codec_epoch: u64,
     convert_p7_to_81: bool,
     has_hdr_static_info: bool,
+    nominal_fps: Option<f32>,
 }
 
 struct CodecSession {
@@ -1166,6 +1176,7 @@ struct HeldOutput<'a> {
 enum SessionOutcome {
     Retire,
     Reconfigure,
+    SurfaceChanged,
     SurfaceLost,
 }
 
@@ -1327,16 +1338,35 @@ fn run_codec_session(
             return SessionOutcome::Retire;
         }
 
-        if backend.current_surface_id() != Some(meta.bound_surface_id) {
-            if let Some(held) = held_output.take() {
-                let _ = codec.release_output_buffer(held.buffer, false);
+        if backend.is_suspended() {
+            if let Some(held) = held_output.take()
+                && let Err(e) = codec.release_output_buffer(held.buffer, false)
+            {
+                video_log(&format!("release output buffer on suspend: {e:?}"));
             }
             return SessionOutcome::SurfaceLost;
         }
 
+        let current_surf = backend.current_surface_id();
+        if current_surf != Some(meta.bound_surface_id) {
+            if let Some(held) = held_output.take()
+                && let Err(e) = codec.release_output_buffer(held.buffer, false)
+            {
+                video_log(&format!("release output buffer on surface change: {e:?}"));
+            }
+            return if current_surf.is_some() {
+                SessionOutcome::SurfaceChanged
+            } else {
+                SessionOutcome::SurfaceLost
+            };
+        }
+
         if let Some(req) = &req_opt {
-            let is_new_request = req.producer != meta.current_producer
-                || req.output_revision != meta.output_revision;
+            let current_rev = backend.video_output().revision;
+            let is_stale_revision = req.output_revision != current_rev;
+            let is_new_request = !is_stale_revision
+                && (req.producer != meta.current_producer
+                    || req.output_revision != meta.output_revision);
 
             if is_new_request {
                 match &req.target {
@@ -1628,7 +1658,9 @@ fn run_codec_session(
                         mailbox.discard_owner_input(stale);
                     }
                 } else if let Some(req) = &req_opt {
-                    if req.control.cancelled(held_peek, req.seek_generation) {
+                    if req.control.cancelled(held_peek, req.seek_generation)
+                        || req.output_revision != backend.video_output().revision
+                    {
                         if let Some(stale) = mailbox.take_input_for_owner() {
                             mailbox.discard_owner_input(stale);
                         }
@@ -2011,6 +2043,81 @@ fn teardown_codec_resources(
     Ok(())
 }
 
+/// Attempts an in-place `AMediaCodec_setOutputSurface` (Android API 23+) swap
+/// so an active hardware/platform decoder survives a PiP/window surface swap
+/// without codec teardown and reallocation.
+///
+/// On any failure (retired surface, lease contention, or OEM codec rejection),
+/// the candidate lease is released cleanly and `false` is returned so the
+/// caller falls back to full teardown + fresh codec configuration.
+fn try_rebind_codec_output_surface(
+    session: &mut CodecSession,
+    backend: &BackendView,
+    mailbox: &VideoMailbox,
+    frame_rate_mode: FrameRateMode,
+    current_window: &mut Option<NativeWindow>,
+    active_lease: &mut Option<SurfaceBindingLease>,
+    current_binding: &mut Option<Arc<SurfaceBinding>>,
+) -> bool {
+    if backend.is_suspended() {
+        return false;
+    }
+    let Some(new_binding) = backend.video_surface_binding() else {
+        return false;
+    };
+    if new_binding.id() == session.meta.bound_surface_id || new_binding.is_retiring() {
+        return false;
+    }
+    let Ok(new_lease) = new_binding.try_acquire_lease() else {
+        return false;
+    };
+    let Ok(new_window) = backend.import_window_for_lease(&new_lease) else {
+        new_lease.release_healthy();
+        return false;
+    };
+    let out = backend.video_output();
+    if backend.is_suspended()
+        || !out.available
+        || backend.current_surface_id() != Some(new_binding.id())
+    {
+        drop(new_window);
+        new_lease.release_healthy();
+        return false;
+    }
+    if frame_rate_mode != FrameRateMode::Off
+        && let Some(fps) = session.meta.nominal_fps
+    {
+        super::surface::set_window_frame_rate(
+            &new_window,
+            fps,
+            frame_rate_mode == FrameRateMode::Seamless,
+        );
+    }
+    match session.codec.set_output_surface(&new_window) {
+        Ok(()) => {
+            drop(current_window.take());
+            if let Some(old_lease) = active_lease.take() {
+                old_lease.release_healthy();
+            }
+            *current_window = Some(new_window);
+            *active_lease = Some(new_lease);
+            *current_binding = Some(new_binding.clone());
+            session.meta.bound_surface_id = new_binding.id();
+            session.meta.output_revision = out.revision;
+            session.meta.codec_epoch = mailbox.bump_codec_epoch();
+            true
+        }
+        Err(e) => {
+            video_log(&format!(
+                "set_output_surface failed ({e:?}); falling back to codec reconfigure"
+            ));
+            drop(new_window);
+            new_lease.release_healthy();
+            false
+        }
+    }
+}
+
 fn run_video_owner(
     mailbox: Arc<VideoMailbox>,
     backend: BackendView,
@@ -2082,6 +2189,35 @@ fn run_video_owner(
                     )?;
                     drop(current_binding.take());
                     return Ok(());
+                }
+                SessionOutcome::SurfaceChanged => {
+                    if try_rebind_codec_output_surface(
+                        session,
+                        &backend,
+                        &mailbox,
+                        frame_rate_mode,
+                        &mut current_window,
+                        &mut active_lease,
+                        &mut current_binding,
+                    ) {
+                        eos_input_queued = None;
+                        accepted_in_flight = false;
+                        continue;
+                    }
+                    teardown_codec_resources(
+                        active_codec.take(),
+                        &mut current_window,
+                        &mut active_lease,
+                        false,
+                    )?;
+                    drop(current_binding.take());
+                    sw_frame_info = None;
+                    applied_sw_geometry = None;
+                    yv12_rejected = false;
+                    applied_request_key = None;
+                    eos_input_queued = None;
+                    accepted_in_flight = false;
+                    continue;
                 }
                 SessionOutcome::Reconfigure | SessionOutcome::SurfaceLost => {
                     if let Err(e) = teardown_codec_resources(
@@ -2849,8 +2985,9 @@ fn configure_and_start_codec(
         None => return Err(VideoError::Unsupported),
     };
 
+    let nominal_fps = resolve_nominal_fps(params);
     if frame_rate_mode != FrameRateMode::Off {
-        if let Some(fps) = resolve_nominal_fps(params) {
+        if let Some(fps) = nominal_fps {
             super::surface::set_window_frame_rate(window, fps, frame_rate_mode == FrameRateMode::Seamless);
         }
     }
@@ -2948,6 +3085,7 @@ fn configure_and_start_codec(
                                     codec_epoch,
                                     convert_p7_to_81,
                                     has_hdr_static_info,
+                                    nominal_fps,
                                 },
                             });
                         } else {
@@ -3017,6 +3155,7 @@ fn configure_and_start_codec(
                 codec_epoch,
                 convert_p7_to_81,
                 has_hdr_static_info,
+                nominal_fps,
             },
         }),
         Err(e) => Err(VideoError::Sink(SinkError::Fallback(format!(

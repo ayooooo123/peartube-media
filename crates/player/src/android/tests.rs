@@ -1034,3 +1034,69 @@ fn suspended_subtitle_owner_does_not_contend_with_replacement_lease() {
     let _ = live.retire();
 }
 
+#[test]
+fn compressed_request_seeds_mailbox_present_from_without_clobbering_explicit_updates() {
+    let mailbox = Arc::new(VideoMailbox::new());
+    let control = TestControl::new();
+    let p1 = ProducerId(501);
+    mailbox.set_request(VideoRequest {
+        producer: p1,
+        seek_generation: 1,
+        output_revision: 1,
+        target: VideoTarget::Compressed {
+            params: test_params(),
+            ready: PictureReady::new(|_| {}),
+            present_from: Duration::from_millis(2_500),
+        },
+        deadline: Instant::now() + Duration::from_secs(5),
+        control: control.clone(),
+    });
+    assert_eq!(
+        mailbox.present_from_for_test(),
+        Duration::from_millis(2_500),
+        "new compressed request must seed mailbox present_from"
+    );
+
+    // Explicit keyed update must stick across repeated polls of the same request.
+    mailbox
+        .present_from(p1, Duration::from_millis(3_100))
+        .expect("keyed present_from update");
+    mailbox.set_request(VideoRequest {
+        producer: p1,
+        seek_generation: 1,
+        output_revision: 1,
+        target: VideoTarget::Compressed {
+            params: test_params(),
+            ready: PictureReady::new(|_| {}),
+            present_from: Duration::from_millis(2_500),
+        },
+        deadline: Instant::now() + Duration::from_secs(5),
+        control: control.clone(),
+    });
+    assert_eq!(
+        mailbox.present_from_for_test(),
+        Duration::from_millis(3_100),
+        "repeated poll for same producer must not overwrite explicit present_from"
+    );
+
+    // A replacement producer on a new surface revision re-seeds present_from cleanly.
+    let p2 = ProducerId(502);
+    mailbox.set_request(VideoRequest {
+        producer: p2,
+        seek_generation: 1,
+        output_revision: 2,
+        target: VideoTarget::Compressed {
+            params: test_params(),
+            ready: PictureReady::new(|_| {}),
+            present_from: Duration::from_millis(4_200),
+        },
+        deadline: Instant::now() + Duration::from_secs(5),
+        control,
+    });
+    assert_eq!(
+        mailbox.present_from_for_test(),
+        Duration::from_millis(4_200),
+        "replacement surface producer must seed its updated present_from"
+    );
+}
+
