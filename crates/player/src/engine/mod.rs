@@ -19,6 +19,7 @@ mod aspect;
 mod captions;
 mod entry;
 mod decode_order;
+mod timeline;
 pub mod mkv_meta;
 pub use captions::{CAPTIONS_608, CAPTIONS_708};
 
@@ -1114,7 +1115,7 @@ fn run_player_pipeline(
             }
         }
     };
-    let mut demuxer = decode_order::wrap(demuxer);
+    let mut demuxer = decode_order::wrap(timeline::wrap(demuxer));
 
     // 4. Streams (cap 64; drop video tracks above the size limits).
     let streams_all = demuxer.streams();
