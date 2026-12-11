@@ -74,19 +74,19 @@ jobs:
             --skip subtitles_whose_media_ended_first_still_end_cleared
       - name: Run full host-runnable player integration test suite
         run: |
-          for t in \
-            android_clock \
-            android_vsync \
-            audio_trim \
-            background_audio \
-            byte_source \
-            live_start_pts \
-            mp4_chapters \
-            pixel_aspect \
-            stabilization_wave1 \
-            subtitle_compose \
-            webvtt_placement \
-            webvtt_style; do
+          # Run ALL fixture-independent host integration targets (includes PR #18's
+          # pip_surface_rebind; explicitly skips only FATE/external-media/platform-only).
+          for t in $(find crates/player/tests -name '*.rs' \
+            ! -name 'dune_lossless.rs' \
+            ! -name 'iron_man_relay_smooth.rs' \
+            ! -name 'damaged_video.rs' \
+            ! -name 'prepared_frames.rs' \
+            ! -name 'subtitle_timing.rs' \
+            ! -name 'android_lifecycle.rs' \
+            ! -name 'bitmap.rs' \
+            ! -name 'scripted.rs' \
+            ! -name 'seek_preroll.rs' \
+            ! -name 'video_callback_policy.rs' | sed 's|.*/||;s|\.rs$||' | sort); do
             echo "=== player integration test: $t ==="
             cargo test -p player --test "$t"
           done
