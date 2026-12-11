@@ -810,10 +810,22 @@ impl SharedState {
             self.transport_cv.wait_for(&mut t, Duration::from_millis(5));
         }
         while !t.running && !self.superseded(seen_seek, retired) {
-            if self.transport_cv.wait_for(&mut t, Duration::from_millis(50)).timed_out() {
-                break; // bounded retry delay expires while buffering; caller can retry or fail
-            }
+            self.transport_cv.wait(&mut t);
         }
+        !self.superseded(seen_seek, retired)
+    }
+
+    /// A short bounded wait for a reopen retry after a sink refused a write.
+    /// Unlike `wait_output`, it does not wait for the clock to run: while
+    /// buffering the audio lane is what would prime it, so a reopen that
+    /// blocked on the held clock would deadlock. The bound lets the retry
+    /// fail and report instead. False when the caller's PCM is stale.
+    pub(super) fn wait_reopen(&self, seen_seek: u64, retired: &AtomicBool) -> bool {
+        let mut t = self.transport.lock();
+        if self.superseded(seen_seek, retired) {
+            return false;
+        }
+        let _ = self.transport_cv.wait_for(&mut t, Duration::from_millis(50));
         !self.superseded(seen_seek, retired)
     }
 

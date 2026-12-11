@@ -76,26 +76,36 @@ jobs:
             --skip subtitles_whose_media_ended_first_still_end_cleared
       - name: Run full host-runnable player integration test suite
         run: |
-          # fixture-independent (incl. pip_surface_rebind per Sol); FATE/pinned in lib --skip.
+          # fixture-independent (incl. pip_surface_rebind per Sol). FATE/pinned/corpus
+          # tests (gapless, lpcm, webvtt) stay out: those assets are not provisioned.
           for t in \
             android_clock \
             android_vsync \
             audio_trim \
             background_audio \
             byte_source \
-            gapless \
             live_start_pts \
-            lpcm \
             mp4_chapters \
-            pixel_aspect \
             pip_surface_rebind \
+            pixel_aspect \
             stabilization_wave1 \
+            subtitle_av \
             subtitle_compose \
-            webvtt \
             webvtt_placement \
             webvtt_style; do
             echo "=== player integration test: $t ==="
-            cargo test -p player --test "$t"
+            if [ "$t" = "subtitle_av" ]; then
+              # Mixed binary: run only its fixture-independent cases; the rest need
+              # the pinned FFmpeg build or the FATE sub/pgs_sub.sup sample.
+              cargo test -p player --test subtitle_av -- \
+                --skip subtitles_demuxed_ahead_of_the_audio_never_stall_it \
+                --skip a_subtitle_switch_never_seeks \
+                --skip selecting_embedded_subrip_and_ass_draws_caption_pixels \
+                --skip overlapping_text_cues_stay_bounded_beside_1440p_video \
+                --skip subtitles_joined_by_audio_end_cleared
+            else
+              cargo test -p player --test "$t"
+            fi
           done
       - name: Run clippy on player (all targets) and demux-misc
         run: |

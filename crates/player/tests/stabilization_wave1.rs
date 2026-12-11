@@ -1,6 +1,6 @@
 //! Regression tests for PearTube Media Stabilization Wave 1 audit must-fixes.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::task::Poll;
 use std::time::Duration;
@@ -38,10 +38,9 @@ fn make_pcm_wav(sample_rate: u32, channels: u16, num_frames: u32) -> Vec<u8> {
     out
 }
 
-fn make_ivf_with_extreme_pts() -> Vec<u8> {
-    // rate=1, scale=3 -> time_base = 3/1s; frame 0 at pts=0 establishes the
-    // timeline origin, frame 1 at pts=i64::MAX -> 2.76e19 s > u64::MAX s,
-    // and frame 2 at pts=1 verifies the video thread survives and keeps playing.
+fn make_ivf(pts: &[i64]) -> Vec<u8> {
+    // rate=1, scale=3 -> time_base = 3/1s per tick. A pts of i64::MAX maps to
+    // 2.76e19 s, beyond the media cap; such a frame's end must be rejected.
     let mut out = Vec::new();
     out.extend_from_slice(b"DKIF");
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -51,10 +50,10 @@ fn make_ivf_with_extreme_pts() -> Vec<u8> {
     out.extend_from_slice(&64u16.to_le_bytes());
     out.extend_from_slice(&1u32.to_le_bytes()); // rate
     out.extend_from_slice(&3u32.to_le_bytes()); // scale
-    out.extend_from_slice(&3u32.to_le_bytes()); // nb_frames
+    out.extend_from_slice(&(pts.len() as u32).to_le_bytes()); // nb_frames
     out.extend_from_slice(&0u32.to_le_bytes());
     let payload = [0x00u8, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x00, 0x40, 0x00];
-    for pts in [0i64, i64::MAX, 1i64] {
+    for &pts in pts {
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         out.extend_from_slice(&pts.to_le_bytes());
         out.extend_from_slice(&payload);
@@ -84,6 +83,141 @@ impl ByteSource for VecByteSource {
 
     fn extension_hint(&self) -> Option<&str> {
         self.ext.as_deref()
+    }
+}
+
+/// A video sink that panics on its first `output()` probe: a terminal failure
+/// on the video thread.
+struct PanickingVideoSink;
+impl VideoSink for PanickingVideoSink {
+    fn output(&self) -> VideoOutput {
+        panic!("injected video thread panic");
+    }
+    fn poll_transition(&mut self, _: &VideoRequest) -> Poll<Result<VideoMode, VideoError>> {
+        Poll::Pending
+    }
+    fn push_packet(
+        &mut self,
+        _: ProducerId,
+        _: &mut Option<Packet>,
+        _: Duration,
+        _: bool,
+    ) -> Result<(), VideoError> {
+        Ok(())
+    }
+    fn push_frame(
+        &mut self,
+        _: ProducerId,
+        _: &mut Option<VideoFrame>,
+        _: Duration,
+    ) -> Result<(), VideoError> {
+        Ok(())
+    }
+    fn present_from(&mut self, _: ProducerId, _: Duration) -> Result<(), VideoError> {
+        Ok(())
+    }
+    fn set_playing(&mut self, _: ProducerId, _: bool) -> Result<(), VideoError> {
+        Ok(())
+    }
+    fn frame_lead(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn poll_finish(&mut self, _: ProducerId) -> Poll<Result<(), VideoError>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+struct PanickingVideoBackend {
+    inner: Arc<Headless>,
+}
+impl Backend for PanickingVideoBackend {
+    fn audio(&self) -> Box<dyn AudioSink> {
+        self.inner.audio()
+    }
+    fn video(&self, _clock: Arc<dyn Clock>) -> Box<dyn VideoSink> {
+        Box::new(PanickingVideoSink)
+    }
+    fn subtitles(&self) -> Box<dyn SubtitleSink> {
+        self.inner.subtitles()
+    }
+}
+
+/// A compressed-video sink that accepts every pushed packet and counts them,
+/// so a fake VP8 payload plays without a real decoder.
+struct AcceptingCompressedVideoSink {
+    ready: Option<PictureReady>,
+    pushed: Arc<AtomicUsize>,
+}
+impl VideoSink for AcceptingCompressedVideoSink {
+    fn output(&self) -> VideoOutput {
+        VideoOutput {
+            available: true,
+            revision: 1,
+        }
+    }
+    fn poll_transition(&mut self, req: &VideoRequest) -> Poll<Result<VideoMode, VideoError>> {
+        if let VideoTarget::Compressed { ready, .. } = &req.target {
+            self.ready = Some(ready.clone());
+            return Poll::Ready(Ok(VideoMode::Compressed));
+        }
+        Poll::Ready(Ok(VideoMode::Frames))
+    }
+    fn push_packet(
+        &mut self,
+        _: ProducerId,
+        packet: &mut Option<Packet>,
+        pts: Duration,
+        _: bool,
+    ) -> Result<(), VideoError> {
+        let _ = packet.take();
+        self.pushed.fetch_add(1, Ordering::SeqCst);
+        if let Some(ready) = self.ready.take() {
+            ready.ready(pts);
+        }
+        Ok(())
+    }
+    fn push_frame(
+        &mut self,
+        _: ProducerId,
+        frame: &mut Option<VideoFrame>,
+        pts: Duration,
+    ) -> Result<(), VideoError> {
+        let _ = frame.take();
+        if let Some(ready) = self.ready.take() {
+            ready.ready(pts);
+        }
+        Ok(())
+    }
+    fn present_from(&mut self, _: ProducerId, _: Duration) -> Result<(), VideoError> {
+        Ok(())
+    }
+    fn set_playing(&mut self, _: ProducerId, _: bool) -> Result<(), VideoError> {
+        Ok(())
+    }
+    fn frame_lead(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn poll_finish(&mut self, _: ProducerId) -> Poll<Result<(), VideoError>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+struct CompressedBackend {
+    headless: Arc<Headless>,
+    pushed: Arc<AtomicUsize>,
+}
+impl Backend for CompressedBackend {
+    fn audio(&self) -> Box<dyn AudioSink> {
+        self.headless.audio()
+    }
+    fn video(&self, _: Arc<dyn Clock>) -> Box<dyn VideoSink> {
+        Box::new(AcceptingCompressedVideoSink {
+            ready: None,
+            pushed: Arc::clone(&self.pushed),
+        })
+    }
+    fn subtitles(&self) -> Box<dyn SubtitleSink> {
+        self.headless.subtitles()
     }
 }
 
@@ -143,8 +277,7 @@ fn pipeline_thread_panic_reports_error_and_wakes_wait() {
         bytes: wav,
         ext: Some("wav".into()),
     });
-    let saw_error = Arc::new(AtomicBool::new(false));
-    let saw_error_cb = Arc::clone(&saw_error);
+    let (err_tx, err_rx) = mpsc::channel();
     let backend: Arc<dyn Backend> = Arc::new(PanickingAudioBackend {
         inner: Headless::new(),
     });
@@ -154,8 +287,8 @@ fn pipeline_thread_panic_reports_error_and_wakes_wait() {
         Arc::new(codecs::context()),
         PlayerOptions::default(),
         move |ev| {
-            if matches!(ev, Event::Error(_)) {
-                saw_error_cb.store(true, Ordering::SeqCst);
+            if let Event::Error(e) = ev {
+                let _ = err_tx.send(e);
             }
         },
     ));
@@ -169,89 +302,23 @@ fn pipeline_thread_panic_reports_error_and_wakes_wait() {
         "expected pipeline panic error, got {:?}",
         state.error
     );
-    assert!(saw_error.load(Ordering::SeqCst), "Event::Error must be emitted");
+    // A terminal failure wakes `wait` before dispatching the error callback,
+    // so observe the event on its own channel instead of requiring an
+    // ordering opposite to the fix.
+    let err = err_rx.recv_timeout(Duration::from_secs(5)).expect("Event::Error must be emitted");
+    assert!(err.contains("injected pipeline panic"), "expected panic error, got {err:?}");
 }
 
 /// #3 (video thread): A panic on the video thread must set `state.error`,
 /// emit `Event::Error`, and wake `Player::wait()`.
 #[test]
 fn video_thread_panic_reports_error_and_wakes_wait() {
-    struct PanickingVideoSink;
-    impl VideoSink for PanickingVideoSink {
-        fn output(&self) -> VideoOutput {
-            panic!("injected video thread panic");
-        }
-        fn poll_transition(&mut self, _: &VideoRequest) -> Poll<Result<VideoMode, VideoError>> {
-            Poll::Pending
-        }
-        fn push_packet(
-            &mut self,
-            _: ProducerId,
-            _: &mut Option<Packet>,
-            _: Duration,
-            _: bool,
-        ) -> Result<(), VideoError> {
-            Ok(())
-        }
-        fn push_frame(
-            &mut self,
-            _: ProducerId,
-            _: &mut Option<VideoFrame>,
-            _: Duration,
-        ) -> Result<(), VideoError> {
-            Ok(())
-        }
-        fn present_from(&mut self, _: ProducerId, _: Duration) -> Result<(), VideoError> {
-            Ok(())
-        }
-        fn set_playing(&mut self, _: ProducerId, _: bool) -> Result<(), VideoError> {
-            Ok(())
-        }
-        fn frame_lead(&self) -> Duration {
-            Duration::ZERO
-        }
-        fn poll_finish(&mut self, _: ProducerId) -> Poll<Result<(), VideoError>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    struct PanickingVideoBackend {
-        inner: Arc<Headless>,
-    }
-    impl Backend for PanickingVideoBackend {
-        fn audio(&self) -> Box<dyn AudioSink> {
-            self.inner.audio()
-        }
-        fn video(&self, _clock: Arc<dyn Clock>) -> Box<dyn VideoSink> {
-            Box::new(PanickingVideoSink)
-        }
-        fn subtitles(&self) -> Box<dyn SubtitleSink> {
-            self.inner.subtitles()
-        }
-    }
-
-    let mut ivf = Vec::new();
-    ivf.extend_from_slice(b"DKIF");
-    ivf.extend_from_slice(&0u16.to_le_bytes());
-    ivf.extend_from_slice(&32u16.to_le_bytes());
-    ivf.extend_from_slice(b"VP80");
-    ivf.extend_from_slice(&64u16.to_le_bytes());
-    ivf.extend_from_slice(&64u16.to_le_bytes());
-    ivf.extend_from_slice(&30u32.to_le_bytes());
-    ivf.extend_from_slice(&1u32.to_le_bytes());
-    ivf.extend_from_slice(&1u32.to_le_bytes());
-    ivf.extend_from_slice(&0u32.to_le_bytes());
-    let payload = [0x00u8, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x00, 0x40, 0x00];
-    ivf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    ivf.extend_from_slice(&0i64.to_le_bytes());
-    ivf.extend_from_slice(&payload);
-
+    let ivf = make_ivf(&[0]);
     let src: Arc<dyn ByteSource> = Arc::new(VecByteSource {
         bytes: ivf,
         ext: Some("ivf".into()),
     });
-    let saw_error = Arc::new(AtomicBool::new(false));
-    let saw_error_cb = Arc::clone(&saw_error);
+    let (err_tx, err_rx) = mpsc::channel();
     let backend: Arc<dyn Backend> = Arc::new(PanickingVideoBackend {
         inner: Headless::new(),
     });
@@ -261,8 +328,8 @@ fn video_thread_panic_reports_error_and_wakes_wait() {
         Arc::new(codecs::context()),
         PlayerOptions::default(),
         move |ev| {
-            if matches!(ev, Event::Error(_)) {
-                saw_error_cb.store(true, Ordering::SeqCst);
+            if let Event::Error(e) = ev {
+                let _ = err_tx.send(e);
             }
         },
     ));
@@ -276,7 +343,11 @@ fn video_thread_panic_reports_error_and_wakes_wait() {
         "expected video thread panic error, got {:?}",
         state.error
     );
-    assert!(saw_error.load(Ordering::SeqCst), "Event::Error must be emitted");
+    // A terminal failure wakes `wait` before dispatching the error callback,
+    // so observe the event on its own channel instead of requiring an
+    // ordering opposite to the fix.
+    let err = err_rx.recv_timeout(Duration::from_secs(5)).expect("Event::Error must be emitted");
+    assert!(err.contains("injected video thread panic"), "expected panic error, got {err:?}");
 }
 
 /// #1: Seeking to `Duration::MAX` must clamp safely and never panic on `Duration` addition overflow.
@@ -306,84 +377,7 @@ fn seek_duration_max_does_not_overflow_or_hang() {
 /// must not panic in `Duration::from_secs_f64`.
 #[test]
 fn extreme_ivf_pts_does_not_panic_in_duration_conversion() {
-    struct AcceptingCompressedVideoSink {
-        ready: Option<PictureReady>,
-        pushed: Arc<AtomicUsize>,
-    }
-    impl VideoSink for AcceptingCompressedVideoSink {
-        fn output(&self) -> VideoOutput {
-            VideoOutput {
-                available: true,
-                revision: 1,
-            }
-        }
-        fn poll_transition(&mut self, req: &VideoRequest) -> Poll<Result<VideoMode, VideoError>> {
-            if let VideoTarget::Compressed { ready, .. } = &req.target {
-                self.ready = Some(ready.clone());
-                return Poll::Ready(Ok(VideoMode::Compressed));
-            }
-            Poll::Ready(Ok(VideoMode::Frames))
-        }
-        fn push_packet(
-            &mut self,
-            _: ProducerId,
-            packet: &mut Option<Packet>,
-            pts: Duration,
-            _: bool,
-        ) -> Result<(), VideoError> {
-            let _ = packet.take();
-            self.pushed.fetch_add(1, Ordering::SeqCst);
-            if let Some(ready) = self.ready.take() {
-                ready.ready(pts);
-            }
-            Ok(())
-        }
-        fn push_frame(
-            &mut self,
-            _: ProducerId,
-            frame: &mut Option<VideoFrame>,
-            pts: Duration,
-        ) -> Result<(), VideoError> {
-            let _ = frame.take();
-            if let Some(ready) = self.ready.take() {
-                ready.ready(pts);
-            }
-            Ok(())
-        }
-        fn present_from(&mut self, _: ProducerId, _: Duration) -> Result<(), VideoError> {
-            Ok(())
-        }
-        fn set_playing(&mut self, _: ProducerId, _: bool) -> Result<(), VideoError> {
-            Ok(())
-        }
-        fn frame_lead(&self) -> Duration {
-            Duration::ZERO
-        }
-        fn poll_finish(&mut self, _: ProducerId) -> Poll<Result<(), VideoError>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    struct CompressedBackend {
-        headless: Arc<Headless>,
-        pushed: Arc<AtomicUsize>,
-    }
-    impl Backend for CompressedBackend {
-        fn audio(&self) -> Box<dyn AudioSink> {
-            self.headless.audio()
-        }
-        fn video(&self, _: Arc<dyn Clock>) -> Box<dyn VideoSink> {
-            Box::new(AcceptingCompressedVideoSink {
-                ready: None,
-                pushed: Arc::clone(&self.pushed),
-            })
-        }
-        fn subtitles(&self) -> Box<dyn SubtitleSink> {
-            self.headless.subtitles()
-        }
-    }
-
-    let ivf = make_ivf_with_extreme_pts();
+    let ivf = make_ivf(&[0, i64::MAX, 1]);
     let src: Arc<dyn ByteSource> = Arc::new(VecByteSource {
         bytes: ivf,
         ext: Some("ivf".into()),
@@ -412,6 +406,46 @@ fn extreme_ivf_pts_does_not_panic_in_duration_conversion() {
         pushed.load(Ordering::SeqCst),
         2,
         "video thread must survive extreme PTS frame and still push both valid frames"
+    );
+}
+
+/// #2b: The bad end FIRST (before any good data establishes a trusted end)
+/// must be rejected so the good frames still play out to a finite tail.
+#[test]
+fn bad_packet_end_first_does_not_poison_trusted_end() {
+    let ivf = make_ivf(&[i64::MAX, 0, 1]);
+    let src: Arc<dyn ByteSource> = Arc::new(VecByteSource {
+        bytes: ivf,
+        ext: Some("ivf".into()),
+    });
+    let pushed = Arc::new(AtomicUsize::new(0));
+    let backend: Arc<dyn Backend> = Arc::new(CompressedBackend {
+        headless: Headless::new(),
+        pushed: Arc::clone(&pushed),
+    });
+    let player = Arc::new(Player::open_source(
+        src,
+        backend,
+        Arc::new(codecs::context()),
+        PlayerOptions::default(),
+        |_| {},
+    ));
+    let state = wait_with_timeout(Arc::clone(&player), Duration::from_secs(5))
+        .expect("bad first end must not panic or hang");
+    assert!(
+        state.error.is_none(),
+        "bad first end should be dropped without panicking, got {:?}",
+        state.error
+    );
+    assert!(state.ended, "bad first end must still reach EOF");
+    assert!(
+        state.position < Duration::from_secs(60),
+        "bad first end must leave a finite tail, got {:?}",
+        state.position
+    );
+    assert!(
+        pushed.load(Ordering::SeqCst) >= 2,
+        "both good frames must still reach the sink"
     );
 }
 
@@ -592,7 +626,135 @@ fn free_running_clock_max_position_pause_does_not_overflow() {
     let clock = FreeRunningClock::new();
     clock.set_position(Duration::MAX);
     clock.play();
+    // The clock must advance while playing; pause then saturates the add.
+    std::thread::sleep(Duration::from_millis(20));
     clock.pause();
-    let now = clock.now().unwrap_or(Duration::ZERO);
-    assert!(now <= Duration::MAX, "pause after MAX must saturate (item 2)");
+    assert_eq!(clock.now(), Some(Duration::MAX), "pause after MAX must saturate (item 2)");
+}
+
+/// #3: A terminal failure wakes `Player::wait` before the error callback runs:
+/// `wait` must return even while `on_event(Error)` is parked on the pipeline.
+#[test]
+fn wait_wakes_before_blocking_terminal_callback() {
+    use parking_lot::{Condvar, Mutex};
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_cb = Arc::clone(&release);
+    let player = Arc::new(Player::open(
+        "/nonexistent/gated_terminal_failure",
+        Headless::new(),
+        Arc::new(codecs::context()),
+        PlayerOptions::default(),
+        move |ev| {
+            if matches!(ev, Event::Error(_)) {
+                let _ = entered_tx.send(());
+                // Park the callback until the test observes `wait` return.
+                let mut released = release_cb.0.lock();
+                while !*released {
+                    release_cb.1.wait(&mut released);
+                }
+            }
+        },
+    ));
+
+    // The terminal failure happened and its callback is parked.
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("terminal callback must run");
+
+    // `wait` must wake while the callback is still parked: the failure is
+    // published before the callback runs.
+    let waiter = Arc::clone(&player);
+    let (state_tx, state_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let state = waiter.wait();
+        let _ = state_tx.send(state);
+    });
+    let state = state_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("wait must wake before the blocked terminal callback");
+    assert!(state.error.is_some(), "terminal failure must be reported");
+
+    // Release the callback so the pipeline thread can finish.
+    let mut released = release.0.lock();
+    *released = true;
+    release.1.notify_all();
+}
+
+/// #3: With a live source and a failed but not-yet-dropped Player, a terminal
+/// failure must cancel the blocked source read: the demux stops reading
+/// before `Player::drop`.
+#[test]
+fn terminal_failure_stops_live_demux_read_before_drop() {
+    use parking_lot::{Condvar, Mutex};
+
+    struct GatedLiveSource {
+        ivf: Vec<u8>,
+        cancelled: Arc<(Mutex<bool>, Condvar)>,
+        cancel_count: Arc<AtomicUsize>,
+    }
+    impl ByteSource for GatedLiveSource {
+        fn size(&self) -> Option<u64> {
+            None // live: unbounded
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let start = usize::try_from(offset).unwrap_or(self.ivf.len());
+            if start < self.ivf.len() {
+                let take = buf.len().min(self.ivf.len() - start);
+                buf[..take].copy_from_slice(&self.ivf[start..start + take]);
+                return Ok(take);
+            }
+            // Past the delivered bytes: park like a live stream waiting for
+            // more data until `cancel` unblocks us.
+            let mut cancelled = self.cancelled.0.lock();
+            while !*cancelled {
+                self.cancelled.1.wait(&mut cancelled);
+            }
+            Err(std::io::Error::other("cancelled"))
+        }
+        fn cancel(&self) {
+            self.cancel_count.fetch_add(1, Ordering::SeqCst);
+            let mut cancelled = self.cancelled.0.lock();
+            *cancelled = true;
+            self.cancelled.1.notify_all();
+        }
+    }
+
+    // Deliver a full probe window (~256 KiB) so `probe_container` sees the
+    // VP8 stream, then park: the live source has nothing further.
+    let pts: Vec<i64> = (0..14_000).collect();
+    let cancelled = Arc::new((Mutex::new(false), Condvar::new()));
+    let cancel_count = Arc::new(AtomicUsize::new(0));
+    let src: Arc<dyn ByteSource> = Arc::new(GatedLiveSource {
+        ivf: make_ivf(&pts),
+        cancelled,
+        cancel_count: Arc::clone(&cancel_count),
+    });
+    let backend: Arc<dyn Backend> = Arc::new(PanickingVideoBackend {
+        inner: Headless::new(),
+    });
+    let player = Arc::new(Player::open_source(
+        src,
+        backend,
+        Arc::new(codecs::context()),
+        PlayerOptions::default(),
+        |_| {},
+    ));
+    let state = wait_with_timeout(Arc::clone(&player), Duration::from_secs(5))
+        .expect("video panic on a live source must wake Player::wait()");
+    assert!(
+        state
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("injected video thread panic")),
+        "expected video panic error, got {:?}",
+        state.error
+    );
+    // The terminal failure canceled the blocked read BEFORE drop: the Player
+    // is still alive here (only `drop` at the end releases it).
+    assert_eq!(
+        cancel_count.load(Ordering::SeqCst),
+        1,
+        "terminal failure must cancel the blocked live read exactly once before drop"
+    );
+    drop(player);
 }
