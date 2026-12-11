@@ -79,7 +79,7 @@ impl FreeRunningClock {
             if let Some(start_ns) = inner.start_mono_ns {
                 let now_ns = current_monotonic_ns();
                 let elapsed_ns = (now_ns - start_ns).max(0) as u64;
-                inner.base_media_time += Duration::from_nanos(elapsed_ns);
+                inner.base_media_time = inner.base_media_time.saturating_add(Duration::from_nanos(elapsed_ns));
             }
             inner.playing = false;
             inner.start_mono_ns = None;

@@ -55,6 +55,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install system FFmpeg for generated fixture integration tests
         run: |
+          # ubuntu-26.04 runner has broken microsoft-prod repo (no longer signed); remove it
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
       - uses: dtolnay/rust-toolchain@stable
@@ -74,30 +76,24 @@ jobs:
             --skip subtitles_whose_media_ended_first_still_end_cleared
       - name: Run full host-runnable player integration test suite
         run: |
-          # Run ALL fixture-independent host integration targets (includes PR #18's
-          # pip_surface_rebind; explicitly skips only FATE/external-media/platform-only).
-          for t in $(find crates/player/tests -name '*.rs' \
-            ! -name 'dune_lossless.rs' \
-            ! -name 'iron_man_relay_smooth.rs' \
-            ! -name 'damaged_video.rs' \
-            ! -name 'prepared_frames.rs' \
-            ! -name 'subtitle_timing.rs' \
-            ! -name 'android_lifecycle.rs' \
-            ! -name 'amr_3gp.rs' \
-            ! -name 'audio_trim_formats.rs' \
-            ! -name 'captions.rs' \
-            ! -name 'channel_identity.rs' \
-            ! -name 'gapless.rs' \
-            ! -name 'headless.rs' \
-            ! -name 'lpcm.rs' \
-            ! -name 'ogg_video.rs' \
-            ! -name 'subtitle_canvas.rs' \
-            ! -name 'subtitle_lifecycle.rs' \
-            ! -name 'webvtt.rs' \
-            ! -name 'bitmap.rs' \
-            ! -name 'scripted.rs' \
-            ! -name 'seek_preroll.rs' \
-            ! -name 'video_callback_policy.rs' | sed 's|.*/||;s|\.rs$||' | sort); do
+          # fixture-independent (incl. pip_surface_rebind per Sol); FATE/pinned in lib --skip.
+          for t in \
+            android_clock \
+            android_vsync \
+            audio_trim \
+            background_audio \
+            byte_source \
+            gapless \
+            live_start_pts \
+            lpcm \
+            mp4_chapters \
+            pixel_aspect \
+            pip_surface_rebind \
+            stabilization_wave1 \
+            subtitle_compose \
+            webvtt \
+            webvtt_placement \
+            webvtt_style; do
             echo "=== player integration test: $t ==="
             cargo test -p player --test "$t"
           done

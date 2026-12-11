@@ -480,7 +480,10 @@ fn packet_end_secs(p: &Packet) -> Option<f64> {
     let start = p.pts.or(p.dts)?;
     let end = start.saturating_add(p.duration.unwrap_or(0).max(0));
     let secs = p.time_base.seconds_of(end);
-    secs.is_finite().then_some(secs)
+    if !secs.is_finite() || secs < 0.0 || secs > time::MAX_MEDIA_DURATION.as_secs_f64() {
+        return None;
+    }
+    Some(secs)
 }
 
 fn chapter_timestamp_to_duration(ts: oxideav_core::Timestamp) -> Option<Duration> {
@@ -1007,9 +1010,9 @@ fn set_error(shared: &SharedState, err: String) {
         }
         shared.failed.store(true, Ordering::SeqCst);
     }
+    shared.condvar.notify_all(); // wake waiters BEFORE callbacks/finish (item 3)
     shared.finish();
     (shared.on_event)(Event::Error(err));
-    shared.condvar.notify_all();
 }
 
 fn set_ended(shared: &SharedState) {
@@ -3626,7 +3629,7 @@ fn write_pcm(
                     retried_after_reopen = true;
                     continue;
                 }
-                return true;
+                return false; // retry failed: retire audio failure instead of presenting silence
             }
         }
     }

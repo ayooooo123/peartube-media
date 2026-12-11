@@ -810,7 +810,9 @@ impl SharedState {
             self.transport_cv.wait_for(&mut t, Duration::from_millis(5));
         }
         while !t.running && !self.superseded(seen_seek, retired) {
-            self.transport_cv.wait(&mut t);
+            if self.transport_cv.wait_for(&mut t, Duration::from_millis(50)).timed_out() {
+                break; // bounded retry delay expires while buffering; caller can retry or fail
+            }
         }
         !self.superseded(seen_seek, retired)
     }
