@@ -181,111 +181,26 @@ unsafe extern "C-unwind" fn release_boxed_bytes(
 }
 
 /// Computes the clipped union bounding box `(x0, y0, x1, y1)` of all valid images.
-fn tight_bounds(images: &[SubtitleImage], video_w: usize, video_h: usize) -> Option<(usize, usize, usize, usize)> {
-    let mut min_x = usize::MAX;
-    let mut min_y = usize::MAX;
-    let mut max_x = 0usize;
-    let mut max_y = 0usize;
-    for img in images {
-        if img.width == 0 || img.height == 0 {
-            continue;
-        }
-        let stride = img.width as usize * 4;
-        if img.rgba.len() < stride.saturating_mul(img.height as usize) {
-            continue;
-        }
-        let x0 = img.x.max(0) as usize;
-        let y0 = img.y.max(0) as usize;
-        let x1 = x0.saturating_add(img.width as usize).min(video_w);
-        let y1 = y0.saturating_add(img.height as usize).min(video_h);
-        if x0 < x1 && y0 < y1 {
-            min_x = min_x.min(x0);
-            min_y = min_y.min(y0);
-            max_x = max_x.max(x1);
-            max_y = max_y.max(y1);
-        }
-    }
-    (min_x < max_x && min_y < max_y).then_some((min_x, min_y, max_x, max_y))
+#[cfg(test)]
+fn tight_bounds(
+    images: &[SubtitleImage],
+    video_w: usize,
+    video_h: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    crate::subtitle_compose::tight_bounds(images, video_w, video_h)
 }
 
-/// Renders the positioned RGBA images into one tight-bounded RGBA bitmap without
-/// allocating a full-frame canvas or copying through `NSData`.
+/// Renders the positioned RGBA images into one tight-bounded premultiplied RGBA
+/// bitmap without allocating a full-frame canvas or copying through `NSData`.
 fn compose(
     images: &[SubtitleImage],
     video_width: u32,
     video_height: u32,
 ) -> Option<(CFRetained<CGImage>, SubtitlePlacement)> {
-    if images.is_empty() || video_width == 0 || video_height == 0 {
-        return None;
-    }
-    let vw = video_width as usize;
-    let vh = video_height as usize;
-    let (bx0, by0, bx1, by1) = tight_bounds(images, vw, vh)?;
-    let w = bx1 - bx0;
-    let h = by1 - by0;
-    // Cap the composition surface (subtitle coordinates are untrusted).
-    if w.checked_mul(h).map(|px| px * 4 > 256 * 1024 * 1024).unwrap_or(true) {
-        return None;
-    }
-    let mut buf = vec![0u8; w * h * 4];
-    for img in images {
-        if img.width == 0 || img.height == 0 {
-            continue;
-        }
-        let stride = img.width as usize * 4;
-        if img.rgba.len() < stride * img.height as usize {
-            continue;
-        }
-        // Straight → premultiplied alpha, then blit with clipping into tight rect.
-        let x0 = img.x.max(0) as usize;
-        let y0 = img.y.max(0) as usize;
-        for row in 0..img.height as usize {
-            let vy = y0 + row;
-            if vy >= by1 {
-                break;
-            }
-            let dy = vy - by0;
-            for col in 0..img.width as usize {
-                let vx = x0 + col;
-                if vx >= bx1 {
-                    break;
-                }
-                let s = row * stride + col * 4;
-                let (r, g, b, a) = (
-                    img.rgba[s] as u16,
-                    img.rgba[s + 1] as u16,
-                    img.rgba[s + 2] as u16,
-                    img.rgba[s + 3] as u16,
-                );
-                if a == 0 {
-                    continue;
-                }
-                let dx = vx - bx0;
-                let d = dy * w * 4 + dx * 4;
-                if a == 255 {
-                    buf[d] = r as u8;
-                    buf[d + 1] = g as u8;
-                    buf[d + 2] = b as u8;
-                    buf[d + 3] = 255;
-                } else {
-                    // Premultiplied "over" onto the pixel below.
-                    let da = buf[d + 3] as u16;
-                    let out_a = a + da * (255 - a) / 255;
-                    let blend = |fg: u16, bg: u16| -> u8 {
-                        if out_a == 0 {
-                            0
-                        } else {
-                            ((fg * a + bg * da * (255 - a) / 255) / out_a) as u8
-                        }
-                    };
-                    buf[d] = blend(r, buf[d] as u16);
-                    buf[d + 1] = blend(g, buf[d + 1] as u16);
-                    buf[d + 2] = blend(b, buf[d + 2] as u16);
-                    buf[d + 3] = out_a as u8;
-                }
-            }
-        }
-    }
+    let (buf, bx0, by0, w_u32, h_u32) =
+        crate::subtitle_compose::compose_premultiplied_tight(images, video_width, video_height)?;
+    let w = w_u32 as usize;
+    let h = h_u32 as usize;
     // Hand buffer ownership directly to CoreGraphics without an NSData copy.
     let boxed = buf.into_boxed_slice();
     let len = boxed.len();
@@ -328,10 +243,10 @@ fn compose(
     let placement = SubtitlePlacement {
         video_w: video_width,
         video_h: video_height,
-        x: bx0 as u32,
-        y: by0 as u32,
-        w: w as u32,
-        h: h as u32,
+        x: bx0,
+        y: by0,
+        w: w_u32,
+        h: h_u32,
     };
     Some((CFRetained::from(image), placement))
 }

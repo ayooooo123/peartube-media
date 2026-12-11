@@ -382,7 +382,7 @@ impl Read for ReadAheadSource {
             }
 
             if let Some(err) = &state.fatal_error {
-                break Err(std::io::Error::new(std::io::ErrorKind::Other, err.clone()));
+                break Err(std::io::Error::other(err.clone()));
             }
 
             if state.eof {

@@ -75,7 +75,7 @@ pub fn probe_m4v(probe: &ProbeData) -> ProbeScore {
             vol += 1;
         } else if temp == SLICE_STARTCODE || temp == EXT_STARTCODE {
             res_main += 1;
-        } else if !(0x1AF < temp && temp < 0x1B7) && !(0x1B9 < temp && temp < 0x1C4) {
+        } else if !(0x1AF < temp && temp < 0x1B7 || 0x1B9 < temp && temp < 0x1C4) {
             res += 1;
         }
     }

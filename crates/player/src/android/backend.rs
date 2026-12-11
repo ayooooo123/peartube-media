@@ -628,8 +628,10 @@ impl Backend for AndroidPlayerScope {
     fn resume(&self) {
         let sinks = self.sinks.lock();
         self.scope.set_suspended(false);
-        if let Some(audio_sink) = sinks.audio.as_ref().and_then(|w| w.upgrade()) {
-            let _ = audio_sink.lock().resume();
+        if let Some(audio_sink) = sinks.audio.as_ref().and_then(|w| w.upgrade())
+            && let Err(e) = audio_sink.lock().resume()
+        {
+            super::audio::log_resume_error(&e);
         }
         if let Some(video_sink) = sinks.video.as_ref().and_then(|w| w.upgrade()) {
             video_sink.lock().on_output_invalidated();

@@ -46,3 +46,64 @@ jobs:
         run: cargo check -p player --lib --tests --target aarch64-linux-android
       - name: Check Android armv7 player tests compile
         run: cargo check -p player --lib --tests --target armv7-linux-androideabi
+
+  full-host-tests:
+    name: Full host test suite & clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system FFmpeg for generated fixture integration tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run full workspace unit tests (non-player crates)
+        run: cargo test --workspace --lib --exclude player
+      - name: Run full player host unit test suite (excluding external FATE samples)
+        run: |
+          cargo test -p player --lib -- \
+            --skip dvb_final_visible_state_expires_at_ffmpeg_end_exactly \
+            --skip dvb_show_replace_and_timeout_clear_match_ffmpeg_exactly \
+            --skip dvd_paired_ps_and_matroska_stop_times_match_ffmpeg_exactly \
+            --skip pgs_show_replace_clear_times_and_canvases_match_ffmpeg_exactly \
+            --skip iec61937_ac3_eac3_dts_dtshd_and_truehd_mat_match_ffmpeg_spdif_byte_for_byte
+      - name: Run full host-runnable player integration test suite
+        run: |
+          for t in \
+            android_clock \
+            android_vsync \
+            audio_trim \
+            background_audio \
+            byte_source \
+            live_start_pts \
+            mp4_chapters \
+            pixel_aspect \
+            prepared_frames \
+            stabilization_wave1 \
+            subtitle_compose \
+            subtitle_timing \
+            webvtt_placement \
+            webvtt_style; do
+            echo "=== player integration test: $t ==="
+            cargo test -p player --test "$t"
+          done
+      - name: Run clippy on player (all targets) and demux-misc
+        run: |
+          cargo clippy -p player --all-targets --no-deps -- \
+            -D warnings \
+            -A unknown_lints \
+            -A clippy::collapsible_if \
+            -A clippy::too_many_arguments \
+            -A clippy::type_complexity \
+            -A clippy::chunks_exact_to_as_chunks
+          cargo clippy -p demux-misc --lib --no-deps -- \
+            -D warnings \
+            -A unknown_lints \
+            -A clippy::collapsible_if \
+            -A clippy::too_many_arguments \
+            -A clippy::type_complexity \
+            -A clippy::chunks_exact_to_as_chunks

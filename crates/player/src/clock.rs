@@ -17,7 +17,12 @@ pub fn current_monotonic_ns() -> i64 {
         unsafe {
             libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
         }
-        (ts.tv_sec as i64) * 1_000_000_000 + (ts.tv_nsec as i64)
+        // `i64::from` widens 32-bit `time_t`/`c_long` (armv7 Android); on
+        // 64-bit targets the source is already `i64`, so silence the lint.
+        #[allow(clippy::useless_conversion)]
+        {
+            i64::from(ts.tv_sec) * 1_000_000_000 + i64::from(ts.tv_nsec)
+        }
     }
     #[cfg(not(unix))]
     {
@@ -109,7 +114,7 @@ impl Clock for FreeRunningClock {
             if let Some(start_ns) = inner.start_mono_ns {
                 let now_ns = current_monotonic_ns();
                 let elapsed_ns = (now_ns - start_ns).max(0) as u64;
-                Some(inner.base_media_time + Duration::from_nanos(elapsed_ns))
+                Some(inner.base_media_time.saturating_add(Duration::from_nanos(elapsed_ns)))
             } else {
                 Some(inner.base_media_time)
             }
@@ -121,9 +126,10 @@ impl Clock for FreeRunningClock {
     fn monotonic_ns_at(&self, at: Duration) -> Option<i64> {
         let inner = self.inner.lock();
         let start_ns = inner.start_mono_ns?;
-        let base_ns = inner.base_media_time.as_nanos() as i64;
-        let at_ns = at.as_nanos() as i64;
-        Some(start_ns + (at_ns - base_ns))
+        let base_ns = i128::try_from(inner.base_media_time.as_nanos()).ok()?;
+        let at_ns = i128::try_from(at.as_nanos()).ok()?;
+        let target_ns = i128::from(start_ns).checked_add(at_ns.checked_sub(base_ns)?)?;
+        i64::try_from(target_ns).ok()
     }
 }
 
@@ -549,5 +555,18 @@ mod master_tests {
         master.release_audio();
         let released = master.now().unwrap();
         assert!(released >= resumed && released < position + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn free_running_clock_does_not_overflow_or_wrap_at_duration_max() {
+        let clock = FreeRunningClock::new();
+        clock.set_position(Duration::MAX);
+        clock.play();
+        std::thread::sleep(Duration::from_millis(2));
+        // Must saturate rather than panicking on Duration addition overflow.
+        let now = clock.now().expect("clock started");
+        assert_eq!(now, Duration::MAX);
+        // Out-of-i64-nanos durations must not silently wrap in monotonic_ns_at.
+        assert_eq!(clock.monotonic_ns_at(Duration::ZERO), None);
     }
 }

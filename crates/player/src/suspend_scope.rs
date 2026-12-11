@@ -36,12 +36,20 @@ impl SuspendScope {
 
     pub(crate) fn set_suspended(&self, suspended: bool) {
         let bit = u64::from(suspended);
-        let _ = self
-            .packed
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |raw| {
-                let next_rev = (raw >> 1).wrapping_add(1);
-                Some((next_rev << 1) | bit)
-            });
+        let mut raw = self.packed.load(Ordering::SeqCst);
+        loop {
+            let next_rev = (raw >> 1).wrapping_add(1);
+            let next = (next_rev << 1) | bit;
+            match self.packed.compare_exchange_weak(
+                raw,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => raw = actual,
+            }
+        }
     }
 
     /// Combines a shared surface [`VideoOutput`] with this scope's suspension
@@ -138,7 +146,7 @@ mod tests {
             suspended.revision, before.revision,
             "suspend must bump output revision atomically"
         );
-        drop(scope1);
+        let _ = scope1;
 
         // Player 2 opens on the same live surface and starts unsuspended.
         let scope2 = SuspendScope::new();

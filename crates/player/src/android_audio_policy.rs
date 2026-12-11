@@ -3,11 +3,25 @@
 //! Kept outside `#[cfg(target_os = "android")]` so host `cargo test` and CI
 //! always compile and exercise the HDMI sink / Dolby MS12 routing invariants.
 
-#![forbid(unsafe_code)]
-
-use crate::backend::{AudioOutputMode, PcmFormat};
+use crate::backend::{AudioOutputMode, PcmFormat, SinkError};
 use crate::iec61937::Iec61937Codec;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Error reported by Android AAudio PCM writes when no open stream is present.
+///
+/// While suspended, `Unavailable` tells the engine to wait for platform resume.
+/// When active (`!suspended`), a missing stream means `flush()` or `resume()`
+/// failed to reopen AAudio (e.g. during a Bluetooth/HDMI route transition) and
+/// must route into the engine's reopen-with-retry path instead of spinning in
+/// `wait_resumed`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn missing_pcm_stream_error(suspended: bool) -> SinkError {
+    if suspended {
+        SinkError::Unavailable
+    } else {
+        SinkError::Fatal("AAudio PCM stream missing while active; reopen required".into())
+    }
+}
 
 // android.media.AudioFormat.ENCODING_* constants (verified with javap against API 36 android.jar).
 pub(crate) const ENCODING_PCM_16BIT: i32 = 2;
@@ -1680,5 +1694,11 @@ mod tests {
         // Stream closed with no replacement installed: nothing to start.
         assert!(!stream_reopened(Some(g2), None));
         assert!(!stream_reopened(None, None));
+    }
+
+    #[test]
+    fn missing_pcm_stream_error_routes_active_failures_to_reopen_not_suspend_spin() {
+        assert!(matches!(missing_pcm_stream_error(true), SinkError::Unavailable));
+        assert!(matches!(missing_pcm_stream_error(false), SinkError::Fatal(_)));
     }
 }

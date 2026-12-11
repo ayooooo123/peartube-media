@@ -343,6 +343,7 @@ impl SharedState {
     /// output from there and enough is buffered. The free clock leads until
     /// the audio plays from `to`.
     pub(super) fn seek_clock(&self, to: Duration) {
+        let to = to.min(super::time::MAX_MEDIA_DURATION);
         self.update(|t| {
             let mut target = self.seek_target.lock();
             t.seek_gen = t.seek_gen.wrapping_add(1);
@@ -377,6 +378,7 @@ impl SharedState {
         deadline: Instant,
         expected_gen: u64,
     ) -> bool {
+        let to = to.min(super::time::MAX_MEDIA_DURATION);
         let mut published = false;
         self.update(|t| {
             let mut target = self.seek_target.lock();
@@ -410,6 +412,7 @@ impl SharedState {
     /// `to`: seek back to `to` so the demuxer and pipelines re-feed cleanly,
     /// without overwriting a newer user seek or failing non-seekable streams.
     pub(super) fn request_audio_recovery_seek(&self, to: Duration, expected_gen: u64) -> bool {
+        let to = to.min(super::time::MAX_MEDIA_DURATION);
         let mut published = false;
         self.update(|t| {
             let mut target = self.seek_target.lock();
@@ -519,7 +522,7 @@ impl SharedState {
             if t.seek_gen != generation || t.paused || t.done {
                 return;
             }
-            if self.master.now().unwrap_or_default() <= pts + VIDEO_LEAD {
+            if self.master.now().unwrap_or_default() <= pts.saturating_add(VIDEO_LEAD) {
                 return; // A bogus timestamp beyond the tail is not CPU lateness.
             }
             let now = t.active_now();
@@ -581,12 +584,14 @@ impl SharedState {
         // the continuous timeline the demuxer delivered; a hostile stamp
         // that jumped away from it is not trusted.
         let now = self.master.now().unwrap_or_default();
-        let queued = now + Duration::from_secs_f64(super::QUEUE_MAX_SECS);
+        let queued = now.saturating_add(Duration::from_secs_f64(super::QUEUE_MAX_SECS));
         self.update(|t| {
             t.demux_eof = eof;
             t.tail_limit = eof.then(|| {
                 let delivered = t.pipes.iter().filter_map(|p| p.trusted_end).fold(0.0, f64::max);
-                queued.max(Duration::from_secs_f64(delivered.max(0.0))) + TAIL_SLACK
+                let delivered_dur =
+                    super::time::nonneg_secs_to_duration(delivered).unwrap_or(Duration::MAX);
+                queued.max(delivered_dur).saturating_add(TAIL_SLACK)
             });
         });
     }
@@ -621,7 +626,7 @@ impl SharedState {
             }
             let now = self.master.now().unwrap_or_default();
             // Past the end's horizon a frame's stamp is bogus: drop it.
-            if now > pts + VIDEO_LEAD || t.tail_limit.is_some_and(|limit| pts > limit) {
+            if now > pts.saturating_add(VIDEO_LEAD) || t.tail_limit.is_some_and(|limit| pts > limit) {
                 return Due::Late;
             }
             if t.video_catchup_until.is_some() && pts >= now {
@@ -681,7 +686,7 @@ impl SharedState {
             let pts = t.tail_limit.map_or(pts, |limit| pts.min(limit));
             if t.running {
                 if let Some(ahead) = ahead {
-                    if pts > now + ahead {
+                    if pts > now.saturating_add(ahead) {
                         let wait = self.until(pts - ahead, now);
                         self.transport_cv.wait_for(&mut t, wait);
                         continue;
@@ -689,7 +694,7 @@ impl SharedState {
                 }
                 return Preroll::Go;
             }
-            if !t.paused && pts <= now + PREROLL {
+            if !t.paused && pts <= now.saturating_add(PREROLL) {
                 return Preroll::Go;
             }
             // Audio whose first sample after start or seek lies past `PREROLL`,
@@ -730,7 +735,7 @@ impl SharedState {
             let pts = t.tail_limit.map_or(pts, |limit| pts.min(limit));
             if t.running {
                 if let Some(ahead) = ahead {
-                    if pts > now + ahead {
+                    if pts > now.saturating_add(ahead) {
                         let wait = self.until(pts - ahead, now);
                         self.transport_cv.wait_for(&mut t, wait);
                         continue;
@@ -738,7 +743,7 @@ impl SharedState {
                 }
                 return Preroll::Go;
             }
-            if pts <= now + VIDEO_PREROLL {
+            if pts <= now.saturating_add(VIDEO_PREROLL) {
                 return Preroll::Go;
             }
             self.transport_cv.wait(&mut t);
@@ -772,7 +777,7 @@ impl SharedState {
                 continue;
             }
             let now = self.master.now().unwrap_or_default();
-            if now + END_SLACK >= at.min(t.tail_limit.unwrap_or(at)) {
+            if now.saturating_add(END_SLACK) >= at.min(t.tail_limit.unwrap_or(at)) {
                 return true;
             }
             if !t.running {

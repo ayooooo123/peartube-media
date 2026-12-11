@@ -19,9 +19,11 @@ mod aspect;
 mod captions;
 mod entry;
 mod decode_order;
+pub(crate) mod time;
 mod timeline;
 pub mod mkv_meta;
 pub use captions::{CAPTIONS_608, CAPTIONS_708};
+use time::{MAX_MEDIA_DURATION, PresentFrom, nonneg_secs_to_duration, ticks_to_duration};
 
 use std::task::Poll;
 use crate::backend::{
@@ -422,14 +424,16 @@ struct PipelineThread {
 
 impl PipelineThread {
     /// Runs `body` on a new thread called `name`, handing it its retire flag.
-    fn spawn(name: &str, body: impl FnOnce(Arc<AtomicBool>) + Send + 'static) -> PipelineThread {
+    fn spawn(
+        name: &str,
+        body: impl FnOnce(Arc<AtomicBool>) + Send + 'static,
+    ) -> std::io::Result<PipelineThread> {
         let retired = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&retired);
         let handle = std::thread::Builder::new()
             .name(name.into())
-            .spawn(move || body(flag))
-            .unwrap_or_else(|e| panic!("failed to spawn {name} thread: {e}"));
-        PipelineThread { handle, retired }
+            .spawn(move || body(flag))?;
+        Ok(PipelineThread { handle, retired })
     }
 
     /// Stops the thread without stopping the player, and waits for it.
@@ -470,12 +474,13 @@ impl PushEof for PacketQueue {
 
 /// End of `p` in seconds (pts, else dts, plus its duration).
 fn packet_end_secs(p: &Packet) -> Option<f64> {
-    if !p.time_base.is_valid() {
+    if !p.time_base.is_valid() || !p.time_base.seconds_of(1).is_finite() {
         return None;
     }
     let start = p.pts.or(p.dts)?;
     let end = start.saturating_add(p.duration.unwrap_or(0).max(0));
-    Some(p.time_base.seconds_of(end))
+    let secs = p.time_base.seconds_of(end);
+    secs.is_finite().then_some(secs)
 }
 
 fn chapter_timestamp_to_duration(ts: oxideav_core::Timestamp) -> Option<Duration> {
@@ -650,9 +655,20 @@ impl SharedState {
         self.master.clone()
     }
 
+    fn clamp_seek_target(&self, to: Duration) -> Duration {
+        let limit = self
+            .state
+            .lock()
+            .duration
+            .filter(|d| !d.is_zero())
+            .map_or(MAX_MEDIA_DURATION, |d| d.min(MAX_MEDIA_DURATION));
+        to.min(limit)
+    }
+
     /// Moves playback to `to`: the demux loop applies the newest request,
     /// and each pipeline starts over when it sees the generation change.
     fn request_seek(&self, to: Duration) {
+        let to = self.clamp_seek_target(to);
         self.seek_clock(to);
         self.state.lock().position = to;
         notify_changed(self);
@@ -787,20 +803,34 @@ impl Player {
 
         let shared_clone = Arc::clone(&shared);
 
-        let init_thread = std::thread::Builder::new()
+        let pipeline = match std::thread::Builder::new()
             .name("peartube-player-pipeline".into())
             .spawn(move || {
                 #[cfg(target_os = "macos")]
                 crate::clock::pin_ecore();
                 #[cfg(target_os = "ios")]
                 crate::clock::request_qos(false);
-                run_player_pipeline(input, options, shared_clone);
-            })
-            .expect("failed to spawn player pipeline thread");
+                let shared_on_panic = Arc::clone(&shared_clone);
+                if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(move || {
+                    run_player_pipeline(input, options, shared_clone);
+                })) && !shared_on_panic.stopped.load(Ordering::SeqCst)
+                {
+                    set_error(
+                        &shared_on_panic,
+                        format!("player pipeline panicked: {}", panic_message(payload)),
+                    );
+                }
+            }) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                set_error(&shared, format!("failed to spawn player pipeline thread: {e}"));
+                None
+            }
+        };
 
         Player {
             shared,
-            pipeline: Some(init_thread),
+            pipeline,
         }
     }
 
@@ -910,6 +940,9 @@ impl Drop for Player {
     fn drop(&mut self) {
         self.shared.stopped.store(true, Ordering::SeqCst);
         self.shared.stop();
+        // Unblock any pending backend setup (such as Apple main-queue audio
+        // creation) before joining the pipeline thread from the UI/main thread.
+        self.shared.backend.cancel();
         // A demuxer waiting on a stalled source gets an error instead of
         // the bytes, and the playback winds down without them.
         let opened = match &*self.shared.source.lock() {
@@ -932,12 +965,29 @@ impl Drop for Player {
     }
 }
 
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_string()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
 /// `Event::Changed`, at most every 100 ms.
 fn notify_changed(shared: &SharedState) {
-    let mut last = shared.last_changed.lock();
-    let now = Instant::now();
-    if now.duration_since(*last) >= Duration::from_millis(100) {
-        *last = now;
+    let should_notify = {
+        let mut last = shared.last_changed.lock();
+        let now = Instant::now();
+        if now.duration_since(*last) >= Duration::from_millis(100) {
+            *last = now;
+            true
+        } else {
+            false
+        }
+    };
+    if should_notify {
         (shared.on_event)(Event::Changed);
     }
 }
@@ -993,10 +1043,7 @@ fn run_player_pipeline(
             } => (source, None, extension_hint),
             MediaInput::Url(url) => {
                 let effective_url = {
-                    let path_part = url.split('?').next().unwrap_or(&url);
-                    if path_part.len() > 4
-                        && path_part[path_part.len() - 4..].eq_ignore_ascii_case(".cue")
-                    {
+                    if crate::cue::is_cue_url(&url) {
                         let mut cue_src = match open_source(&url) {
                             Ok(s) => s,
                             Err(e) => {
@@ -1014,6 +1061,18 @@ fn run_player_pipeline(
                         {
                             if !shared.stopped.load(Ordering::SeqCst) {
                                 set_error(&shared, format!("failed to read CUE sheet: {e}"));
+                            }
+                            return;
+                        }
+                        if raw.len() > crate::cue::MAX_CUE_BYTES {
+                            if !shared.stopped.load(Ordering::SeqCst) {
+                                set_error(
+                                    &shared,
+                                    format!(
+                                        "CUE sheet exceeds {} byte limit",
+                                        crate::cue::MAX_CUE_BYTES
+                                    ),
+                                );
                             }
                             return;
                         }
@@ -1178,17 +1237,7 @@ fn run_player_pipeline(
         .or_else(|| {
             streams
                 .iter()
-                .filter_map(|s| {
-                    s.duration.and_then(|d| {
-                        if s.time_base.is_valid() {
-                            Some(Duration::from_secs_f64(
-                                s.time_base.seconds_of(d).max(0.0),
-                            ))
-                        } else {
-                            None
-                        }
-                    })
-                })
+                .filter_map(|s| s.duration.and_then(|d| ticks_to_duration(s.time_base, d)))
                 .max()
         });
     // Captions in the video: selectable streams, tracks once data shows up.
@@ -1339,15 +1388,24 @@ fn run_player_pipeline(
     // The audio output comes first: the video output may join its clock
     // (an Apple video layer joins the audio's synchronizer).
     if audio_stream.is_some() {
-        *shared.audio_sink.lock() = Some(shared.backend.audio());
+        if shared.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(sink) = shared.backend.try_audio() else {
+            return;
+        };
+        if shared.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        *shared.audio_sink.lock() = Some(sink);
     }
-    run.video_thread =
-        video_stream.map(|stream| spawn_video(&shared, stream, &video_lane, &demux_cv, realtime));
-    run.audio_thread =
-        audio_stream.map(|stream| spawn_audio(&shared, stream, &audio_lane, &demux_cv, realtime, None));
+    run.video_thread = video_stream
+        .and_then(|stream| spawn_video(&shared, stream, &video_lane, &demux_cv, realtime));
+    run.audio_thread = audio_stream
+        .and_then(|stream| spawn_audio(&shared, stream, &audio_lane, &demux_cv, realtime, None));
     shared.beside_media.store(run.video_thread.is_some() || run.audio_thread.is_some(), Ordering::SeqCst);
     run.sub_thread = find_stream(&streams, current_subtitle)
-        .map(|stream| spawn_subtitles(&shared, stream, &sub_lane, &demux_cv, realtime, &options.fonts, run.demuxer.attachments(), false));
+        .and_then(|stream| spawn_subtitles(&shared, stream, &sub_lane, &demux_cv, realtime, &options.fonts, run.demuxer.attachments(), false));
 
     // 8. From here the buffering hold follows the pipelines' data.
     shared.pipelines_started();
@@ -1439,12 +1497,13 @@ fn spawn_video(
     lane: &Arc<Lane>,
     demux_cv: &Arc<Condvar>,
     realtime: bool,
-) -> PipelineThread {
+) -> Option<PipelineThread> {
     let consumer = Consumer::new(lane, demux_cv);
     let live = Live::new(shared, Pipe::Video);
     let sink = shared.backend.video_with_frame_rate(shared.sink_clock(), shared.frame_rate_mode);
-    let (shared, lane, demux_cv) = (Arc::clone(shared), Arc::clone(lane), Arc::clone(demux_cv));
-    PipelineThread::spawn("peartube-video", move |retired| {
+    let (shared_for_thread, lane, demux_cv) =
+        (Arc::clone(shared), Arc::clone(lane), Arc::clone(demux_cv));
+    match PipelineThread::spawn("peartube-video", move |retired| {
         let _guards = (live, consumer);
         #[cfg(target_os = "macos")]
         if realtime {
@@ -1454,8 +1513,23 @@ fn spawn_video(
         }
         #[cfg(target_os = "ios")]
         crate::clock::request_qos(false);
-        run_video_thread(stream, sink, lane, demux_cv, shared, realtime, retired);
-    })
+        let shared_on_panic = Arc::clone(&shared_for_thread);
+        if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(move || {
+            run_video_thread(stream, sink, lane, demux_cv, shared_for_thread, realtime, retired);
+        })) && !shared_on_panic.stopped.load(Ordering::SeqCst)
+        {
+            set_error(
+                &shared_on_panic,
+                format!("video pipeline panicked: {}", panic_message(payload)),
+            );
+        }
+    }) {
+        Ok(thread) => Some(thread),
+        Err(e) => {
+            set_error(shared, format!("failed to spawn video thread: {e}"));
+            None
+        }
+    }
 }
 
 fn spawn_audio(
@@ -1465,35 +1539,54 @@ fn spawn_audio(
     demux_cv: &Arc<Condvar>,
     realtime: bool,
     start_at: Option<Duration>,
-) -> PipelineThread {
+) -> Option<PipelineThread> {
+    let held = shared.audio_sink.lock().take();
+    let sink = match held {
+        Some(sink) => sink,
+        None => shared.backend.try_audio()?,
+    };
     let consumer = Consumer::new(lane, demux_cv);
     let live = Live::new(shared, Pipe::Audio);
-    let held = shared.audio_sink.lock().take();
-    let sink = held.unwrap_or_else(|| shared.backend.audio());
-    let (shared, lane, demux_cv) = (Arc::clone(shared), Arc::clone(lane), Arc::clone(demux_cv));
-    PipelineThread::spawn("peartube-audio", move |retired| {
+    let (shared_for_thread, lane, demux_cv) =
+        (Arc::clone(shared), Arc::clone(lane), Arc::clone(demux_cv));
+    match PipelineThread::spawn("peartube-audio", move |retired| {
         let _guards = (live, consumer);
         #[cfg(target_os = "macos")]
         crate::clock::request_audio_qos();
         #[cfg(target_os = "ios")]
         crate::clock::request_qos(true);
         let mut output = AudioOutput {
-            shared: Arc::clone(&shared),
+            shared: Arc::clone(&shared_for_thread),
             sink: Some(sink),
         };
         if let Some(sink) = output.sink.as_deref_mut() {
             // However the pipeline fails, the track stops being the audio
             // track, as when its decoder fails: a panic outside the decoder
             // calls included.
-            let failed = Arc::clone(&shared);
+            let failed = Arc::clone(&shared_for_thread);
             let run = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                run_audio_thread(stream, sink, lane, demux_cv, shared, realtime, retired, start_at)
+                run_audio_thread(
+                    stream,
+                    sink,
+                    lane,
+                    demux_cv,
+                    shared_for_thread,
+                    realtime,
+                    retired,
+                    start_at,
+                )
             }));
             if run.is_err() {
                 audio_failed(&failed, "audio pipeline failed".into());
             }
         }
-    })
+    }) {
+        Ok(thread) => Some(thread),
+        Err(e) => {
+            audio_failed(shared, format!("failed to spawn audio thread: {e}"));
+            None
+        }
+    }
 }
 
 /// The playback's audio output while an audio pipeline holds it. However
@@ -1524,11 +1617,12 @@ fn spawn_subtitles(
     fonts: &subs_render::FontOptions,
     attachments: &[oxideav_core::Attachment],
     native: bool,
-) -> PipelineThread {
+) -> Option<PipelineThread> {
     let consumer = Consumer::new(lane, demux_cv);
     let sink = shared.backend.subtitles();
     let clock = shared.sink_clock();
-    let (shared, lane, demux_cv) = (Arc::clone(shared), Arc::clone(lane), Arc::clone(demux_cv));
+    let (shared_for_thread, lane, demux_cv) =
+        (Arc::clone(shared), Arc::clone(lane), Arc::clone(demux_cv));
     let fonts = fonts.clone();
     let mut bytes = 0usize;
     let attachments: Vec<Arc<[u8]>> = attachments.iter().filter_map(|attachment| {
@@ -1537,7 +1631,8 @@ fn spawn_subtitles(
         bytes = bytes.saturating_add(attachment.data.len());
         (bytes <= 64 << 20).then(|| Arc::from(attachment.data.as_slice()))
     }).collect();
-    PipelineThread::spawn("peartube-subtitles", move |retired| {
+    match PipelineThread::spawn("peartube-subtitles", move |retired| {
+        let shared = shared_for_thread;
         let _consumer = consumer;
         let mut params = stream.params.clone();
         let (video_size, lanes) = (shared.state.lock().video_size, shared.lanes.lock().clone());
@@ -1595,8 +1690,18 @@ fn spawn_subtitles(
             fonts,
             attachments,
         };
-        run_subtitle_loop(pipeline, sink);
-    })
+        if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(move || {
+            run_subtitle_loop(pipeline, sink);
+        })) {
+            eprintln!("subtitle pipeline panicked: {}", panic_message(payload));
+        }
+    }) {
+        Ok(thread) => Some(thread),
+        Err(e) => {
+            eprintln!("failed to spawn subtitles thread: {e}");
+            None
+        }
+    }
 }
 
 fn extension_from_url(url: &str) -> Option<String> {
@@ -1715,7 +1820,7 @@ fn run_demux_loop(run: &mut Run<'_>) {
     active.extend(run.subtitle_read_ahead.iter().map(|(index, _)| *index));
     active.sort_unstable();
     active.dedup();
-    let _ = run.demuxer.set_active_streams(&active);
+    run.demuxer.set_active_streams(&active);
     let mut eof = false;
     let mut full = false;
     let mut captions = captions::Captions::new(run);
@@ -1984,15 +2089,17 @@ fn do_seek(run: &mut Run<'_>, pending: SeekTarget, generation: u64, eof: &mut bo
     *eof = false;
     shared.demux_seeked(generation);
 
-    let seek_ok = seek(run, seek_stream, ticks);
+    let seek_res = seek(run, seek_stream, ticks);
     if shared.seek_gen.load(Ordering::SeqCst) != generation {
         return;
     }
-    if !seek_ok && matches!(pending.origin, SeekOrigin::InternalRecovery { .. }) {
-        set_error(run.shared, "internal video recovery seek failed".into());
+    if let Err(err) = &seek_res
+        && matches!(pending.origin, SeekOrigin::InternalRecovery { .. })
+    {
+        set_error(run.shared, format!("internal video recovery seek failed: {err}"));
         return;
     }
-    if seek_ok && Some(seek_stream) == run.current_video {
+    if seek_res.is_ok() && Some(seek_stream) == run.current_video {
         let entered = enter_video(run, seek_stream, target.as_secs_f64(), ticks);
         if shared.seek_gen.load(Ordering::SeqCst) != generation {
             return;
@@ -2015,7 +2122,6 @@ fn do_seek(run: &mut Run<'_>, pending: SeekTarget, generation: u64, eof: &mut bo
                                 run.shared,
                                 "internal video recovery failed: dependent landing without recovery point".into(),
                             );
-                            return;
                         }
                     }
                 }
@@ -2024,15 +2130,16 @@ fn do_seek(run: &mut Run<'_>, pending: SeekTarget, generation: u64, eof: &mut bo
     }
 }
 
-/// `Demuxer::seek_to`; false when it failed. A panic is the playback's
-/// error.
-fn seek(run: &mut Run<'_>, stream: u32, ticks: i64) -> bool {
+/// `Demuxer::seek_to`; returns the demuxer error string on failure. A panic is
+/// recorded as the playback's error.
+fn seek(run: &mut Run<'_>, stream: u32, ticks: i64) -> Result<(), String> {
     match std::panic::catch_unwind(AssertUnwindSafe(|| run.demuxer.seek_to(stream, ticks))) {
-        Ok(Ok(_)) => true,
-        Ok(Err(_)) => false,
-        Err(_) => {
-            set_error(run.shared, "demuxer panicked during seek".into());
-            false
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(payload) => {
+            let msg = format!("demuxer panicked during seek: {}", panic_message(payload));
+            set_error(run.shared, msg.clone());
+            Err(msg)
         }
     }
 }
@@ -2083,16 +2190,20 @@ fn enter_video(run: &mut Run<'_>, video: u32, target: f64, ticks: i64) -> Option
             // first.
             Some(e) if key > e => {
                 run.replay.clear();
-                seek(run, video, ticks);
+                if let Err(err) = seek(run, video, ticks) {
+                    eprintln!("enter_video re-seek failed: {err}");
+                }
                 return late(first_recovers);
             }
             _ => {}
         }
         previous = Some(key);
         run.replay.clear();
-        if !seek(run, video, key - 1) {
+        if seek(run, video, key - 1).is_err() {
             run.replay.clear();
-            seek(run, video, ticks);
+            if let Err(err) = seek(run, video, ticks) {
+                eprintln!("enter_video fallback re-seek failed: {err}");
+            }
             return late(first_recovers);
         }
     }
@@ -2255,7 +2366,7 @@ fn apply_selection_switch(run: &mut Run<'_>, active: &mut Vec<u32>) {
     active.extend(run.subtitle_read_ahead.iter().map(|(index, _)| *index));
     active.sort_unstable();
     active.dedup();
-    let _ = run.demuxer.set_active_streams(active);
+    run.demuxer.set_active_streams(active);
 
     let realtime = run.options.realtime;
     if audio_changed {
@@ -2267,7 +2378,9 @@ fn apply_selection_switch(run: &mut Run<'_>, active: &mut Vec<u32>) {
                 run.current_video.zip(run.last_non_audio)
                     .filter(|(_, fence)| Some(fence.0) == run.current_video
                         || run.subtitle_read_ahead.iter().any(|(index, _)| *index == fence.0))
-                    .filter(|(video, _)| seek(run, *video, run.video_tb.ticks_of(target.as_secs_f64())))
+                    .filter(|(video, _)| {
+                        seek(run, *video, run.video_tb.ticks_of(target.as_secs_f64())).is_ok()
+                    })
                     .map(|(_, fence)| fence)
             } else {
                 None
@@ -2278,7 +2391,7 @@ fn apply_selection_switch(run: &mut Run<'_>, active: &mut Vec<u32>) {
             } else {
                 shared.request_seek(target);
             }
-            run.audio_thread = Some(spawn_audio(shared, stream, run.audio_lane, run.demux_cv, realtime, refresh.map(|_| target)));
+            run.audio_thread = spawn_audio(shared, stream, run.audio_lane, run.demux_cv, realtime, refresh.map(|_| target));
         }
     }
     // Subtitles beside video or audio, running or new, end with them.
@@ -2287,7 +2400,7 @@ fn apply_selection_switch(run: &mut Run<'_>, active: &mut Vec<u32>) {
         let stream = find_stream(run.streams, run.current_subtitle)
             .filter(|s| s.params.media_type == MediaType::Subtitle);
         if let Some(stream) = stream {
-            run.sub_thread = Some(spawn_subtitles(shared, stream, run.sub_lane, run.demux_cv, realtime, &run.options.fonts, run.demuxer.attachments(), false));
+            run.sub_thread = spawn_subtitles(shared, stream, run.sub_lane, run.demux_cv, realtime, &run.options.fonts, run.demuxer.attachments(), false);
             // Reuse only not-yet-started cues: switching does not resurrect
             // the state that was already up, nor seek any media pipeline.
             let now = shared.master.now().unwrap_or_default().as_secs_f64();
@@ -3018,7 +3131,9 @@ fn play_compressed(
             }
             seen_seek_target = seen_seek;
         }
-        let at = Duration::from_secs_f64(start.max(0.0));
+        let Some(at) = nonneg_secs_to_duration(start) else {
+            continue;
+        };
         loop {
             if quit() {
                 break 'packets;
@@ -3038,7 +3153,7 @@ fn play_compressed(
             }
             match sink.write_packet(&packet.data, at, frames) {
                 Ok(true) => {
-                    let end = at + Duration::from_secs_f64(span);
+                    let end = at.saturating_add(nonneg_secs_to_duration(span).unwrap_or(Duration::ZERO));
                     written.end = Some(end);
                     start_at = None;
                     if written.leads != Some(seen_seek) {
@@ -3350,7 +3465,9 @@ fn present_audio(
         return true;
     }
     out.fade_in.apply(&mut bytes, format, channels.max(1), sample_rate);
-    let chunk_pts = Duration::from_secs_f64(pts_secs);
+    let Some(chunk_pts) = nonneg_secs_to_duration(pts_secs) else {
+        return true;
+    };
     let pts = match out.written.end {
         Some(end) if (pts_secs - end.as_secs_f64()).abs() < AUDIO_ALIGN_SECS => end,
         _ => chunk_pts,
@@ -3439,7 +3556,9 @@ fn write_pcm(
     let mut done = 0;
     let mut retried_after_reopen = false;
     while done < frames {
-        let at = pts + Duration::from_secs_f64(done as f64 / f64::from(rate));
+        let at = pts.saturating_add(
+            nonneg_secs_to_duration(done as f64 / f64::from(rate)).unwrap_or(Duration::ZERO),
+        );
         sync_audio_sink(sink, shared, &mut written.running);
         if realtime && let Some(recovery_at) = sink.take_recovery_position() {
             let _ = shared.request_audio_recovery_seek(recovery_at, seen_seek);
@@ -3471,7 +3590,9 @@ fn write_pcm(
             }
             Ok(n) => {
                 done += n.min(until - done);
-                written.end = Some(pts + Duration::from_secs_f64(done as f64 / f64::from(rate)));
+                written.end = Some(pts.saturating_add(
+                    nonneg_secs_to_duration(done as f64 / f64::from(rate)).unwrap_or(Duration::ZERO),
+                ));
                 if written.leads != Some(seen_seek) {
                     written.leads = Some(seen_seek);
                     shared.master.follow_audio(sink.clock(), seen_seek);
@@ -3820,8 +3941,7 @@ impl ActiveGopCache {
             .packet
             .pts
             .or(queued.packet.dts)
-            .filter(|_| time_base.is_valid())
-            .map(|ticks| Duration::from_secs_f64(time_base.seconds_of(ticks.max(0)).max(0.0)));
+            .and_then(|ticks| ticks_to_duration(time_base, ticks.max(0)));
         if random_access {
             if charge <= GOP_CACHE_MAX_BYTES {
                 self.state = GopCacheState::Active {
@@ -3900,7 +4020,7 @@ struct VideoSession {
     frame_clock: FrameClock,
     /// Packet PTS carried across receive/drain/backpressure for untimed frames.
     packet_pts_seed: Option<i64>,
-    presenting: Duration,
+    presenting: PresentFrom,
     presenting_for: Option<u64>,
     entered: Option<u64>,
     recovering: Option<entry::Recovery>,
@@ -3994,7 +4114,7 @@ impl VideoSession {
             last_end: Duration::ZERO,
             frame_clock: FrameClock::default(),
             packet_pts_seed: None,
-            presenting: Duration::ZERO,
+            presenting: PresentFrom::At(Duration::ZERO),
             presenting_for: None,
             entered: None,
             recovering: None,
@@ -4140,7 +4260,7 @@ impl VideoSession {
             VideoTarget::Compressed {
                 params: Arc::clone(&self.params),
                 ready,
-                present_from: self.presenting,
+                present_from: self.presenting.for_sink(),
             }
         } else {
             VideoTarget::Frames {
@@ -4205,7 +4325,7 @@ impl VideoSession {
         let target = VideoTarget::Compressed {
             params: Arc::clone(&self.params),
             ready,
-            present_from: self.presenting,
+            present_from: self.presenting.for_sink(),
         };
         self.rebuild_request(target, self.effective_deadline());
     }
@@ -4264,8 +4384,11 @@ impl VideoSession {
             return Some(false);
         }
         if self.try_platform_software_fallback(sink, shared) {
+            let recovery_pos = self
+                .presenting
+                .or_master(shared.master.now().unwrap_or(Duration::ZERO));
             let _ = shared.request_recovery_seek(
-                self.presenting,
+                recovery_pos,
                 self.effective_deadline(),
                 self.seek_generation,
             );
@@ -4280,8 +4403,11 @@ impl VideoSession {
                 self.sw_decoder = Some(d);
                 self.target_compressed = false;
                 self.renew_after_decoder_switch();
+                let recovery_pos = self
+                    .presenting
+                    .or_master(shared.master.now().unwrap_or(Duration::ZERO));
                 let _ = shared.request_recovery_seek(
-                    self.presenting,
+                    recovery_pos,
                     self.effective_deadline(),
                     self.seek_generation,
                 );
@@ -4379,13 +4505,13 @@ impl VideoSession {
         self.retained_frame = None;
         self.pending_format_change = None;
         self.output_watch.reset();
-        let raw_now = shared.master.now().unwrap_or(self.last_end);
+        let now = shared.master.now().unwrap_or(self.last_end);
         let present_from = if self.lane_eof {
-            self.gop_cache.last_pts().map_or(raw_now, |last| raw_now.min(last))
+            self.gop_cache.last_pts().map_or(now, |last| now.min(last))
         } else {
-            raw_now
+            now
         };
-        self.presenting = present_from;
+        self.presenting = PresentFrom::At(present_from);
         self.presenting_for = Some(self.seek_generation);
         self.entered = Some(self.seek_generation);
         self.recovering = None;
@@ -4421,7 +4547,7 @@ impl VideoSession {
             VideoTarget::Compressed {
                 params: Arc::clone(&self.params),
                 ready,
-                present_from: self.presenting,
+                present_from: self.presenting.for_sink(),
             }
         } else {
             VideoTarget::Frames {
@@ -4720,7 +4846,9 @@ impl VideoSession {
                 let seed = self.packet_pts_seed.take();
                 let ticks = self.frame_clock.time(vf.pts, seed);
                 let frame_pts_secs = stream.time_base.seconds_of(ticks).max(0.0);
-                let pts = Duration::from_secs_f64(frame_pts_secs);
+                let Some(pts) = nonneg_secs_to_duration(frame_pts_secs) else {
+                    return Ok(true);
+                };
                 if format_changed {
                     // the retained picture, including rate, colour and layers.
                     self.pending_format_change = Some(Arc::new(self.decoded_params.clone()));
@@ -5060,8 +5188,7 @@ fn run_video_thread(
                 let pts = packet
                     .pts
                     .or(packet.dts)
-                    .filter(|_| stream.time_base.is_valid())
-                    .map(|ticks| Duration::from_secs_f64(stream.time_base.seconds_of(ticks.max(0)).max(0.0)))
+                    .and_then(|ticks| ticks_to_duration(stream.time_base, ticks.max(0)))
                     .unwrap_or(session.last_end);
 
                 let drain_ahead = match detach_state {
@@ -5090,8 +5217,8 @@ fn run_video_thread(
                 if let DetachState::TransientRebind { drained_any, .. } = &mut detach_state {
                     *drained_any = true;
                 }
-                if let Some(end) = packet_end_secs(&packet) {
-                    session.last_end = session.last_end.max(Duration::from_secs_f64(end.max(0.0)));
+                if let Some(end) = packet_end_secs(&packet).and_then(nonneg_secs_to_duration) {
+                    session.last_end = session.last_end.max(end);
                 }
                 continue;
             }
@@ -5166,7 +5293,9 @@ fn run_video_thread(
             session.first_picture_observed = obs;
             shared.pipe_pending(Pipe::Video, session.seek_generation);
 
-            let held = session.presenting.max(shared.master.now().unwrap_or(Duration::ZERO));
+            let held = session
+                .presenting
+                .recovery_position(shared.master.now().unwrap_or(Duration::ZERO));
             let recovery_dl = session.effective_deadline();
             if session.control.active_now() >= recovery_dl {
                 set_error(&shared, "platform video output recovery timed out".into());
@@ -5196,8 +5325,7 @@ fn run_video_thread(
                 if first_config && matches!(mode, VideoMode::Frames) {
                     if let (Some(w), Some(h)) = (session.params.width, session.params.height) {
                         if w > 0 && h > 0 {
-                            let changed = std::mem::replace(&mut shared.state.lock().video_size, Some((w, h)))
-                                != Some((w, h));
+                            let changed = shared.state.lock().video_size.replace((w, h)) != Some((w, h));
                             if changed {
                                 notify_changed(&shared);
                             }
@@ -5454,8 +5582,8 @@ fn step_video_phase(
                     }
                 };
 
-            if let Some(end) = packet_end_secs(&packet) {
-                session.last_end = session.last_end.max(Duration::from_secs_f64(end.max(0.0)));
+            if let Some(end) = packet_end_secs(&packet).and_then(nonneg_secs_to_duration) {
+                session.last_end = session.last_end.max(end);
             }
             session.frame_clock.note_duration(packet.duration);
 
@@ -5484,14 +5612,16 @@ fn step_video_phase(
 
             if session.target_compressed {
                 let ticks = packet.pts.unwrap_or(0).max(0);
-                let pts = Duration::from_secs_f64(stream.time_base.seconds_of(ticks).max(0.0));
+                let Some(pts) = ticks_to_duration(stream.time_base, ticks) else {
+                    return PhaseStep::Continue(VideoPhase::Feeding(feeding));
+                };
                 let seen_seek = session.seek_generation;
                 if session.presenting_for != Some(seen_seek) {
                     session.presenting_for = Some(seen_seek);
                     session.recovering = None;
-                    session.presenting = show_from(shared, seen_seek).unwrap_or(pts);
+                    session.presenting = PresentFrom::At(show_from(shared, seen_seek).unwrap_or(pts));
                     session.need_present_from_sync = false;
-                    match session.handle_present_from(sink, shared, session.presenting) {
+                    match session.handle_present_from(sink, shared, session.presenting.for_sink()) {
                         PresentOutcome::Admitted => {}
                         PresentOutcome::NeedsPump => {
                             session.retained_packet = Some(QueuedPacket { packet, metadata });
@@ -5500,7 +5630,7 @@ fn step_video_phase(
                         PresentOutcome::Aborted => return PhaseStep::Return,
                     }
                 } else if session.need_present_from_sync {
-                    match session.handle_present_from(sink, shared, session.presenting) {
+                    match session.handle_present_from(sink, shared, session.presenting.for_sink()) {
                         PresentOutcome::Admitted => {
                             session.need_present_from_sync = false;
                         }
@@ -5520,8 +5650,8 @@ fn step_video_phase(
                         )
                     {
                         session.recovering = Some(entry::Recovery::new());
-                        session.presenting = Duration::MAX;
-                        match session.handle_present_from(sink, shared, session.presenting) {
+                        session.presenting = PresentFrom::HiddenUntilRecovery;
+                        match session.handle_present_from(sink, shared, session.presenting.for_sink()) {
                             PresentOutcome::Admitted => {}
                             PresentOutcome::NeedsPump => {
                                 session.retained_packet = Some(QueuedPacket { packet, metadata });
@@ -5534,8 +5664,8 @@ fn step_video_phase(
                 if let Some(recovery) = session.recovering.as_mut() {
                     if recovery.recovered(&stream.params, &packet.data) {
                         session.recovering = None;
-                        session.presenting = pts;
-                        match session.handle_present_from(sink, shared, session.presenting) {
+                        session.presenting = PresentFrom::At(pts);
+                        match session.handle_present_from(sink, shared, session.presenting.for_sink()) {
                             PresentOutcome::Admitted => {}
                             PresentOutcome::NeedsPump => {
                                 session.retained_packet = Some(QueuedPacket { packet, metadata });
@@ -5828,8 +5958,11 @@ fn step_video_phase(
                             {
                                 return PhaseStep::Return;
                             }
+                            let recovery_pos = session
+                                .presenting
+                                .or_master(shared.master.now().unwrap_or(Duration::ZERO));
                             let _ = shared.request_recovery_seek(
-                                session.presenting,
+                                recovery_pos,
                                 session.effective_deadline(),
                                 session.seek_generation,
                             );
@@ -5847,7 +5980,7 @@ fn step_video_phase(
         VideoPhase::PresentationTail(tail) => {
             // Pending finish must consume readiness so playback may start.
             if session.presenting_for == Some(session.seek_generation)
-                && session.last_end > session.presenting
+                && matches!(session.presenting, PresentFrom::At(at) if session.last_end > at)
                 && !session.first_picture_reported
             {
                 session.observe_readiness(shared);
@@ -5859,8 +5992,11 @@ fn step_video_phase(
                             {
                                 return PhaseStep::Return;
                             }
+                            let recovery_pos = session
+                                .presenting
+                                .or_master(shared.master.now().unwrap_or(Duration::ZERO));
                             let _ = shared.request_recovery_seek(
-                                session.presenting,
+                                recovery_pos,
                                 session.effective_deadline(),
                                 session.seek_generation,
                             );
@@ -5970,7 +6106,9 @@ fn skips_before_target(shared: &SharedState, stream: &StreamInfo, packet: &Packe
 /// seek's `show_from` when that is the generation, else the start.
 fn show_from(shared: &SharedState, generation: u64) -> Option<Duration> {
     let seek = (*shared.active_seek.lock())?;
-    (seek.generation == generation).then(|| Duration::from_secs_f64(seek.show_from.max(0.0)))
+    (seek.generation == generation)
+        .then(|| nonneg_secs_to_duration(seek.show_from))
+        .flatten()
 }
 
 /// Snaps a measured PTS-delta framerate onto an exact broadcast/cinema cadence when within 0.25%.
@@ -6168,6 +6306,9 @@ mod vc1_fps_tests {
     }
 }
 
+/// Maximum queued FEL EL frames or RPUs kept across HEVC B-frame reordering.
+const MAX_FEL_PENDING: usize = 32;
+
 /// Dual-HEVC software composer for Dolby Vision Profile 7 FEL (`BL` + `NAL_UNSPEC63` `EL` + RPU).
 struct FelSoftwareComposer {
     el_decoder: Box<dyn Decoder>,
@@ -6183,18 +6324,24 @@ impl FelSoftwareComposer {
             DoviElType, rewrite_p7_packet_to_p81, split_stdl_fel_access_unit,
         };
         let (_bl_annexb, el_opt, rpu_opt) = split_stdl_fel_access_unit(&packet.data, self.framing);
-        if let Some(rpu) = rpu_opt {
-            if rpu.el_type == Some(DoviElType::Fel) {
-                self.pending_rpu.push_back((packet.pts, rpu));
-                if let Some(el_au) = el_opt {
-                    let mut el_pkt = Packet::new(packet.stream_index, packet.time_base, el_au);
-                    el_pkt.pts = packet.pts;
-                    el_pkt.dts = packet.dts;
-                    el_pkt.duration = packet.duration;
-                    el_pkt.flags = packet.flags;
-                    if std::panic::catch_unwind(AssertUnwindSafe(|| self.el_decoder.send_packet(&el_pkt))).is_ok() {
-                        self.drain_el();
-                    }
+        if let Some(rpu) = rpu_opt
+            && rpu.el_type == Some(DoviElType::Fel)
+        {
+            while self.pending_rpu.len() >= MAX_FEL_PENDING {
+                self.pending_rpu.pop_front();
+            }
+            self.pending_rpu.push_back((packet.pts, rpu));
+            if let Some(el_au) = el_opt {
+                let mut el_pkt = Packet::new(packet.stream_index, packet.time_base, el_au);
+                el_pkt.pts = packet.pts;
+                el_pkt.dts = packet.dts;
+                el_pkt.duration = packet.duration;
+                el_pkt.flags = packet.flags;
+                if matches!(
+                    std::panic::catch_unwind(AssertUnwindSafe(|| self.el_decoder.send_packet(&el_pkt))),
+                    Ok(Ok(()))
+                ) {
+                    self.drain_el();
                 }
             }
         }
@@ -6215,6 +6362,9 @@ impl FelSoftwareComposer {
                     if let Some((w, h)) = self.el_decoder.output_video_dimensions() {
                         self.el_dims = Some((w, h));
                     }
+                    while self.pending_el.len() >= MAX_FEL_PENDING {
+                        self.pending_el.pop_front();
+                    }
                     self.pending_el.push_back(evf);
                 }
                 Ok(Ok(Frame::StreamParams(_))) => continue,
@@ -6224,7 +6374,11 @@ impl FelSoftwareComposer {
     }
 
     fn flush_el(&mut self) {
-        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| self.el_decoder.flush()));
+        if let Err(payload) =
+            std::panic::catch_unwind(AssertUnwindSafe(|| self.el_decoder.flush()))
+        {
+            eprintln!("FEL EL decoder panicked on flush: {}", panic_message(payload));
+        }
         self.drain_el();
     }
 
@@ -6232,18 +6386,30 @@ impl FelSoftwareComposer {
         if bl_w == 0 || bl_h == 0 {
             return None;
         }
-        let el_pos = if let Some(bpts) = bl_vf.pts {
-            self.pending_el.iter().position(|e| e.pts == Some(bpts)).or(Some(0))
-        } else {
-            Some(0)
-        }?;
-        let el_vf = self.pending_el.remove(el_pos)?;
-        let rpu_pos = if let Some(bpts) = bl_vf.pts {
-            self.pending_rpu.iter().position(|(p, _)| *p == Some(bpts)).or(Some(0))
-        } else {
-            Some(0)
-        }?;
-        let (_, rpu) = self.pending_rpu.remove(rpu_pos)?;
+        let rpu = match bl_vf.pts {
+            Some(bpts) => {
+                let rpu_pos = self.pending_rpu.iter().position(|(p, _)| *p == Some(bpts));
+                rpu_pos.and_then(|pos| self.pending_rpu.remove(pos)).map(|(_, rpu)| rpu)
+            }
+            None => self.pending_rpu.pop_front().map(|(_, rpu)| rpu),
+        };
+        let el_vf = match bl_vf.pts {
+            Some(bpts) => {
+                // Evict decoded EL frames strictly behind the current presentation PTS.
+                while self
+                    .pending_el
+                    .front()
+                    .and_then(|e| e.pts)
+                    .is_some_and(|epts| epts < bpts)
+                {
+                    self.pending_el.pop_front();
+                }
+                let el_pos = self.pending_el.iter().position(|e| e.pts == Some(bpts))?;
+                self.pending_el.remove(el_pos)?
+            }
+            None => self.pending_el.pop_front()?,
+        };
+        let rpu = rpu?;
         let (ew, eh) = self.el_dims.unwrap_or(((bl_w / 2).max(1), (bl_h / 2).max(1)));
         crate::headers::dovi_rpu::reconstruct_fel_frame(bl_vf, &el_vf, &rpu, bl_w, bl_h, ew, eh)
     }
@@ -8417,7 +8583,7 @@ mod platform_sw_fallback_tests {
             true,
         );
         session.mode = Some(VideoMode::Compressed);
-        session.presenting = Duration::from_secs(12);
+        session.presenting = PresentFrom::At(Duration::from_secs(12));
 
         let sink_finish = VideoPhase::feeding();
         let VideoPhase::Feeding(f) = sink_finish else { unreachable!() };
@@ -8847,5 +9013,187 @@ mod platform_sw_fallback_tests {
             Some(&(Duration::from_millis(100), false)),
             "replacement surface must finish decoding remaining frames in GOP: {rev3_packets:?}"
         );
+    }
+
+    #[test]
+    fn fel_software_composer_bounds_pending_rpu_and_el_queues() {
+        struct SilentElDecoder(CodecId);
+        impl Decoder for SilentElDecoder {
+            fn codec_id(&self) -> &CodecId {
+                &self.0
+            }
+            fn send_packet(&mut self, _packet: &Packet) -> oxideav_core::Result<()> {
+                Ok(())
+            }
+            fn receive_frame(&mut self) -> oxideav_core::Result<Frame> {
+                Err(oxideav_core::Error::NeedMore)
+            }
+            fn flush(&mut self) -> oxideav_core::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct BurstElDecoder {
+            id: CodecId,
+            next_pts: i64,
+        }
+        impl Decoder for BurstElDecoder {
+            fn codec_id(&self) -> &CodecId {
+                &self.id
+            }
+            fn send_packet(&mut self, _packet: &Packet) -> oxideav_core::Result<()> {
+                Ok(())
+            }
+            fn receive_frame(&mut self) -> oxideav_core::Result<Frame> {
+                if self.next_pts >= 200 {
+                    return Err(oxideav_core::Error::NeedMore);
+                }
+                let pts = self.next_pts;
+                self.next_pts += 1;
+                let vf = VideoFrame {
+                    pts: Some(pts),
+                    planes: vec![
+                        VideoPlane { stride: 4, data: vec![0; 8] },
+                        VideoPlane { stride: 2, data: vec![0; 2] },
+                        VideoPlane { stride: 2, data: vec![0; 2] },
+                    ],
+                };
+                Ok(Frame::Video(vf))
+            }
+            fn flush(&mut self) -> oxideav_core::Result<()> {
+                Ok(())
+            }
+        }
+
+        let rpu = crate::headers::dovi_rpu::tests::synthetic_p7_fel_rpu();
+        let rpu_nal = rpu.encode_hevc_unspec62_nal();
+        let bl_nal = [0x26u8, 0x01, 0xAF, 0x12, 0x34];
+        let mut payload = Vec::new();
+        for nal in [bl_nal.as_slice(), rpu_nal.as_slice()] {
+            payload.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            payload.extend_from_slice(nal);
+        }
+
+        // Case 1: RPU keeps arriving while EL produces zero frames.
+        let mut composer = FelSoftwareComposer {
+            el_decoder: Box::new(SilentElDecoder(CodecId::new("h265"))),
+            framing: crate::headers::codec::Framing::LengthPrefixed(4),
+            pending_el: VecDeque::new(),
+            pending_rpu: VecDeque::new(),
+            el_dims: None,
+        };
+        for i in 0..200i64 {
+            let mut pkt = Packet::new(0, TimeBase::new(1, 24), payload.clone());
+            pkt.pts = Some(i);
+            let _ = composer.feed_stdl_packet(&pkt);
+            let bl = VideoFrame {
+                pts: Some(i),
+                planes: vec![
+                    VideoPlane { stride: 8, data: vec![0; 32] },
+                    VideoPlane { stride: 4, data: vec![0; 8] },
+                    VideoPlane { stride: 4, data: vec![0; 8] },
+                ],
+            };
+            assert!(composer.compose_if_ready(&bl, 4, 4).is_none());
+        }
+        assert!(
+            composer.pending_rpu.len() <= 32,
+            "pending_rpu grew unbounded to {}",
+            composer.pending_rpu.len()
+        );
+
+        // Case 2: EL emits frames without BL consuming them.
+        let mut composer_el = FelSoftwareComposer {
+            el_decoder: Box::new(BurstElDecoder {
+                id: CodecId::new("h265"),
+                next_pts: 0,
+            }),
+            framing: crate::headers::codec::Framing::LengthPrefixed(4),
+            pending_el: VecDeque::new(),
+            pending_rpu: VecDeque::new(),
+            el_dims: None,
+        };
+        composer_el.drain_el();
+        assert!(
+            composer_el.pending_el.len() <= 32,
+            "pending_el grew unbounded to {}",
+            composer_el.pending_el.len()
+        );
+    }
+
+    #[test]
+    fn write_pcm_reopens_and_recovers_when_active_sink_reports_missing_stream() {
+        struct MissingStreamOnceSink {
+            clock: Arc<dyn Clock>,
+            reopened: usize,
+            written_frames: usize,
+            stream_missing: bool,
+        }
+        impl AudioSink for MissingStreamOnceSink {
+            fn open(&mut self, _: u32, _: ChannelLayout) -> Result<(), SinkError> {
+                self.reopened += 1;
+                self.stream_missing = false;
+                Ok(())
+            }
+            fn open_pcm(
+                &mut self,
+                _: u32,
+                _: ChannelLayout,
+                _: PcmFormat,
+                _: AudioOutputMode,
+            ) -> Result<(), SinkError> {
+                self.reopened += 1;
+                self.stream_missing = false;
+                Ok(())
+            }
+            fn write(&mut self, _: &[f32], _: Duration) -> Result<usize, SinkError> {
+                Ok(0)
+            }
+            fn write_pcm(&mut self, pcm: PcmSlice<'_>, _: Duration) -> Result<usize, SinkError> {
+                if self.stream_missing {
+                    return Err(crate::android_audio_policy::missing_pcm_stream_error(false));
+                }
+                let frames = pcm.frames();
+                self.written_frames += frames;
+                Ok(frames)
+            }
+            fn play(&mut self) {}
+            fn pause(&mut self) {}
+            fn flush(&mut self) {}
+            fn clock(&self) -> Arc<dyn Clock> {
+                Arc::clone(&self.clock)
+            }
+        }
+
+        let shared = smoothness_tests::test_shared();
+        let retired = AtomicBool::new(false);
+        let mut written = Written::default();
+        let mut sink = MissingStreamOnceSink {
+            clock: Arc::new(MasterClock::new()),
+            reopened: 0,
+            written_frames: 0,
+            stream_missing: true,
+        };
+        let bytes = vec![0u8; 480 * 2 * 4];
+        let slice = PcmSlice {
+            format: PcmFormat::F32,
+            channels: 2,
+            data: &bytes,
+        };
+        let ok = write_pcm(
+            &mut sink,
+            &shared,
+            slice,
+            ChannelLayout::Stereo,
+            48_000,
+            Duration::ZERO,
+            0,
+            false,
+            &mut written,
+            &retired,
+        );
+        assert!(ok, "write_pcm must recover after reopening missing active stream");
+        assert_eq!(sink.reopened, 1, "engine must invoke open_pcm instead of spinning");
+        assert_eq!(sink.written_frames, 480, "full PCM slice must be written after reopen");
     }
 }
