@@ -77,8 +77,7 @@ fn shown(path: &Path) -> Vec<Shown> {
     let state = player.state();
     assert!(state.error.is_none(), "{state:?}");
     drop(player);
-    let shown = backend.shown.lock().clone();
-    shown
+    backend.shown.lock().clone()
 }
 
 /// The cues: identifier, timing, settings, text.

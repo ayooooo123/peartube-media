@@ -13,7 +13,7 @@ use super::surface::{
 use super::video::{DecisionResult, VideoMailbox};
 use crate::backend::{
     Backend, FrameDecision, PictureReady, ProducerId, SinkError, SubtitleImage,
-    SubtitleSink, VideoControl, VideoError, VideoMode, VideoRequest, VideoTarget,
+    VideoControl, VideoError, VideoMode, VideoRequest, VideoTarget,
 };
 use oxideav_core::{CodecId, CodecParameters, Packet, TimeBase, VideoFrame};
 use parking_lot::Mutex;

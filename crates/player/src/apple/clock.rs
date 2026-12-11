@@ -55,9 +55,7 @@ impl Clock for AppleClock {
     fn now(&self) -> Option<Duration> {
         let time = unsafe { self.timebase.time() };
         if time.flags.contains(CM_TIME_VALID) && time.timescale > 0 && time.value >= 0 {
-            Some(Duration::from_secs_f64(
-                time.value as f64 / time.timescale as f64,
-            ))
+            crate::engine::time::secs_to_duration(time.value as f64 / time.timescale as f64)
         } else {
             None
         }

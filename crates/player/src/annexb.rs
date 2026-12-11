@@ -13,10 +13,13 @@ pub fn convert_packet_to_annex_b(data: &[u8], nal_length_size: usize) -> Vec<u8>
     } else {
         nal_length_size
     };
+    if !(1..=4).contains(&len_size) {
+        return Vec::new();
+    }
     let mut out = Vec::with_capacity(data.len() + 32);
-    let mut offset = 0;
+    let mut offset = 0usize;
 
-    while offset + len_size <= data.len() {
+    while data.len().saturating_sub(offset) >= len_size {
         let nal_len = match len_size {
             4 => u32::from_be_bytes([
                 data[offset],
@@ -32,16 +35,16 @@ pub fn convert_packet_to_annex_b(data: &[u8], nal_length_size: usize) -> Vec<u8>
                 let b2 = data[offset + 2] as usize;
                 (b0 << 16) | (b1 << 8) | b2
             }
-            _ => 0,
+            _ => unreachable!(),
         };
         offset += len_size;
-        if offset + nal_len > data.len() {
+        let Some(nal) = data.get(offset..).and_then(|rest| rest.get(..nal_len)) else {
             out.extend_from_slice(&[0, 0, 0, 1]);
             out.extend_from_slice(&data[offset..]);
             break;
-        }
+        };
         out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(&data[offset..offset + nal_len]);
+        out.extend_from_slice(nal);
         offset += nal_len;
     }
     out
@@ -102,5 +105,13 @@ mod tests {
         let out = convert_packet_to_annex_b(&pkt, 4);
         assert_eq!(&out[..4], &[0, 0, 0, 1]);
         assert_eq!(&out[4..], &[0xAA, 0xBB]);
+    }
+
+    /// N5: A u32::MAX length prefix must not overflow `offset + nal_len` on 32-bit targets.
+    #[test]
+    fn max_u32_length_prefix_truncates_without_overflow() {
+        let pkt = [0xFF, 0xFF, 0xFF, 0xFF, 0x65, 0xAA, 0xBB];
+        let out = convert_packet_to_annex_b(&pkt, 4);
+        assert_eq!(out, vec![0, 0, 0, 1, 0x65, 0xAA, 0xBB]);
     }
 }

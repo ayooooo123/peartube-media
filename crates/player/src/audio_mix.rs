@@ -1,3 +1,5 @@
+#![cfg_attr(not(any(target_os = "android", target_os = "macos", target_os = "ios")), allow(dead_code))]
+
 use oxideav_core::{ChannelLayout, ChannelPosition};
 use crate::backend::PcmSlice;
 /// Stereo speaker mix in the core's canonical channel order. Center and side

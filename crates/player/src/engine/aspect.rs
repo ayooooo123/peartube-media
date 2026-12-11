@@ -32,7 +32,7 @@ fn reduce((h, v): (u32, u32)) -> (u32, u32) {
     while b != 0 {
         (a, b) = (b, a % b);
     }
-    if a == 0 { (h, v) } else { (h / a, v / a) }
+    h.checked_div(a).zip(v.checked_div(a)).unwrap_or((h, v))
 }
 
 /// Offsets just past each `00 00 01 <code>` start code in `data`.

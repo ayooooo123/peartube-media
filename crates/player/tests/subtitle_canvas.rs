@@ -16,11 +16,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use oxideav_core::{CodecParameters, Error, MediaType, Packet, RuntimeContext, StreamInfo, VideoFrame};
+use oxideav_core::{Error, MediaType, Packet, RuntimeContext, StreamInfo, VideoFrame};
 use parking_lot::Mutex;
 use std::task::Poll;
 use player::backend::{
-    AudioSink, Backend, Clock, ProducerId, SinkError, SubtitleImage, SubtitleSink,
+    AudioSink, Backend, Clock, ProducerId, SubtitleImage, SubtitleSink,
     VideoError, VideoMode, VideoOutput, VideoRequest, VideoSink,
 };
 use player::{Headless, Player, PlayerOptions};

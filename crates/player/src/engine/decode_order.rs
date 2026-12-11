@@ -835,7 +835,7 @@ fn parse_hevc_packet(
         // Bound the RBSP conversion to at most first 4096 bytes of slice payload
         let payload = &nal[2..nal.len().min(4096 + 2)];
         let rbsp = entry::rbsp(payload);
-        if rbsp.first().map_or(false, |b| b & 0x80 != 0) {
+        if rbsp.first().is_some_and(|b| b & 0x80 != 0) {
             let mut br = oxideav_h265::bitreader::BitReader::new(&rbsp);
             let _first = br.u1().map_err(|_| ())?;
             if (16..=23).contains(&header.nal_unit_type) {
@@ -936,7 +936,7 @@ fn parse_h264_packet(
         // Bound the RBSP conversion to at most first 4096 bytes of slice payload
         let payload = &nal[1..nal.len().min(4096 + 1)];
         let rbsp = entry::rbsp(payload);
-        if rbsp.first().map_or(false, |b| b & 0x80 != 0) {
+        if rbsp.first().is_some_and(|b| b & 0x80 != 0) {
             // first_mb_in_slice == 0
             let mut br = oxideav_h265::bitreader::BitReader::new(&rbsp);
             let first_mb = br.ue().map_err(|_| ())?;
@@ -980,7 +980,7 @@ fn parse_h264_packet(
                 .dec_ref_pic_marking
                 .as_ref()
                 .and_then(|m| m.adaptive_marking.as_ref())
-                .map_or(false, |ops| {
+                .is_some_and(|ops| {
                     ops.iter()
                         .any(|op| matches!(op, oxideav_h264::slice_header::MmcoOp::MarkAllUnused))
                 });

@@ -1,5 +1,7 @@
 //! Parsed codec headers and stream metadata for direct playback.
 
+#![cfg_attr(not(any(target_os = "android", target_os = "macos", target_os = "ios")), allow(dead_code))]
+
 /// Supported video codecs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VideoCodec {

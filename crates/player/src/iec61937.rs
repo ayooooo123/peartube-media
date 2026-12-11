@@ -11,8 +11,6 @@
 //! (Dolby MAT 2.0 8ch 192 kHz HBR) access units into timing-exact IEC 61937
 //! data bursts matching FFmpeg's `spdif` muxer byte-for-byte.
 
-#![forbid(unsafe_code)]
-
 use std::collections::VecDeque;
 
 /// First 16-bit IEC 61937 syncword (`Pa`).
