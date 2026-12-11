@@ -1,7 +1,7 @@
 //! Regression tests for PearTube Media Stabilization Wave 1 audit must-fixes.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -423,7 +423,7 @@ fn changed_callback_calling_player_controls_does_not_deadlock() {
         bytes: wav,
         ext: Some("wav".into()),
     });
-    let player_slot: Arc<OnceLock<Arc<Player>>> = Arc::new(OnceLock::new());
+    let player_slot: Arc<OnceLock<Weak<Player>>> = Arc::new(OnceLock::new());
     let slot_cb = Arc::clone(&player_slot);
     let reentered = Arc::new(AtomicUsize::new(0));
     let reentered_cb = Arc::clone(&reentered);
@@ -435,7 +435,7 @@ fn changed_callback_calling_player_controls_does_not_deadlock() {
         PlayerOptions::default(),
         move |ev| {
             if matches!(ev, Event::Changed)
-                && let Some(p) = slot_cb.get()
+                && let Some(p) = slot_cb.get().and_then(|w| w.upgrade())
                 && reentered_cb.fetch_add(1, Ordering::SeqCst) == 0
             {
                 p.pause();
@@ -444,7 +444,7 @@ fn changed_callback_calling_player_controls_does_not_deadlock() {
             }
         },
     ));
-    let _ = player_slot.set(Arc::clone(&player));
+    let _ = player_slot.set(Arc::downgrade(&player));
 
     let p_trigger = Arc::clone(&player);
     let (tx, rx) = mpsc::channel();
