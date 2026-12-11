@@ -10,12 +10,16 @@ use crate::audio_mix::{StereoMix, android_surround_order};
 use crate::channel_order::reorder_interleaved;
 use crate::backend::{AudioOutputMode, AudioSink, Clock, PcmFormat, PcmSlice, SinkError};
 use crate::clock::current_monotonic_ns;
+use crate::declick::PcmCallbackShared;
 use crate::iec61937::{Iec61937Codec, Iec61937Packetizer};
-use ndk::audio::{AudioDirection, AudioFormat, AudioPerformanceMode, AudioStreamBuilder, AudioStreamState};
+use ndk::audio::{
+    AudioCallbackResult, AudioDirection, AudioFormat, AudioPerformanceMode, AudioStreamBuilder,
+    AudioStreamState,
+};
 use oxideav_core::ChannelLayout;
 use parking_lot::Mutex;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Every PCM stream opens in the normal performance mode. LowLatency let Android pick an
 /// exclusive MMAP endpoint when it was free and the shared mixer when it was not, and the
@@ -375,6 +379,7 @@ pub struct AndroidAudioSink {
     order: Option<[u8; 8]>,
     reorder_buf: Vec<u8>,
     stereo: [f32; 2048],
+    pcm_callback: Option<Arc<PcmCallbackShared>>,
     iec: Option<Iec61937Packetizer>,
     iec_buf: Vec<u8>,
     iec_carrier_rate: u32,
@@ -390,7 +395,6 @@ pub struct AndroidAudioSink {
     /// the next `write_packet` returns `SinkError::Fallback` for clean PCM recovery.
     iec_fallback_to_pcm: bool,
 }
-
 impl AndroidAudioSink {
     pub fn new() -> (Self, Arc<dyn Clock>) {
         let clock = AudioClock { inner: Arc::new(Mutex::new(AudioClockState::new())) };
@@ -408,6 +412,7 @@ impl AndroidAudioSink {
                 order: None,
                 reorder_buf: Vec::new(),
                 stereo: [0.0; 2048],
+                pcm_callback: None,
                 iec: None,
                 iec_buf: Vec::new(),
                 iec_carrier_rate: 0,
@@ -424,19 +429,22 @@ impl AndroidAudioSink {
     }
 
     pub fn suspend(&mut self) {
-        let old = {
+        let (old, old_cb) = {
             let mut state = self.clock.inner.lock();
             if state.tracker.playing {
                 state.observe();
             }
             state.tracker.clear_anchors();
             state.stream_generation = None;
-            state.stream.take()
+            let old = state.stream.take();
+            let old_cb = state.pcm_callback.take();
+            (old, old_cb)
         };
+        self.pcm_callback = None;
         self.suspended = true;
         self.needs_reopen = false;
         if let Some(stream) = old {
-            let _ = stream.0.request_stop();
+            close_stream_gracefully(&stream.0, old_cb.as_deref());
         }
     }
 
@@ -465,19 +473,21 @@ impl AndroidAudioSink {
     /// ALSA outputs (`card 0, device 0`) are released before opening a replacement.
     /// Snapshots `held_frames` before clearing the stream so fallback callers can
     /// read the exact last heard position from `clock().now()`.
-    fn close_stream(&self) {
-        let old = {
+    fn close_stream(&mut self) {
+        let (old, old_cb) = {
             let mut state = self.clock.inner.lock();
             if state.tracker.playing {
                 state.observe();
             }
             let old = state.stream.take();
+            let old_cb = state.pcm_callback.take();
             state.stream_generation = None;
             state.tracker.clear_anchors();
-            old
+            (old, old_cb)
         };
+        self.pcm_callback = None;
         if let Some(stream) = old {
-            let _ = stream.0.request_stop();
+            close_stream_gracefully(&stream.0, old_cb.as_deref());
         }
     }
 
@@ -527,18 +537,26 @@ impl AndroidAudioSink {
         ok
     }
 
-    fn install_stream(&self, stream: ndk::audio::AudioStream, clock_rate: u32) {
-        let old = {
+    fn install_stream(
+        &mut self,
+        stream: ndk::audio::AudioStream,
+        clock_rate: u32,
+        pcm_callback: Option<Arc<PcmCallbackShared>>,
+    ) {
+        let (old, old_cb) = {
             let mut state = self.clock.inner.lock();
             let old = state.stream.take();
+            let old_cb = state.pcm_callback.take();
             *state = AudioClockState::new();
             state.tracker.rate = clock_rate;
             state.stream = Some(Arc::new(SendAudioStream(stream)));
             state.stream_generation = Some(next_stream_generation());
-            old
+            state.pcm_callback = pcm_callback.clone();
+            (old, old_cb)
         };
+        self.pcm_callback = pcm_callback;
         if let Some(stream) = old {
-            let _ = stream.0.request_stop();
+            close_stream_gracefully(&stream.0, old_cb.as_deref());
         }
     }
 
@@ -569,6 +587,7 @@ impl AndroidAudioSink {
         }
         self.order = None;
 
+        let bit_perfect = mode == AudioOutputMode::BitPerfectPcm;
         if matches!(format, PcmFormat::S16 | PcmFormat::S24 | PcmFormat::S32) || multichannel {
             if let Ok(mut b) = AudioStreamBuilder::new() {
                 b = b.sample_rate(rate as i32).direction(AudioDirection::Output);
@@ -586,20 +605,25 @@ impl AndroidAudioSink {
                     }
                 };
                 b = b.format(aaudio_fmt);
+                let cb_shared = Arc::new(PcmCallbackShared::new(target_fmt, out_ch, rate, bit_perfect));
+                b = attach_pcm_callbacks(b, &cb_shared, target_fmt, out_ch);
                 // A stream AAudio opened in another shape would be fed bytes it reads differently.
                 let opened = b.open_stream();
                 match &opened {
                     Ok(s) => route_log(&format!(
-                        "pcm open rate={rate} channels={out_ch} format={aaudio_fmt:?}: got format={:?} channels={}",
+                        "pcm cb open rate={rate} channels={out_ch} format={aaudio_fmt:?}: got format={:?} channels={} burst={} cap={}",
                         s.format(),
-                        s.channel_count()
+                        s.channel_count(),
+                        s.frames_per_burst(),
+                        s.buffer_capacity_in_frames()
                     )),
-                    Err(e) => route_log(&format!("pcm open rate={rate} channels={out_ch} format={aaudio_fmt:?}: {e:?}")),
+                    Err(e) => route_log(&format!("pcm cb open rate={rate} channels={out_ch} format={aaudio_fmt:?}: {e:?}")),
                 }
                 if let Ok(stream) = opened
                     && stream.format() == aaudio_fmt
                     && stream.channel_count() == i32::from(out_ch)
                 {
+                    tune_callback_buffer(&stream);
                     self.output_channels = out_ch;
                     self.output_format = target_fmt;
                     self.mix = if out_ch < channels {
@@ -609,22 +633,31 @@ impl AndroidAudioSink {
                         self.order = order.filter(|o| o.iter().take(usize::from(channels)).enumerate().any(|(i, &c)| usize::from(c) != i));
                         None
                     };
-                    self.install_stream(stream, rate);
+                    self.install_stream(stream, rate, Some(cb_shared));
                     return Ok(());
                 }
             }
         }
 
         let out_ch = channels.min(2);
-        let stream = AudioStreamBuilder::new()
+        let cb_shared = Arc::new(PcmCallbackShared::new(PcmFormat::F32, out_ch, rate, bit_perfect));
+        let b = AudioStreamBuilder::new()
             .map_err(|e| SinkError::Fatal(format!("AAudio builder: {e:?}")))?
             .channel_count(i32::from(out_ch))
             .sample_rate(rate as i32)
             .format(AudioFormat::PCM_Float)
             .direction(AudioDirection::Output)
-            .performance_mode(MEDIA_PERFORMANCE_MODE)
+            .performance_mode(MEDIA_PERFORMANCE_MODE);
+        let stream = attach_pcm_callbacks(b, &cb_shared, PcmFormat::F32, out_ch)
             .open_stream()
             .map_err(|e| SinkError::Fatal(format!("AAudio open: {e:?}")))?;
+        tune_callback_buffer(&stream);
+        route_log(&format!(
+            "pcm cb fallback open rate={rate} channels={out_ch} burst={} buf={} cap={}",
+            stream.frames_per_burst(),
+            stream.buffer_size_in_frames(),
+            stream.buffer_capacity_in_frames()
+        ));
         self.output_channels = out_ch;
         self.output_format = PcmFormat::F32;
         self.mix = if out_ch < channels {
@@ -632,7 +665,7 @@ impl AndroidAudioSink {
         } else {
             None
         };
-        self.install_stream(stream, rate);
+        self.install_stream(stream, rate, Some(cb_shared));
         Ok(())
     }
 
@@ -819,7 +852,7 @@ impl AndroidAudioSink {
         self.iec_first_pts = None;
         self.iec_authorized_device_ids = authorized_device_ids.to_vec();
         self.iec_last_verified_ns = current_monotonic_ns();
-        self.install_stream(stream, carrier_rate);
+        self.install_stream(stream, carrier_rate, None);
         Ok(true)
     }
 
@@ -1021,18 +1054,26 @@ impl AudioSink for AndroidAudioSink {
             self.needs_reopen = false;
             return Err(SinkError::Fatal("AAudio stream disconnected on start".into()));
         }
-        let (stream, playing) = {
+        let (stream, cb, playing) = {
             let state = self.clock.inner.lock();
-            (state.stream.clone().ok_or(SinkError::Unavailable)?, state.tracker.playing)
+            (
+                state.stream.clone().ok_or(SinkError::Unavailable)?,
+                state.pcm_callback.clone().ok_or(SinkError::Unavailable)?,
+                state.tracker.playing,
+            )
         };
+        if cb.is_disconnected() || stream.0.state() == AudioStreamState::Disconnected {
+            return Err(SinkError::Fatal("AAudio stream disconnected".into()));
+        }
         let total_frames = pcm.frames();
         if total_frames == 0 {
             return Ok(0);
         }
         let f32_fallback;
-        let (ptr, frames): (*const std::ffi::c_void, usize) = if let Some(mix) = &self.mix {
+        let bytes_slice: &[u8] = if let Some(mix) = &self.mix {
             let n = mix.mix_pcm(pcm, &mut self.stereo);
-            (self.stereo.as_ptr().cast(), n)
+            let byte_len = n * usize::from(self.output_channels.max(1)) * 4;
+            unsafe { std::slice::from_raw_parts(self.stereo.as_ptr().cast::<u8>(), byte_len) }
         } else {
             let (data, width): (&[u8], usize) = if pcm.format == self.output_format {
                 (pcm.data, self.output_format.bytes_per_sample())
@@ -1047,32 +1088,23 @@ impl AudioSink for AndroidAudioSink {
                 self.reorder_buf.clear();
                 self.reorder_buf.extend_from_slice(data);
                 reorder_interleaved(&mut self.reorder_buf, width, &order[..usize::from(self.channels)]);
-                (self.reorder_buf.as_ptr().cast(), total_frames)
+                &self.reorder_buf
             } else {
-                (data.as_ptr().cast(), total_frames)
+                data
             }
         };
-        if frames == 0 {
+        if bytes_slice.is_empty() {
             return Ok(0);
         }
-        let before = stream.0.frames_written();
-        let timeout = if playing { 20_000_000 } else { 0 };
-        let result = unsafe {
-            stream
-                .0
-                .write(ptr, frames.min(i32::MAX as usize) as i32, timeout)
-        };
-        let written = match result {
-            Ok(n) => n as usize,
-            Err(ndk::audio::AudioError::__Unknown(n)) if n > 0 => n as usize,
-            Err(e) => return Err(SinkError::Fatal(format!("AAudio write: {e:?}"))),
-        };
+        let wait_timeout = if playing { Duration::from_millis(20) } else { Duration::ZERO };
+        let written = cb.push_bytes(bytes_slice, wait_timeout);
+        if cb.is_disconnected() || stream.0.state() == AudioStreamState::Disconnected {
+            return Err(SinkError::Fatal("AAudio stream disconnected".into()));
+        }
         let mut state = self.clock.inner.lock();
         let now_ns = current_monotonic_ns();
         if written > 0 && state.tracker.base.is_none() {
             state.tracker.base = Some(pts);
-            state.base_frame = before;
-            state.base_read_frame = stream.0.frames_read();
             state.tracker.started_ns = now_ns;
         }
         state.tracker.written += written as u64;
@@ -1081,7 +1113,7 @@ impl AudioSink for AndroidAudioSink {
             && state.tracker.written > state.tracker.resume_written
             && now_ns - state.tracker.started_ns >= 100_000_000
         {
-            let buf_frames = stream.0.buffer_size_in_frames().max(0) as f64;
+            let buf_frames = stream.0.buffer_size_in_frames().max(0) as f64 + cb.queued_frames() as f64;
             let est = (state.tracker.written as f64 - buf_frames).max(state.tracker.held_frames);
             state.tracker.write_anchor = Some((est, now_ns));
         }
@@ -1089,9 +1121,9 @@ impl AudioSink for AndroidAudioSink {
         if super::clock::tracing() {
             if let Ok(ts) = stream.0.timestamp(ndk::audio::Clockid::Monotonic) {
                 eprintln!(
-                    "ENGINE_SYNC audio base_pts_ns={} base_frame={} written={} frame={} mono_ns={} rate={}",
+                    "ENGINE_SYNC audio base_pts_ns={} eff_base={:?} written={} frame={} mono_ns={} rate={}",
                     state.tracker.base.unwrap_or_default().as_nanos(),
-                    state.base_frame,
+                    cb.effective_base_frame(),
                     state.tracker.written,
                     ts.frame_position,
                     ts.time_nanoseconds,
@@ -1191,22 +1223,36 @@ impl AudioSink for AndroidAudioSink {
         if !self.iec_buf.is_empty() {
             return self.flush_iec_bytes(Duration::ZERO);
         }
+        if let Some(cb) = &self.pcm_callback {
+            cb.set_draining(true);
+        }
         Ok(true)
     }
 
     fn play(&mut self) {
         // Every master-clock reader takes the clock state lock: update the
         // state under it, make the platform call after releasing it.
-        let stream = {
+        let (stream, cb) = {
             let mut state = self.clock.inner.lock();
             if state.tracker.playing { return; }
-            let cur_read = state.stream.as_ref().map_or(state.tracker.held_frames, |s| {
-                (s.0.frames_read() - state.base_read_frame) as f64
-            });
+            let cur_read = match (&state.stream, &state.pcm_callback) {
+                (Some(s), Some(cb)) => cb
+                    .effective_base_frame()
+                    .map_or(state.tracker.held_frames, |eff| (s.0.frames_read() - eff).max(0) as f64),
+                (Some(s), None) => (s.0.frames_read() - state.base_read_frame) as f64,
+                (None, _) => state.tracker.held_frames,
+            };
             state.tracker.on_play(current_monotonic_ns(), cur_read);
-            state.stream.clone()
+            (state.stream.clone(), state.pcm_callback.clone())
         };
+        if let Some(cb) = &cb {
+            cb.set_playing(true);
+        }
         if let Some(stream) = stream {
+            let st = stream.0.state();
+            if matches!(st, AudioStreamState::Starting | AudioStreamState::Started) {
+                return;
+            }
             let mut res = stream.0.request_start();
             if matches!(res, Err(ndk::audio::AudioError::InvalidState))
                 && stream.0.state() == AudioStreamState::Pausing
@@ -1232,12 +1278,21 @@ impl AudioSink for AndroidAudioSink {
     }
 
     fn pause(&mut self) {
-        let stream = {
+        let (stream, cb) = {
             let mut state = self.clock.inner.lock();
             if !state.tracker.playing { return; }
             state.observe();
-            state.stream.clone()
+            (state.stream.clone(), state.pcm_callback.clone())
         };
+        if let Some(cb) = &cb {
+            let running = stream.as_ref().is_some_and(|s| {
+                matches!(s.0.state(), AudioStreamState::Starting | AudioStreamState::Started)
+            });
+            cb.pause_and_wait(running, Duration::from_millis(60));
+            if running && let Some(stream) = &stream {
+                wait_hardware_fifo_drain(&stream.0, cb, Duration::from_millis(220));
+            }
+        }
         // Wait briefly for AAudio's async Pausing -> Paused transition so the
         // hardware drain finishes before we snapshot `held_frames`.
         if let Some(stream) = &stream {
@@ -1251,7 +1306,12 @@ impl AudioSink for AndroidAudioSink {
         state.observe();
         if state.tracker.base.is_some() {
             if let Some(stream) = &state.stream {
-                let drained = (stream.0.frames_read() - state.base_read_frame) as f64;
+                let drained = match &state.pcm_callback {
+                    Some(cb) => cb
+                        .effective_base_frame()
+                        .map_or(state.tracker.held_frames, |eff| (stream.0.frames_read() - eff).max(0) as f64),
+                    None => (stream.0.frames_read() - state.base_read_frame) as f64,
+                };
                 if drained > state.tracker.held_frames {
                     state.tracker.held_frames = drained.min(state.tracker.written as f64);
                 }
@@ -1267,8 +1327,6 @@ impl AudioSink for AndroidAudioSink {
         if let Some(pktzr) = &mut self.iec {
             pktzr.reset();
         }
-        // Recreating makes seek atomic with respect to AAudio's async state
-        // transitions; an old timestamp can never anchor the new samples.
         if self.sample_rate != 0 && !self.suspended {
             let playing = self.clock.inner.lock().tracker.playing;
             if self.iec.is_some() {
@@ -1281,6 +1339,45 @@ impl AudioSink for AndroidAudioSink {
                     self.play();
                 }
                 return;
+            }
+            if let Some(cb) = &self.pcm_callback {
+                let live = {
+                    let state = self.clock.inner.lock();
+                    state.stream.as_ref().is_some_and(|s| {
+                        !cb.is_disconnected()
+                            && !matches!(
+                                s.0.state(),
+                                AudioStreamState::Disconnected
+                                    | AudioStreamState::Closing
+                                    | AudioStreamState::Closed
+                                    | AudioStreamState::Uninitialized
+                            )
+                    })
+                };
+                if live {
+                    // Keep the AAudioStream open across seeks: the callback fades
+                    // out pre-seek audio over 12 ms while the producer immediately
+                    // feeds post-seek audio into the active ring.
+                    cb.flush_seek();
+                    let mut state = self.clock.inner.lock();
+                    let keep_stream = state.stream.take();
+                    let keep_gen = state.stream_generation;
+                    let keep_cb = state.pcm_callback.take();
+                    let keep_rate = state.tracker.rate;
+                    let keep_playing = state.tracker.playing;
+                    *state = AudioClockState::new();
+                    state.tracker.rate = keep_rate;
+                    state.tracker.playing = keep_playing;
+                    state.tracker.started_ns = current_monotonic_ns();
+                    state.stream = keep_stream;
+                    state.stream_generation = keep_gen;
+                    state.pcm_callback = keep_cb;
+                    route_log(&format!(
+                        "pcm flush in-place ok (playing={keep_playing}, underruns={})",
+                        cb.underrun_count()
+                    ));
+                    return;
+                }
             }
             self.close_stream();
             let reopened = self
@@ -1300,5 +1397,113 @@ impl AudioSink for AndroidAudioSink {
 
     fn output_channels(&self) -> Option<u16> {
         (self.output_channels > 0).then_some(self.output_channels)
+    }
+}
+
+fn attach_pcm_callbacks(
+    b: AudioStreamBuilder,
+    cb_shared: &Arc<PcmCallbackShared>,
+    format: PcmFormat,
+    channels: u16,
+) -> AudioStreamBuilder {
+    let frame_bytes = usize::from(channels.max(1)).saturating_mul(format.bytes_per_sample());
+    let data_cb = Arc::clone(cb_shared);
+    let err_cb = Arc::clone(cb_shared);
+    b.data_callback(Box::new(move |_stream, data, num_frames| {
+        if num_frames > 0 && !data.is_null() && frame_bytes > 0 {
+            let byte_len = (num_frames as usize).saturating_mul(frame_bytes);
+            let out = unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), byte_len) };
+            data_cb.render_callback(out);
+        }
+        AudioCallbackResult::Continue
+    }))
+    .error_callback(Box::new(move |_stream, err| {
+        route_log(&format!("pcm callback error: {err:?}"));
+        err_cb.mark_disconnected();
+    }))
+}
+
+fn tune_callback_buffer(stream: &ndk::audio::AudioStream) {
+    let burst = stream.frames_per_burst();
+    let cap = stream.buffer_capacity_in_frames();
+    if burst > 0 && cap > 0 {
+        let target = burst.saturating_mul(2).min(cap);
+        if let Err(e) = stream.set_buffer_size_in_frames(target) {
+            route_log(&format!("pcm set_buffer_size({target}) failed: {e:?}"));
+        }
+    }
+}
+
+/// Waits for AAudio's AudioFlinger/hardware FIFO to play past the burst where
+/// `data_callback` finished ramping to digital zero. Without draining this FIFO
+/// (`frames_read >= frames_written + burst`), `request_pause()` / `request_stop()`
+/// halts AudioFlinger while pre-fade audio is still at the DAC, producing a click.
+fn wait_hardware_fifo_drain(
+    stream: &ndk::audio::AudioStream,
+    cb: &PcmCallbackShared,
+    max_wait: Duration,
+) {
+    if !matches!(stream.state(), AudioStreamState::Starting | AudioStreamState::Started) {
+        return;
+    }
+    let burst = i64::from(stream.frames_per_burst().max(1));
+    // `pause_and_wait` / `close_and_wait` wakes from inside `data_callback` before
+    // AAudio advances `frames_written()` for the burst that just rendered the
+    // fade-out + zero tail. Add 1.5 bursts so `target` lies inside the subsequent
+    // all-zero region even if `frames_written()` has not yet stepped.
+    let target = stream.frames_written().saturating_add(burst + burst / 2);
+    let start = Instant::now();
+    let deadline = start + max_wait;
+    while stream.frames_read() < target {
+        if cb.is_disconnected()
+            || !matches!(stream.state(), AudioStreamState::Starting | AudioStreamState::Started)
+            || Instant::now() >= deadline
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    route_log(&format!(
+        "pcm fifo drain {}ms (read={} target={} written={} burst={})",
+        start.elapsed().as_millis(),
+        stream.frames_read(),
+        target,
+        stream.frames_written(),
+        burst,
+    ));
+}
+
+/// Ramps any callback PCM stream to silence + emits pure zero bursts and drains
+/// the AAudio FIFO before pausing and stopping the `AAudioStream`, preventing
+/// step-discontinuity clicks on track skip, suspend, or route switch.
+fn close_stream_gracefully(
+    stream: &ndk::audio::AudioStream,
+    cb: Option<&PcmCallbackShared>,
+) {
+    let st = stream.state();
+    let running = matches!(st, AudioStreamState::Starting | AudioStreamState::Started);
+    if let Some(cb) = cb {
+        cb.close_and_wait(running, Duration::from_millis(80));
+        if running {
+            wait_hardware_fifo_drain(stream, cb, Duration::from_millis(220));
+        }
+    }
+    let st = stream.state();
+    if matches!(st, AudioStreamState::Starting | AudioStreamState::Started) {
+        if let Err(e) = stream.request_pause() {
+            route_log(&format!("close_stream request_pause failed: {e:?}"));
+        }
+        if stream.state() == AudioStreamState::Pausing
+            && let Err(e) = stream.wait_for_state_change(AudioStreamState::Pausing, 50_000_000)
+        {
+            route_log(&format!("close_stream wait Pausing failed: {e:?}"));
+        }
+    } else if st == AudioStreamState::Pausing
+        && let Err(e) = stream.wait_for_state_change(AudioStreamState::Pausing, 50_000_000)
+    {
+        route_log(&format!("close_stream wait Pausing failed: {e:?}"));
+    }
+    if let Err(e) = stream.request_stop() {
+        route_log(&format!("close_stream request_stop failed: {e:?}"));
     }
 }

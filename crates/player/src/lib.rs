@@ -18,6 +18,8 @@ pub mod channel_order;
 pub mod subtitle_compose;
 #[forbid(unsafe_code)]
 pub mod cue;
+#[forbid(unsafe_code)]
+mod declick;
 
 pub mod clock;
 #[forbid(unsafe_code)]

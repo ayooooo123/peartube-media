@@ -1,6 +1,7 @@
 use super::position::{ClockTracker, FallbackKind};
 use crate::backend::Clock;
 use crate::clock::current_monotonic_ns;
+use crate::declick::PcmCallbackShared;
 use ndk::audio::Clockid;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -14,6 +15,7 @@ unsafe impl Sync for SendAudioStream {}
 pub(super) struct AudioClockState {
     pub stream: Option<Arc<SendAudioStream>>,
     pub stream_generation: Option<u64>,
+    pub pcm_callback: Option<Arc<PcmCallbackShared>>,
     pub base_frame: i64,
     pub base_read_frame: i64,
     pub tracker: ClockTracker,
@@ -25,6 +27,7 @@ impl AudioClockState {
         Self {
             stream: None,
             stream_generation: None,
+            pcm_callback: None,
             base_frame: 0,
             base_read_frame: 0,
             tracker: ClockTracker::new(),
@@ -42,6 +45,14 @@ impl AudioClockState {
             return (self.tracker.held_frames, None);
         }
         let now_ns = current_monotonic_ns();
+        let eff_base = if let Some(cb) = &self.pcm_callback {
+            let Some(base) = cb.effective_base_frame() else {
+                return (self.tracker.held_frames, None);
+            };
+            Some(base)
+        } else {
+            None
+        };
         let ts_res = self
             .stream
             .as_ref()
@@ -49,12 +60,25 @@ impl AudioClockState {
         let timestamp = ts_res
             .as_ref()
             .and_then(|res| res.as_ref().ok())
-            .map(|ts| ((ts.frame_position - self.base_frame) as f64, ts.time_nanoseconds));
+            .and_then(|ts| {
+                let pos = match eff_base {
+                    Some(base) => (ts.frame_position - base) as f64,
+                    None => (ts.frame_position - self.base_frame) as f64,
+                };
+                if eff_base.is_some() && pos < 0.0 {
+                    None
+                } else {
+                    Some((pos, ts.time_nanoseconds))
+                }
+            });
         let read_frames = if timestamp.is_some_and(|(_, ns)| ns >= self.tracker.started_ns) {
             self.tracker.held_frames
         } else {
             self.stream.as_ref().map_or(self.tracker.held_frames, |stream| {
-                (stream.0.frames_read() - self.base_read_frame) as f64
+                match eff_base {
+                    Some(base) => (stream.0.frames_read() - base).max(0) as f64,
+                    None => (stream.0.frames_read() - self.base_read_frame) as f64,
+                }
             })
         };
         let (frames, anchor, fallback) = self.tracker.observe_at(now_ns, timestamp, read_frames);
