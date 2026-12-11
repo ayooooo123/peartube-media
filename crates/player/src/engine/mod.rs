@@ -2452,6 +2452,19 @@ fn audio_failed(shared: &SharedState, message: String) {
     notify_changed(shared);
 }
 
+/// A permanent audio-sink failure ends audio-only playback: with no video
+/// lane left to keep playing, `failed` must be set so the demux loop stops
+/// and `wait` returns the error (a live source would otherwise be pulled
+/// forever). With a video lane still active, retire only the audio.
+fn audio_sink_failed(shared: &SharedState) {
+    let message = "audio output failed: device lost".into();
+    if shared.state.lock().video.is_none() {
+        set_error(shared, message);
+    } else {
+        audio_failed(shared, message);
+    }
+}
+
 fn video_decoder_failed(shared: &SharedState, error: oxideav_core::Error) {
     if matches!(error, oxideav_core::Error::CodecNotFound(_)) {
         retire_video(shared, format!("no video decoder found: {error}"));
@@ -2701,7 +2714,7 @@ fn run_audio_thread(
                         PcmOutcome::Written => {}
                         PcmOutcome::Stale => break,
                         PcmOutcome::SinkFailed => {
-                            audio_failed(&shared, "audio output failed: device lost".into());
+                            audio_sink_failed(&shared);
                             return;
                         }
                     }
@@ -2712,7 +2725,7 @@ fn run_audio_thread(
                 record_trim_fallbacks(&shared, &mut trimmer);
                 let tail = present_kept(sink, &shared, &mut out, &mut kept, seen_seek, realtime, &retired);
                 if matches!(tail, PcmOutcome::SinkFailed) {
-                    audio_failed(&shared, "audio output failed: device lost".into());
+                    audio_sink_failed(&shared);
                     return;
                 }
                 if !quit() && matches!(tail, PcmOutcome::Written) {
@@ -2867,7 +2880,7 @@ fn run_audio_thread(
                     break;
                 }
                 PcmOutcome::SinkFailed => {
-                    audio_failed(&shared, "audio output failed: device lost".into());
+                    audio_sink_failed(&shared);
                     return;
                 }
             }
@@ -6804,6 +6817,41 @@ mod smoothness_tests {
         ), PcmOutcome::SinkFailed), "a reopen that keeps failing is a terminal device loss");
         assert_eq!(always_fail.opens, 2, "must bound retry to once per chunk");
         assert_eq!(always_fail.received_frames.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn audio_sink_failure_is_terminal_without_a_video_lane() {
+        // Audio-only playback: no video lane to keep playing, so a permanent
+        // sink failure must set `failed` so the demux loop stops and `wait`
+        // returns an error instead of pulling a live source forever.
+        let shared = test_shared();
+        shared.state.lock().audio = Some(1);
+        audio_sink_failed(&shared);
+        assert!(
+            shared.failed.load(Ordering::SeqCst),
+            "audio-only sink failure must set failed"
+        );
+        {
+            let st = shared.state.lock();
+            assert!(st.error.is_some(), "audio-only sink failure must report an error");
+            assert!(!st.playing, "audio-only sink failure must stop the clock");
+        }
+
+        // Video present: retire only the audio lane and keep playing video.
+        let shared = test_shared();
+        shared.state.lock().audio = Some(1);
+        shared.state.lock().video = Some(0);
+        audio_sink_failed(&shared);
+        assert!(
+            !shared.failed.load(Ordering::SeqCst),
+            "a present video lane must survive an audio sink failure"
+        );
+        {
+            let st = shared.state.lock();
+            assert!(st.error.is_some(), "sink failure must still warn via error");
+            assert_eq!(st.audio, None, "audio lane must retire");
+            assert_eq!(st.video, Some(0), "video lane must stay active");
+        }
     }
 
     struct FlushRecoverySink {

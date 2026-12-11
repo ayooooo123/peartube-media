@@ -638,12 +638,59 @@ fn free_running_clock_max_position_pause_does_not_overflow() {
 fn wait_wakes_before_blocking_terminal_callback() {
     use parking_lot::{Condvar, Mutex};
 
+    /// Releases the parked error callback on drop, so a failing assertion
+    /// still lets the pipeline unwind instead of deadlocking `Player::drop`.
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let mut released = self.0.0.lock();
+            *released = true;
+            self.0.1.notify_all();
+        }
+    }
+
+    /// A source that blocks on its first read until released, then serves the
+    /// IVF. Holding the first read back keeps the pipeline in the probe so the
+    /// test can park `wait` before the terminal failure fires.
+    struct StartGatedSource {
+        ivf: Vec<u8>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl ByteSource for StartGatedSource {
+        fn size(&self) -> Option<u64> {
+            Some(self.ivf.len() as u64)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let mut g = self.gate.0.lock();
+            while !*g {
+                self.gate.1.wait(&mut g);
+            }
+            drop(g);
+            let start = usize::try_from(offset).unwrap_or(self.ivf.len());
+            if start >= self.ivf.len() {
+                return Ok(0);
+            }
+            let take = buf.len().min(self.ivf.len() - start);
+            buf[..take].copy_from_slice(&self.ivf[start..start + take]);
+            Ok(take)
+        }
+    }
+
     let (entered_tx, entered_rx) = mpsc::channel();
     let release = Arc::new((Mutex::new(false), Condvar::new()));
     let release_cb = Arc::clone(&release);
-    let player = Arc::new(Player::open(
-        "/nonexistent/gated_terminal_failure",
-        Headless::new(),
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let pts: Vec<i64> = (0..14_000).collect();
+    let src: Arc<dyn ByteSource> = Arc::new(StartGatedSource {
+        ivf: make_ivf(&pts),
+        gate: Arc::clone(&gate),
+    });
+    let backend: Arc<dyn Backend> = Arc::new(PanickingVideoBackend {
+        inner: Headless::new(),
+    });
+    let player = Arc::new(Player::open_source(
+        src,
+        backend,
         Arc::new(codecs::context()),
         PlayerOptions::default(),
         move |ev| {
@@ -657,27 +704,38 @@ fn wait_wakes_before_blocking_terminal_callback() {
             }
         },
     ));
+    // Released on every exit path (including an assertion failure) so the
+    // parked callback never deadlocks `Player::drop`.
+    let _release_guard = ReleaseOnDrop(Arc::clone(&release));
 
-    // The terminal failure happened and its callback is parked.
-    entered_rx.recv_timeout(Duration::from_secs(5)).expect("terminal callback must run");
-
-    // `wait` must wake while the callback is still parked: the failure is
-    // published before the callback runs.
+    // Park `wait` first: the source gate holds the pipeline in the probe, so
+    // the terminal failure cannot fire yet and `wait` blocks on the condvar.
     let waiter = Arc::clone(&player);
     let (state_tx, state_rx) = mpsc::channel();
     std::thread::spawn(move || {
         let state = waiter.wait();
         let _ = state_tx.send(state);
     });
+    // Give the waiter time to reach `condvar.wait` before the failure fires.
+    std::thread::sleep(Duration::from_millis(100));
+
+    // Release the source: the probe completes, the video thread panics, and
+    // `set_error` notifies the condvar before the (now blocking) error callback.
+    {
+        let mut g = gate.0.lock();
+        *g = true;
+        gate.1.notify_all();
+    }
+
+    // The terminal callback is now parked; `wait` must still have returned via
+    // the notify that precedes the callback.
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("terminal callback must run");
     let state = state_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("wait must wake before the blocked terminal callback");
     assert!(state.error.is_some(), "terminal failure must be reported");
-
-    // Release the callback so the pipeline thread can finish.
-    let mut released = release.0.lock();
-    *released = true;
-    release.1.notify_all();
 }
 
 /// #3: With a live source and a failed but not-yet-dropped Player, a terminal
