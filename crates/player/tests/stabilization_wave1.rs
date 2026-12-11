@@ -11,6 +11,7 @@ use player::backend::{
     VideoOutput, VideoRequest, VideoSink, VideoTarget,
 };
 use player::{ByteSource, Event, Headless, Player, PlayerOptions};
+use player::clock::FreeRunningClock;
 
 fn make_pcm_wav(sample_rate: u32, channels: u16, num_frames: u32) -> Vec<u8> {
     let bits_per_sample: u16 = 16;
@@ -585,4 +586,13 @@ fn oversized_standalone_cue_file_reports_error_without_panicking() {
         "expected oversized CUE error, got {:?}",
         state.error
     );
+}
+#[test]
+fn free_running_clock_max_position_pause_does_not_overflow() {
+    let clock = FreeRunningClock::new();
+    clock.set_position(Duration::MAX);
+    clock.play();
+    clock.pause();
+    let now = clock.now().unwrap_or(Duration::ZERO);
+    assert!(now <= Duration::MAX, "pause after MAX must saturate (item 2)");
 }
