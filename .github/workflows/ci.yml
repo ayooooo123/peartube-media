@@ -83,6 +83,17 @@ jobs:
             ! -name 'prepared_frames.rs' \
             ! -name 'subtitle_timing.rs' \
             ! -name 'android_lifecycle.rs' \
+            ! -name 'amr_3gp.rs' \
+            ! -name 'audio_trim_formats.rs' \
+            ! -name 'captions.rs' \
+            ! -name 'channel_identity.rs' \
+            ! -name 'gapless.rs' \
+            ! -name 'headless.rs' \
+            ! -name 'lpcm.rs' \
+            ! -name 'ogg_video.rs' \
+            ! -name 'subtitle_canvas.rs' \
+            ! -name 'subtitle_lifecycle.rs' \
+            ! -name 'webvtt.rs' \
             ! -name 'bitmap.rs' \
             ! -name 'scripted.rs' \
             ! -name 'seek_preroll.rs' \
