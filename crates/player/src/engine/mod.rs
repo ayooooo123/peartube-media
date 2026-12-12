@@ -558,6 +558,11 @@ struct SharedState {
     /// The playback failed (`set_error`); set with `state` locked. A stream
     /// error that leaves the rest playing does not count.
     failed: AtomicBool,
+    /// A terminal audio-sink failure (device lost) deferred because a video
+    /// lane was still playing. `retire_video` surfaces it when the last video
+    /// lane goes, so the last-media-lane decision is coordinated with
+    /// `audio_sink_failed` instead of racing it.
+    audio_failure_deferred: AtomicBool,
     /// Paired with `state` for `Player::wait`.
     condvar: Condvar,
     on_event: Arc<dyn Fn(Event) + Send + Sync>,
@@ -771,6 +776,7 @@ impl Player {
             state: Mutex::new(initial_state),
             stopped,
             failed: AtomicBool::new(false),
+            audio_failure_deferred: AtomicBool::new(false),
             condvar: Condvar::new(),
             on_event: on_event_arc,
             last_changed: Mutex::new(Instant::now() - Duration::from_secs(1)),
@@ -1010,20 +1016,22 @@ fn notify_changed_now(shared: &SharedState) {
 
 fn set_error(shared: &SharedState, err: String) {
     {
-        // Publish the terminal failure exactly once: a panicking `Error`
-        // callback re-enters here from the pipeline catch, and a second report
-        // must not overwrite the original diagnostic or re-invoke the callback.
-        // The swap stays under the state lock so `failed` and `error` become
-        // visible together: a `wait()` grabbing the lock in between must not
-        // observe the failure with no diagnostic assigned yet.
+        // Claim the terminal failure once under the state lock: a panicking
+        // `Error` callback re-enters here from the pipeline catch, and a second
+        // report must not overwrite the original diagnostic or re-invoke the
+        // callback.
         let mut st = shared.state.lock();
-        if shared.failed.swap(true, Ordering::SeqCst) {
+        if shared.failed.load(Ordering::SeqCst) {
             return;
         }
         // A terminal failure replaces any nonfatal lane warning that may
         // have occupied `error`, and always stops the clock's `playing`.
         st.error = Some(err.clone());
         st.playing = false;
+        // Publish the failure only after the terminal `State` is stored, so a
+        // `wait()` can never observe `failed` without the matching error (or
+        // with `playing` still set).
+        shared.failed.store(true, Ordering::SeqCst);
     }
     // Wake waiters immediately after publishing, BEFORE stopping the source:
     // the stop runs the host `ByteSource::cancel` hook synchronously, which
@@ -1493,8 +1501,14 @@ fn run_player_pipeline(
 
     // A stream that lost its decoder leaves an error in `State` while the
     // rest plays on; the playback still ends. Only a failure (`set_error`)
-    // or a drop ends it otherwise.
-    if !shared.stopped.load(Ordering::SeqCst) && !shared.finished() {
+    // or a drop ends it otherwise. If the host cancel hook panicked while a
+    // failed lane was unwinding, `set_error` set `failed` before calling the
+    // hook but never reached `finish()`: publishing `Ended` then would
+    // overwrite the failure, so guard on `failed` too.
+    if !shared.stopped.load(Ordering::SeqCst)
+        && !shared.finished()
+        && !shared.failed.load(Ordering::SeqCst)
+    {
         set_ended(&shared);
     }
 }
@@ -2401,6 +2415,8 @@ fn apply_selection_switch(run: &mut Run<'_>, active: &mut Vec<u32>) {
         let mut st = shared.state.lock();
         st.audio = wanted_audio;
         st.subtitle = wanted_subtitle;
+        // A freshly (re)selected audio lane replaces any deferred device loss.
+        shared.audio_failure_deferred.store(false, Ordering::SeqCst);
     }
     notify_changed(shared);
 
@@ -2480,6 +2496,11 @@ fn subtitle_start(packet: &Packet) -> f64 {
     packet.time_base.seconds_of(packet.pts.or(packet.dts).unwrap_or(0))
 }
 
+/// The terminal diagnostic for a permanent audio-sink failure (device lost).
+const AUDIO_SINK_FAILED: &str = "audio output failed: device lost";
+
+/// Retires only the audio lane (a skipped or failed track while a video lane
+/// still plays): the warning stays in `State.error` and the rest plays on.
 fn audio_failed(shared: &SharedState, message: String) {
     let mut st = shared.state.lock();
     st.error.get_or_insert(message);
@@ -2488,16 +2509,29 @@ fn audio_failed(shared: &SharedState, message: String) {
     notify_changed(shared);
 }
 
-/// A permanent audio-sink failure ends audio-only playback: with no video
-/// lane left to keep playing, `failed` must be set so the demux loop stops
-/// and `wait` returns the error (a live source would otherwise be pulled
-/// forever). With a video lane still active, retire only the audio.
+/// A permanent audio-sink failure (device lost). With a video lane still
+/// playing, retire only the audio and defer the terminal failure onto the
+/// video lane's retirement; with no video lane left, publish it now. The clear
+/// and the surviving-video check share one `state` lock so a concurrent
+/// `retire_video` cannot leave both lanes cleared with no terminal failure
+/// published (the live demux would keep pulling and `wait` stay blocked).
 fn audio_sink_failed(shared: &SharedState) {
-    let message = "audio output failed: device lost".into();
-    if shared.state.lock().video.is_none() {
+    let message = AUDIO_SINK_FAILED.to_string();
+    let last = {
+        let mut st = shared.state.lock();
+        st.error.get_or_insert(message.clone());
+        st.audio = None;
+        if st.video.is_none() {
+            true
+        } else {
+            shared.audio_failure_deferred.store(true, Ordering::SeqCst);
+            false
+        }
+    };
+    if last {
         set_error(shared, message);
     } else {
-        audio_failed(shared, message);
+        notify_changed(shared);
     }
 }
 
@@ -2509,18 +2543,30 @@ fn video_decoder_failed(shared: &SharedState, error: oxideav_core::Error) {
     }
 }
 
-/// Retires only the video stream, as for unsupported audio: the warning
-/// stays in `State.error` and decodable audio plays on. Consumer/Live
-/// teardown releases its queue and readiness hold.
+/// Retires only the video stream, as for unsupported video: the warning stays
+/// in `State.error` and decodable audio plays on. If the audio lane is gone
+/// and a device loss was deferred onto it, this retirement removes the last
+/// lane: surface that deferred terminal failure under the same `state` lock
+/// that cleared the video, so the decision cannot race `audio_sink_failed`.
 fn retire_video(shared: &SharedState, message: String) {
-    let mut state = shared.state.lock();
-    state.error.get_or_insert(message);
-    state.video = None;
-    state.video_size = None;
-    state.video_pixel_aspect = None;
-    state.video_fps = None;
-    drop(state);
-    notify_changed_now(shared);
+    let deferred = {
+        let mut state = shared.state.lock();
+        state.error.get_or_insert(message);
+        state.video = None;
+        state.video_size = None;
+        state.video_pixel_aspect = None;
+        state.video_fps = None;
+        if state.audio.is_none() && shared.audio_failure_deferred.swap(false, Ordering::SeqCst) {
+            Some(AUDIO_SINK_FAILED.to_string())
+        } else {
+            None
+        }
+    };
+    if let Some(terminal) = deferred {
+        set_error(shared, terminal);
+    } else {
+        notify_changed_now(shared);
+    }
 }
 
 fn record_trim_fallbacks(shared: &SharedState, trimmer: &mut Trimmer<Chunk>) {
@@ -6755,6 +6801,7 @@ mod smoothness_tests {
             }),
             stopped: Arc::new(AtomicBool::new(false)),
             failed: AtomicBool::new(false),
+            audio_failure_deferred: AtomicBool::new(false),
             condvar: Condvar::new(),
             on_event: Arc::new(|_| {}),
             last_changed: Mutex::new(Instant::now() - Duration::from_secs(1)),
@@ -7032,6 +7079,125 @@ mod smoothness_tests {
             assert!(st.error.is_some(), "sink failure must still warn via error");
             assert_eq!(st.audio, None, "audio lane must retire");
             assert_eq!(st.video, Some(0), "video lane must stay active");
+        }
+    }
+
+    #[test]
+    fn set_error_publishes_terminal_error_over_nonfatal_warning() {
+        // A nonfatal lane retirement left a warning in `error` without setting
+        // `failed`. A parked `wait` must wake with the terminal error, not the
+        // earlier warning and not a cleared error: `failed` publishes only
+        // after the terminal `State` is stored under one lock.
+        let shared = test_shared();
+        shared.state.lock().error = Some("unsupported audio track".to_string());
+
+        let waiter = Arc::clone(&shared);
+        let (enrolled_tx, enrolled_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let mut st = waiter.state.lock();
+            // Signal enrollment while holding the lock, so `set_error` below
+            // cannot run until this waiter has parked (it needs the same lock).
+            let _ = enrolled_tx.send(());
+            while !st.ended
+                && !waiter.failed.load(Ordering::SeqCst)
+                && !waiter.stopped.load(Ordering::SeqCst)
+            {
+                waiter.condvar.wait(&mut st);
+            }
+            st.clone()
+        });
+        enrolled_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter must enroll before the failure");
+
+        set_error(&shared, "terminal failure".to_string());
+        let state = handle.join().expect("waiter thread must not panic");
+        assert_eq!(
+            state.error.as_deref(),
+            Some("terminal failure"),
+            "wait must return the terminal error, not the prior nonfatal warning"
+        );
+        assert!(!state.playing, "the terminal failure must stop the clock");
+        assert!(
+            shared.failed.load(Ordering::SeqCst),
+            "the terminal failure must publish failed"
+        );
+
+        // A second report must not overwrite the first terminal error.
+        set_error(&shared, "second failure".to_string());
+        {
+            let st = shared.state.lock();
+            assert_eq!(
+                st.error.as_deref(),
+                Some("terminal failure"),
+                "the first terminal error must win"
+            );
+        }
+    }
+
+    #[test]
+    fn retire_video_surfaces_a_deferred_audio_sink_failure_when_last() {
+        // Device loss with a video lane still playing defers the terminal
+        // failure; retiring that last video lane must surface it so the demux
+        // loop stops and `wait` returns, instead of leaving no consumer and
+        // pulling a live source forever.
+        let shared = test_shared();
+        shared.state.lock().audio = Some(1);
+        shared.state.lock().video = Some(0);
+        audio_sink_failed(&shared);
+        assert!(
+            !shared.failed.load(Ordering::SeqCst),
+            "a present video lane must keep playback alive"
+        );
+        retire_video(&shared, "no video decoder found".to_string());
+        assert!(
+            shared.failed.load(Ordering::SeqCst),
+            "retiring the last video lane must surface the deferred device loss"
+        );
+        {
+            let st = shared.state.lock();
+            assert_eq!(
+                st.error.as_deref(),
+                Some("audio output failed: device lost"),
+                "the deferred device loss must be the terminal error"
+            );
+            assert!(!st.playing, "the terminal failure must stop the clock");
+            assert_eq!(st.video, None, "video lane must retire");
+            assert_eq!(st.audio, None, "audio lane must stay retired");
+        }
+
+        // Video-only retirement with no deferred failure stays clean: the
+        // warning reports the missing decoder without ending playback.
+        let shared = test_shared();
+        shared.state.lock().video = Some(0);
+        retire_video(&shared, "no video decoder found".to_string());
+        assert!(
+            !shared.failed.load(Ordering::SeqCst),
+            "a clean video-only retirement must not fail playback"
+        );
+        {
+            let st = shared.state.lock();
+            assert_eq!(st.video, None, "video lane must retire");
+            assert_eq!(
+                st.error.as_deref(),
+                Some("no video decoder found"),
+                "the retirement warning must stay in error"
+            );
+        }
+
+        // Audio present: retire only the video lane and keep playing audio.
+        let shared = test_shared();
+        shared.state.lock().video = Some(0);
+        shared.state.lock().audio = Some(1);
+        retire_video(&shared, "no video decoder found".to_string());
+        assert!(
+            !shared.failed.load(Ordering::SeqCst),
+            "a present audio lane must survive video retirement"
+        );
+        {
+            let st = shared.state.lock();
+            assert_eq!(st.video, None, "video lane must retire");
+            assert_eq!(st.audio, Some(1), "audio lane must stay active");
         }
     }
 
@@ -7428,6 +7594,7 @@ mod passthrough_fallback_tests {
             }),
             stopped: Arc::new(AtomicBool::new(false)),
             failed: AtomicBool::new(false),
+            audio_failure_deferred: AtomicBool::new(false),
             condvar: Condvar::new(),
             on_event: Arc::new(|_| {}),
             last_changed: Mutex::new(Instant::now() - Duration::from_secs(1)),
@@ -7892,6 +8059,7 @@ mod passthrough_fallback_tests {
             }),
             stopped: Arc::new(AtomicBool::new(false)),
             failed: AtomicBool::new(false),
+            audio_failure_deferred: AtomicBool::new(false),
             condvar: Condvar::new(),
             on_event: Arc::new(|_| {}),
             last_changed: Mutex::new(Instant::now() - Duration::from_secs(1)),
@@ -8180,6 +8348,7 @@ mod passthrough_fallback_tests {
             }),
             stopped: Arc::new(AtomicBool::new(false)),
             failed: AtomicBool::new(false),
+            audio_failure_deferred: AtomicBool::new(false),
             condvar: Condvar::new(),
             on_event: Arc::new(|_| {}),
             last_changed: Mutex::new(Instant::now() - Duration::from_secs(1)),
@@ -8581,6 +8750,7 @@ mod platform_sw_fallback_tests {
             }),
             stopped: Arc::clone(&shared.stopped),
             failed: AtomicBool::new(false),
+            audio_failure_deferred: AtomicBool::new(false),
             condvar: Condvar::new(),
             on_event: Arc::new(|_| {}),
             last_changed: Mutex::new(Instant::now() - Duration::from_secs(1)),

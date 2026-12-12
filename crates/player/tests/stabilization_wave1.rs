@@ -5,12 +5,16 @@ use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::task::Poll;
 use std::time::Duration;
 
-use oxideav_core::{Packet, VideoFrame};
+use oxideav_core::{ChannelLayout, Packet, VideoFrame};
+use parking_lot::{Condvar, Mutex};
 use player::backend::{
-    AudioSink, Backend, Clock, PictureReady, ProducerId, SubtitleSink, VideoError, VideoMode,
-    VideoOutput, VideoRequest, VideoSink, VideoTarget,
+    AudioSink, Backend, Clock, PictureReady, ProducerId, SinkError, SubtitleSink, VideoError,
+    VideoMode, VideoOutput, VideoRequest, VideoSink, VideoTarget,
 };
-use player::{ByteSource, Event, Headless, Player, PlayerOptions};
+use player::{
+    AudioOutputMode, ByteSource, Event, FrameRateMode, Headless, PcmFormat, PcmSlice, Player,
+    PlayerOptions,
+};
 use player::clock::FreeRunningClock;
 
 fn make_pcm_wav(sample_rate: u32, channels: u16, num_frames: u32) -> Vec<u8> {
@@ -111,11 +115,20 @@ impl ByteSource for VecByteSource {
     }
 }
 
-/// A video sink that panics on its first `output()` probe: a terminal failure
-/// on the video thread.
-struct PanickingVideoSink;
+/// A video sink that panics on its first `output()` probe — or, when a gate
+/// is given, only once the demux read has entered (`entered`) — producing a
+/// terminal failure on the video thread.
+struct PanickingVideoSink {
+    entered: Option<Arc<(Mutex<bool>, Condvar)>>,
+}
 impl VideoSink for PanickingVideoSink {
     fn output(&self) -> VideoOutput {
+        if let Some(entered) = &self.entered {
+            let mut gate = entered.0.lock();
+            while !*gate {
+                entered.1.wait(&mut gate);
+            }
+        }
         panic!("injected video thread panic");
     }
     fn poll_transition(&mut self, _: &VideoRequest) -> Poll<Result<VideoMode, VideoError>> {
@@ -152,15 +165,30 @@ impl VideoSink for PanickingVideoSink {
     }
 }
 
+/// Backend whose video sink panics (on probe, or gated on the demux read
+/// entry when a gate is given), and which captures the playback clock so a
+/// test can observe the audio lane leading and therefore its later retirement.
 struct PanickingVideoBackend {
     inner: Arc<Headless>,
+    clock: Arc<Mutex<Option<Arc<dyn Clock>>>>,
+    entered: Option<Arc<(Mutex<bool>, Condvar)>>,
 }
 impl Backend for PanickingVideoBackend {
     fn audio(&self) -> Box<dyn AudioSink> {
         self.inner.audio()
     }
-    fn video(&self, _clock: Arc<dyn Clock>) -> Box<dyn VideoSink> {
-        Box::new(PanickingVideoSink)
+    fn video_with_frame_rate(
+        &self,
+        clock: Arc<dyn Clock>,
+        _mode: FrameRateMode,
+    ) -> Box<dyn VideoSink> {
+        *self.clock.lock() = Some(Arc::clone(&clock));
+        Box::new(PanickingVideoSink {
+            entered: self.entered.clone(),
+        })
+    }
+    fn video(&self, clock: Arc<dyn Clock>) -> Box<dyn VideoSink> {
+        self.video_with_frame_rate(clock, FrameRateMode::default())
     }
     fn subtitles(&self) -> Box<dyn SubtitleSink> {
         self.inner.subtitles()
@@ -346,6 +374,8 @@ fn video_thread_panic_reports_error_and_wakes_wait() {
     let (err_tx, err_rx) = mpsc::channel();
     let backend: Arc<dyn Backend> = Arc::new(PanickingVideoBackend {
         inner: Headless::new(),
+        clock: Arc::new(Mutex::new(None)),
+        entered: None,
     });
     let player = Arc::new(Player::open_source(
         src,
@@ -667,10 +697,9 @@ fn free_running_clock_max_position_pause_does_not_overflow() {
 /// `wait` must return even while `on_event(Error)` is parked on the pipeline.
 #[test]
 fn wait_wakes_before_blocking_terminal_callback() {
-    use parking_lot::{Condvar, Mutex};
-
-    /// Releases the parked error callback on drop, so a failing assertion
-    /// still lets the pipeline unwind instead of deadlocking `Player::drop`.
+    /// Releases a parked `(Mutex<bool>, Condvar)` gate on drop, so a failing
+    /// assertion still lets the pipeline unwind instead of deadlocking
+    /// `Player::drop`.
     struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
     impl Drop for ReleaseOnDrop {
         fn drop(&mut self) {
@@ -682,10 +711,14 @@ fn wait_wakes_before_blocking_terminal_callback() {
 
     /// A source that blocks on its first read until released, then serves the
     /// IVF. Holding the first read back keeps the pipeline in the probe so the
-    /// test can park `wait` before the terminal failure fires.
+    /// test can park `wait` before the terminal failure fires. Its cancel hook
+    /// signals and then parks, so the test can prove `wait` returned via the
+    /// notify BEFORE `source.stop()` ran the hook.
     struct StartGatedSource {
         ivf: Vec<u8>,
         gate: Arc<(Mutex<bool>, Condvar)>,
+        cancel_entered: Arc<(Mutex<bool>, Condvar)>,
+        cancel_release: Arc<(Mutex<bool>, Condvar)>,
     }
     impl ByteSource for StartGatedSource {
         fn size(&self) -> Option<u64> {
@@ -705,19 +738,40 @@ fn wait_wakes_before_blocking_terminal_callback() {
             buf[..take].copy_from_slice(&self.ivf[start..start + take]);
             Ok(take)
         }
+        fn cancel(&self) {
+            // Runs inside `source.stop()`: signal and park until the test has
+            // observed that `wait` already returned. If the engine stopped the
+            // source before notifying, `wait` could not have returned yet and
+            // the test would time out below.
+            {
+                let mut entered = self.cancel_entered.0.lock();
+                *entered = true;
+                self.cancel_entered.1.notify_all();
+            }
+            let mut release = self.cancel_release.0.lock();
+            while !*release {
+                self.cancel_release.1.wait(&mut release);
+            }
+        }
     }
 
-    let (entered_tx, entered_rx) = mpsc::channel();
+    let (callback_tx, callback_rx) = mpsc::channel();
     let release = Arc::new((Mutex::new(false), Condvar::new()));
     let release_cb = Arc::clone(&release);
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let cancel_entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let cancel_release = Arc::new((Mutex::new(false), Condvar::new()));
     let pts: Vec<i64> = (0..14_000).collect();
     let src: Arc<dyn ByteSource> = Arc::new(StartGatedSource {
         ivf: make_ivf(&pts),
         gate: Arc::clone(&gate),
+        cancel_entered: Arc::clone(&cancel_entered),
+        cancel_release: Arc::clone(&cancel_release),
     });
     let backend: Arc<dyn Backend> = Arc::new(PanickingVideoBackend {
         inner: Headless::new(),
+        clock: Arc::new(Mutex::new(None)),
+        entered: None,
     });
     let player = Arc::new(Player::open_source(
         src,
@@ -726,7 +780,7 @@ fn wait_wakes_before_blocking_terminal_callback() {
         PlayerOptions::default(),
         move |ev| {
             if matches!(ev, Event::Error(_)) {
-                let _ = entered_tx.send(());
+                let _ = callback_tx.send(());
                 // Park the callback until the test observes `wait` return.
                 let mut released = release_cb.0.lock();
                 while !*released {
@@ -736,37 +790,65 @@ fn wait_wakes_before_blocking_terminal_callback() {
         },
     ));
     // Released on every exit path (including an assertion failure) so the
-    // parked callback never deadlocks `Player::drop`.
+    // parked callback never deadlocks `Player::drop`; the cancel hook is
+    // released the same way.
     let _release_guard = ReleaseOnDrop(Arc::clone(&release));
+    let _cancel_release_guard = ReleaseOnDrop(Arc::clone(&cancel_release));
 
-    // Park `wait` first: the source gate holds the pipeline in the probe, so
-    // the terminal failure cannot fire yet and `wait` blocks on the condvar.
+    // Park `wait` deterministically: the waiter signals before entering `wait`,
+    // and the test releases the source only after that signal, so the waiter
+    // is enrolled (not racing) when the failure fires.
     let waiter = Arc::clone(&player);
+    let (enrolled_tx, enrolled_rx) = mpsc::channel();
     let (state_tx, state_rx) = mpsc::channel();
     std::thread::spawn(move || {
+        let _ = enrolled_tx.send(());
         let state = waiter.wait();
         let _ = state_tx.send(state);
     });
-    // Give the waiter time to reach `condvar.wait` before the failure fires.
-    std::thread::sleep(Duration::from_millis(100));
+    enrolled_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("waiter must enroll before the failure");
 
     // Release the source: the probe completes, the video thread panics, and
-    // `set_error` notifies the condvar before the (now blocking) error callback.
+    // `set_error` notifies the condvar before it stops the source (whose
+    // cancel hook now parks).
     {
         let mut g = gate.0.lock();
         *g = true;
         gate.1.notify_all();
     }
 
-    // The terminal callback is now parked; `wait` must still have returned via
-    // the notify that precedes the callback.
-    entered_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("terminal callback must run");
+    // `wait` returned while the cancel hook was still parked: the notify
+    // precedes `source.stop()`. If the stop came first, this recv would time
+    // out because the parked hook would hold the engine back.
     let state = state_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("wait must wake before the blocked terminal callback");
+        .expect("wait must wake via the notify that precedes source.stop");
     assert!(state.error.is_some(), "terminal failure must be reported");
+
+    // The cancel hook was reached (`source.stop` ran), but only after the
+    // waiter already returned.
+    {
+        let mut entered = cancel_entered.0.lock();
+        if !*entered {
+            cancel_entered
+                .1
+                .wait_for(&mut entered, Duration::from_secs(5));
+        }
+        assert!(*entered, "source.stop must reach the cancel hook");
+    }
+
+    // Release the cancel hook so `set_error` finishes and the error callback
+    // runs (and then parks until the test releases it).
+    {
+        let mut release = cancel_release.0.lock();
+        *release = true;
+        cancel_release.1.notify_all();
+    }
+    callback_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("terminal callback must run");
 }
 
 /// #3: With a live source and a failed but not-yet-dropped Player, a terminal
@@ -774,8 +856,6 @@ fn wait_wakes_before_blocking_terminal_callback() {
 /// entry/exit signals) and retire a surviving audio lane before `Player::drop`.
 #[test]
 fn terminal_failure_stops_live_demux_read_before_drop() {
-    use parking_lot::{Condvar, Mutex};
-
     /// Releases the parked error callback on drop, so a failing assertion
     /// still lets the pipeline unwind instead of deadlocking `Player::drop`.
     struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
@@ -789,8 +869,12 @@ fn terminal_failure_stops_live_demux_read_before_drop() {
 
     struct GatedLiveSource {
         bytes: Vec<u8>,
-        cancelled: Arc<(Mutex<bool>, Condvar)>,
+        /// Holds the demux read past the delivered bytes until the test has
+        /// confirmed the audio output leads, so the panic (gated on `entered`)
+        /// cannot fire before the audio pipeline is running.
+        read_release: Arc<(Mutex<bool>, Condvar)>,
         entered: Arc<(Mutex<bool>, Condvar)>,
+        cancelled: Arc<(Mutex<bool>, Condvar)>,
         exited: Arc<(Mutex<bool>, Condvar)>,
         cancel_count: Arc<AtomicUsize>,
     }
@@ -805,8 +889,15 @@ fn terminal_failure_stops_live_demux_read_before_drop() {
                 buf[..take].copy_from_slice(&self.bytes[start..start + take]);
                 return Ok(take);
             }
-            // Past the delivered bytes: signal entry, then park like a live
+            // Past the delivered bytes: hold the read until the test confirms
+            // the audio output leads, then signal entry and park like a live
             // stream until `cancel` unblocks us.
+            {
+                let mut release = self.read_release.0.lock();
+                while !*release {
+                    self.read_release.1.wait(&mut release);
+                }
+            }
             {
                 let mut entered = self.entered.0.lock();
                 *entered = true;
@@ -839,19 +930,27 @@ fn terminal_failure_stops_live_demux_read_before_drop() {
         "clip must fill the probe window, got {} bytes",
         clip.len()
     );
-    let cancelled = Arc::new((Mutex::new(false), Condvar::new()));
+    let read_release = Arc::new((Mutex::new(false), Condvar::new()));
     let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let cancelled = Arc::new((Mutex::new(false), Condvar::new()));
     let exited = Arc::new((Mutex::new(false), Condvar::new()));
     let cancel_count = Arc::new(AtomicUsize::new(0));
     let src: Arc<dyn ByteSource> = Arc::new(GatedLiveSource {
         bytes: clip,
-        cancelled,
+        read_release: Arc::clone(&read_release),
         entered: Arc::clone(&entered),
+        cancelled: Arc::clone(&cancelled),
         exited: Arc::clone(&exited),
         cancel_count: Arc::clone(&cancel_count),
     });
+    // The backend captures the playback clock (the video sink receives it) so
+    // the test can observe the audio lane leading, and gates the panic on the
+    // demux read entry.
+    let clock_slot: Arc<Mutex<Option<Arc<dyn Clock>>>> = Arc::new(Mutex::new(None));
     let backend: Arc<dyn Backend> = Arc::new(PanickingVideoBackend {
         inner: Headless::new(),
+        clock: Arc::clone(&clock_slot),
+        entered: Some(Arc::clone(&entered)),
     });
     let release = Arc::new((Mutex::new(false), Condvar::new()));
     let release_cb = Arc::clone(&release);
@@ -883,16 +982,46 @@ fn terminal_failure_stops_live_demux_read_before_drop() {
     let _release_guard = ReleaseOnDrop(Arc::clone(&release));
 
     // One thread owns the player end-to-end: it waits for the terminal state
-    // and then drops it (its last owner), so `Player::drop` runs there and we
-    // can observe whether it completes instead of hanging on a survivor lane.
+    // and then holds the player (without dropping it) until the test releases
+    // it, so no cancellation or retirement below can come from `Player::drop`.
     let (state_tx, state_rx) = mpsc::channel();
+    let (drop_tx, drop_rx) = mpsc::channel();
     let (dropped_tx, dropped_rx) = mpsc::channel();
     std::thread::spawn(move || {
         let state = player.wait();
         let _ = state_tx.send(state);
+        let _ = drop_rx.recv();
         drop(player);
         let _ = dropped_tx.send(());
     });
+
+    // Wait for the audio output to lead (PCM flowing) before releasing the
+    // blocked live read: only then can the later `follows_audio` flip prove
+    // the audio lane retired.
+    let clock = {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let captured = clock_slot.lock();
+            if let Some(clock) = captured.as_ref() {
+                if clock.follows_audio() {
+                    break clock.clone();
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "audio output must start leading before the failure fires"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    // Let the demux's read past the clip proceed: the video sink panics (gated
+    // on `entered`), the terminal failure cancels the read, and the error
+    // callback parks.
+    {
+        let mut release = read_release.0.lock();
+        *release = true;
+        read_release.1.notify_all();
+    }
 
     let state = state_rx
         .recv_timeout(Duration::from_secs(10))
@@ -907,19 +1036,22 @@ fn terminal_failure_stops_live_demux_read_before_drop() {
     );
 
     // The demux actually entered the blocked read, the terminal callback
-    // parked, and the failure canceled the read BEFORE drop (the Player is
-    // still alive here).
+    // parked, and the failure canceled the read exactly once — all while the
+    // last owner still holds the player, so `Player::drop` cannot be the
+    // canceller.
     {
         let mut e = entered.0.lock();
-        while !*e {
-            entered.1.wait(&mut e);
+        if !*e {
+            entered.1.wait_for(&mut e, Duration::from_secs(5));
         }
+        assert!(*e, "demux must enter the blocked read");
     }
     {
         let mut e = callback_entered.0.lock();
-        while !*e {
-            callback_entered.1.wait(&mut e);
+        if !*e {
+            callback_entered.1.wait_for(&mut e, Duration::from_secs(5));
         }
+        assert!(*e, "terminal callback must park");
     }
     assert_eq!(
         cancel_count.load(Ordering::SeqCst),
@@ -928,24 +1060,271 @@ fn terminal_failure_stops_live_demux_read_before_drop() {
     );
     {
         let mut e = exited.0.lock();
-        while !*e {
-            exited.1.wait(&mut e);
+        if !*e {
+            exited.1.wait_for(&mut e, Duration::from_secs(5));
+        }
+        assert!(*e, "cancelled read must exit");
+    }
+
+    // While the video callback is still parked (the teardown's first join is
+    // blocked on it), the surviving audio lane must already have retired: its
+    // clock stops leading. This fails if the teardown retired the audio lane
+    // only after joining the video (sequential retire/join).
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while clock.follows_audio() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "audio lane must retire while the video callback is parked"
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
-    // Release the parked callback so the video thread returns and the pipeline
-    // can finish its teardown.
+    // Release the parked callback so the video thread returns and the teardown
+    // can finish its joins.
     {
         let mut released = release.0.lock();
         *released = true;
         release.1.notify_all();
     }
 
-    // The owner thread's drop joins the surviving audio lane, which is blocked
-    // on the live read. It must have been retired (woken) by the terminal
-    // teardown before the first join, not left blocked: a hang here means the
-    // survivor was not retired.
+    // Now release the owner: its drop joins the surviving audio lane, which was
+    // already retired, so the drop must complete instead of hanging.
+    let _ = drop_tx.send(());
     dropped_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("surviving audio lane must be retired, not left blocked on the read");
+}
+
+/// #3: A device loss armed in a new seek generation must reopen exactly once
+/// and resume PCM on recovery, and fail terminally (no further PCM or opens)
+/// on exhaustion — through the real seek flush/prime path, not just the
+/// `write_pcm` helper return value.
+#[test]
+fn realtime_seek_device_loss_reopens_once_or_fails_terminally() {
+    /// What the sink does on the next write: off, one injected device loss, or
+    /// persistent loss.
+    enum Arm {
+        Off,
+        FailOnce,
+        FailAlways,
+    }
+
+    struct DeviceLossSink {
+        clock: Arc<FreeRunningClock>,
+        arm: Arc<Mutex<Arm>>,
+        opens: Arc<AtomicUsize>,
+        writes: Arc<AtomicUsize>,
+        /// Set by `flush` (the seek) so the loss lands in the new generation,
+        /// not on the pre-seek writes.
+        fail_next_write: bool,
+    }
+    impl DeviceLossSink {
+        fn fail_write(&mut self) -> bool {
+            let arm = self.arm.lock();
+            match *arm {
+                Arm::FailAlways => true,
+                Arm::FailOnce if self.fail_next_write => {
+                    self.fail_next_write = false;
+                    true
+                }
+                _ => false,
+            }
+        }
+        fn open_allowed(&self) -> bool {
+            !matches!(*self.arm.lock(), Arm::FailAlways)
+        }
+    }
+    impl AudioSink for DeviceLossSink {
+        fn open(&mut self, _: u32, _: ChannelLayout) -> Result<(), SinkError> {
+            Ok(())
+        }
+        fn open_pcm(
+            &mut self,
+            _: u32,
+            _: ChannelLayout,
+            _: PcmFormat,
+            _: AudioOutputMode,
+        ) -> Result<(), SinkError> {
+            if self.open_allowed() {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            } else {
+                Err(SinkError::Fatal("device lost".into()))
+            }
+        }
+        fn write(&mut self, pcm: &[f32], _: Duration) -> Result<usize, SinkError> {
+            if self.fail_write() {
+                return Err(SinkError::Fatal("device lost".into()));
+            }
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(pcm.len() / 2)
+        }
+        fn write_pcm(&mut self, pcm: PcmSlice<'_>, _: Duration) -> Result<usize, SinkError> {
+            if self.fail_write() {
+                return Err(SinkError::Fatal("device lost".into()));
+            }
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(pcm.frames())
+        }
+        fn play(&mut self) {
+            self.clock.play();
+        }
+        fn pause(&mut self) {
+            self.clock.pause();
+        }
+        fn flush(&mut self) {
+            if matches!(*self.arm.lock(), Arm::FailOnce) {
+                self.fail_next_write = true;
+            }
+        }
+        fn clock(&self) -> Arc<dyn Clock> {
+            Arc::clone(&self.clock) as Arc<dyn Clock>
+        }
+    }
+
+    struct DeviceLossBackend {
+        inner: Arc<Headless>,
+        arm: Arc<Mutex<Arm>>,
+        opens: Arc<AtomicUsize>,
+        writes: Arc<AtomicUsize>,
+    }
+    impl Backend for DeviceLossBackend {
+        fn audio(&self) -> Box<dyn AudioSink> {
+            Box::new(DeviceLossSink {
+                clock: Arc::new(FreeRunningClock::new()),
+                arm: Arc::clone(&self.arm),
+                opens: Arc::clone(&self.opens),
+                writes: Arc::clone(&self.writes),
+                fail_next_write: false,
+            })
+        }
+        fn video(&self, clock: Arc<dyn Clock>) -> Box<dyn VideoSink> {
+            self.inner.video(clock)
+        }
+        fn subtitles(&self) -> Box<dyn SubtitleSink> {
+            self.inner.subtitles()
+        }
+    }
+
+    // 4 s stereo 48 kHz WAV: enough PCM to observe a write before and a
+    // resumed write after the seek.
+    let wav = make_pcm_wav(48_000, 2, 48_000 * 4);
+
+    // Recovery: the failing write reopens the sink exactly once and PCM
+    // resumes without a terminal failure.
+    {
+        let arm = Arc::new(Mutex::new(Arm::Off));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let backend: Arc<dyn Backend> = Arc::new(DeviceLossBackend {
+            inner: Headless::new(),
+            arm: Arc::clone(&arm),
+            opens: Arc::clone(&opens),
+            writes: Arc::clone(&writes),
+        });
+        let (err_tx, err_rx) = mpsc::channel();
+        let src: Arc<dyn ByteSource> = Arc::new(VecByteSource {
+            bytes: wav.clone(),
+            ext: Some("wav".into()),
+        });
+        let player = Arc::new(Player::open_source(
+            src,
+            backend,
+            Arc::new(codecs::context()),
+            PlayerOptions::default(),
+            move |ev| {
+                if let Event::Error(e) = ev {
+                    let _ = err_tx.send(e);
+                }
+            },
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while writes.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "audio must write PCM before the loss is armed"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let baseline_opens = opens.load(Ordering::SeqCst);
+        let baseline_writes = writes.load(Ordering::SeqCst);
+        *arm.lock() = Arm::FailOnce;
+        player.seek(Duration::from_secs(1));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while writes.load(Ordering::SeqCst) <= baseline_writes {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "PCM must resume after a single reopen retry"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            baseline_opens + 1,
+            "a recovered device loss must reopen the sink exactly once"
+        );
+        assert!(
+            err_rx.try_recv().is_err(),
+            "recovery must not report a terminal failure"
+        );
+    }
+
+    // Exhaustion: the sink keeps losing the device, so `wait` returns a
+    // terminal error and no further PCM or opens happen.
+    {
+        let arm = Arc::new(Mutex::new(Arm::Off));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let backend: Arc<dyn Backend> = Arc::new(DeviceLossBackend {
+            inner: Headless::new(),
+            arm: Arc::clone(&arm),
+            opens: Arc::clone(&opens),
+            writes: Arc::clone(&writes),
+        });
+        let src: Arc<dyn ByteSource> = Arc::new(VecByteSource {
+            bytes: wav.clone(),
+            ext: Some("wav".into()),
+        });
+        let player = Arc::new(Player::open_source(
+            src,
+            backend,
+            Arc::new(codecs::context()),
+            PlayerOptions::default(),
+            |_| {},
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while writes.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "audio must write PCM before the loss is armed"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        *arm.lock() = Arm::FailAlways;
+        player.seek(Duration::from_secs(1));
+        let state = wait_with_timeout(Arc::clone(&player), Duration::from_secs(10))
+            .expect("persistent device loss must wake Player::wait()");
+        assert!(
+            state.error.is_some(),
+            "persistent device loss must report a terminal error"
+        );
+        // The audio lane has stopped: after the terminal error no further PCM
+        // or opens may land (captured post-`wait` so an in-flight pre-arm write
+        // cannot skew the count).
+        let opens_terminal = opens.load(Ordering::SeqCst);
+        let writes_terminal = writes.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            opens_terminal,
+            "exhaustion must not reopen the sink after the terminal error"
+        );
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            writes_terminal,
+            "exhaustion must stop feeding PCM after the terminal error"
+        );
+    }
 }
