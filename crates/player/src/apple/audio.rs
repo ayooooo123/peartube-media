@@ -389,7 +389,7 @@ fn extract_flush_time(note: NonNull<NSNotification>) -> Option<Duration> {
         let t: CMTime = objc2::msg_send![&*obj, CMTimeValue];
         if t.flags.contains(CMTimeFlags::Valid) && t.timescale > 0 && t.value >= 0 {
             let secs = t.value as f64 / f64::from(t.timescale);
-            secs.is_finite().then(|| Duration::from_secs_f64(secs))
+            crate::engine::time::secs_to_duration(secs)
         } else {
             None
         }

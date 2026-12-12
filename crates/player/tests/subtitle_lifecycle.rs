@@ -15,7 +15,7 @@ use oxideav_core::{CodecId, CodecInfo, CodecParameters, Decoder, Packet, Runtime
 use parking_lot::{Condvar, Mutex};
 use std::task::Poll;
 use player::backend::{
-    AudioSink, Backend, Clock, ProducerId, SinkError, SubtitleImage, SubtitleSink,
+    AudioSink, Backend, Clock, ProducerId, SubtitleImage, SubtitleSink,
     VideoError, VideoMode, VideoOutput, VideoRequest, VideoSink,
 };
 use player::{Headless, Player, PlayerOptions, State};

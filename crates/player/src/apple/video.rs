@@ -1501,9 +1501,11 @@ unsafe extern "C" fn decoded_picture(
     if !timestamp.flags.contains(CMTimeFlags::Valid) || timestamp.timescale <= 0 {
         return;
     }
-    let pts = Duration::from_secs_f64(
-        (timestamp.value as f64 / f64::from(timestamp.timescale)).max(0.0),
-    );
+    let Some(pts) = crate::engine::time::nonneg_secs_to_duration(
+        timestamp.value as f64 / f64::from(timestamp.timescale),
+    ) else {
+        return;
+    };
     if pts.as_nanos() < u128::from(output.present_from.load(Ordering::Acquire)) {
         return;
     }

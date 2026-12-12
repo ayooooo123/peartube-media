@@ -736,7 +736,7 @@ fn player_live_prefer_fel_12bit_and_steep64_dsd_surpass_ffmpeg() {
     let mut int1 = 0.0f64;
     let mut int2 = 0.0f64;
     let mut fb = 0.0f64;
-    for bi in 0..n_bytes {
+    for (bi, slot) in dsd_lsbf.iter_mut().enumerate() {
         let mut byte = 0u8;
         for bit in 0..8 {
             let t = ((bi * 8 + bit) as f64) / 2_822_400.0;
@@ -751,7 +751,7 @@ fn player_live_prefer_fel_12bit_and_steep64_dsd_surpass_ffmpeg() {
             };
             fb = q;
         }
-        dsd_lsbf[bi] = byte;
+        *slot = byte;
     }
     let mut dsf = Vec::new();
     let file_size = (28 + 52 + 12 + dsd_lsbf.len()) as u64;

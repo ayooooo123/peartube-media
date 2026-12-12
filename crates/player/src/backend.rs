@@ -20,6 +20,15 @@ pub trait Backend: Send + Sync {
     /// video output and keeps it for the whole playback, across audio track
     /// switches.
     fn audio(&self) -> Box<dyn AudioSink>;
+    /// Cancellable audio output creation used by the engine pipeline so dropping
+    /// a [`crate::Player`] from the platform UI/main thread never deadlocks
+    /// waiting on main-queue audio setup.
+    fn try_audio(&self) -> Option<Box<dyn AudioSink>> {
+        Some(self.audio())
+    }
+    /// Signals that the owning [`crate::Player`] is shutting down so any blocked
+    /// backend setup (such as main-queue audio creation) aborts promptly.
+    fn cancel(&self) {}
     /// The video output for one playback. `clock` is the playback's clock:
     /// the audio output's clock while audio plays, a free-running one
     /// otherwise (no audio track, or after the audio ended).

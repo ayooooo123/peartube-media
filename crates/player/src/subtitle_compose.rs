@@ -227,7 +227,7 @@ pub fn bt709_to_bt2020_linear(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
 /// SMPTE ST 2084 (PQ) `[0.0, 1.0]`.
 #[inline]
 pub fn linear_nits_to_pq(nits: f32) -> f32 {
-    if !(nits > 0.0) {
+    if nits.is_nan() || nits <= 0.0 {
         return 0.0;
     }
     const M1: f32 = 2610.0 / 16384.0;
@@ -405,6 +405,133 @@ pub fn compose_hdr_bt2020_pq_uninit(
     );
 }
 
+/// Tight bounding box of `images` clamped to `video_w x video_h`.
+pub fn tight_bounds(
+    images: &[SubtitleImage],
+    video_w: usize,
+    video_h: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    let mut min_x = usize::MAX;
+    let mut min_y = usize::MAX;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    for img in images {
+        if img.width == 0 || img.height == 0 {
+            continue;
+        }
+        let stride = (img.width as usize).checked_mul(4)?;
+        let expected = stride.checked_mul(img.height as usize)?;
+        if img.rgba.len() < expected {
+            continue;
+        }
+        let x0_i = i64::from(img.x);
+        let y0_i = i64::from(img.y);
+        let x1_i = x0_i.saturating_add(i64::from(img.width));
+        let y1_i = y0_i.saturating_add(i64::from(img.height));
+        let cx0 = x0_i.clamp(0, video_w as i64) as usize;
+        let cy0 = y0_i.clamp(0, video_h as i64) as usize;
+        let cx1 = x1_i.clamp(0, video_w as i64) as usize;
+        let cy1 = y1_i.clamp(0, video_h as i64) as usize;
+        if cx0 < cx1 && cy0 < cy1 {
+            min_x = min_x.min(cx0);
+            min_y = min_y.min(cy0);
+            max_x = max_x.max(cx1);
+            max_y = max_y.max(cy1);
+        }
+    }
+    (min_x < max_x && min_y < max_y).then_some((min_x, min_y, max_x, max_y))
+}
+
+/// Blends straight-alpha RGBA `images` into a tight-bounded premultiplied RGBA8888
+/// buffer suitable for CoreGraphics (`CGImageAlphaInfo::PremultipliedLast`).
+///
+/// Uses widened `u32` arithmetic with rounding and no division by output alpha,
+/// guaranteeing valid premultiplied channels (`r, g, b <= a`) and zero overflow
+/// on overlapping translucent cues. Returns `(rgba_bytes, x, y, width, height)`.
+pub fn compose_premultiplied_tight(
+    images: &[SubtitleImage],
+    video_width: u32,
+    video_height: u32,
+) -> Option<(Vec<u8>, u32, u32, u32, u32)> {
+    if images.is_empty() || video_width == 0 || video_height == 0 {
+        return None;
+    }
+    let vw = video_width as usize;
+    let vh = video_height as usize;
+    let (bx0, by0, bx1, by1) = tight_bounds(images, vw, vh)?;
+    let w = bx1 - bx0;
+    let h = by1 - by0;
+    let byte_len = w.checked_mul(h)?.checked_mul(4)?;
+    if byte_len > 256 * 1024 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; byte_len];
+    for img in images {
+        if img.width == 0 || img.height == 0 {
+            continue;
+        }
+        let Some(stride) = (img.width as usize).checked_mul(4) else {
+            continue;
+        };
+        let Some(expected) = stride.checked_mul(img.height as usize) else {
+            continue;
+        };
+        if img.rgba.len() < expected {
+            continue;
+        }
+        let x0_i = i64::from(img.x);
+        let y0_i = i64::from(img.y);
+        let x1_i = x0_i.saturating_add(i64::from(img.width));
+        let y1_i = y0_i.saturating_add(i64::from(img.height));
+        let cx0 = x0_i.max(bx0 as i64).min(bx1 as i64);
+        let cy0 = y0_i.max(by0 as i64).min(by1 as i64);
+        let cx1 = x1_i.max(bx0 as i64).min(bx1 as i64);
+        let cy1 = y1_i.max(by0 as i64).min(by1 as i64);
+        if cx0 >= cx1 || cy0 >= cy1 {
+            continue;
+        }
+        for vy_i in cy0..cy1 {
+            let row = (vy_i - y0_i) as usize;
+            let dy = (vy_i as usize) - by0;
+            for vx_i in cx0..cx1 {
+                let col = (vx_i - x0_i) as usize;
+                let s = row * stride + col * 4;
+                let a = u32::from(img.rgba[s + 3]);
+                if a == 0 {
+                    continue;
+                }
+                let r = u32::from(img.rgba[s]);
+                let g = u32::from(img.rgba[s + 1]);
+                let b = u32::from(img.rgba[s + 2]);
+                let dx = (vx_i as usize) - bx0;
+                let d = (dy * w + dx) * 4;
+                if a == 255 {
+                    buf[d] = r as u8;
+                    buf[d + 1] = g as u8;
+                    buf[d + 2] = b as u8;
+                    buf[d + 3] = 255;
+                } else {
+                    // Source is straight RGBA; destination in `buf` is premultiplied RGBA.
+                    let inv_a = 255 - a;
+                    let dr = u32::from(buf[d]);
+                    let dg = u32::from(buf[d + 1]);
+                    let db = u32::from(buf[d + 2]);
+                    let da = u32::from(buf[d + 3]);
+                    let out_a = a + (da * inv_a + 127) / 255;
+                    let out_r = (r * a + dr * inv_a + 127) / 255;
+                    let out_g = (g * a + dg * inv_a + 127) / 255;
+                    let out_b = (b * a + db * inv_a + 127) / 255;
+                    buf[d] = out_r.min(out_a) as u8;
+                    buf[d + 1] = out_g.min(out_a) as u8;
+                    buf[d + 2] = out_b.min(out_a) as u8;
+                    buf[d + 3] = out_a.min(255) as u8;
+                }
+            }
+        }
+    }
+    Some((buf, bx0 as u32, by0 as u32, w as u32, h as u32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,5 +612,49 @@ mod tests {
         );
         assert!((75..=79).contains(&out[0]), "expected ~77 premul PQ, got {}", out[0]);
         assert_eq!(out[3], 128);
+    }
+
+    #[test]
+    fn compose_premultiplied_tight_emits_valid_premultiplied_pixels_without_overflow() {
+        let semi_white = SubtitleImage {
+            x: 4,
+            y: 6,
+            width: 1,
+            height: 1,
+            rgba: vec![255, 255, 255, 128],
+        };
+        let (buf1, x, y, w, h) =
+            compose_premultiplied_tight(std::slice::from_ref(&semi_white), 16, 16)
+                .expect("single translucent pixel");
+        assert_eq!((x, y, w, h), (4, 6, 1, 1));
+        // Straight (255, 255, 255, 128) over clear must become premultiplied (128, 128, 128, 128).
+        assert_eq!(buf1, vec![128, 128, 128, 128]);
+
+        // Two overlapping straight white translucent pixels must not overflow u16 and must
+        // yield premultiplied white at alpha = 128 + round(128 * 127 / 255) = 192.
+        let (buf2, ..) =
+            compose_premultiplied_tight(&[semi_white.clone(), semi_white], 16, 16)
+                .expect("two overlapping translucent pixels");
+        assert_eq!(buf2, vec![192, 192, 192, 192]);
+        assert!(buf2[0] <= buf2[3] && buf2[1] <= buf2[3] && buf2[2] <= buf2[3]);
+
+        // Overlapping distinct colors: red (255,0,0,128) over green (0,255,0,128).
+        let semi_green = SubtitleImage {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            rgba: vec![0, 255, 0, 128],
+        };
+        let semi_red = SubtitleImage {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            rgba: vec![255, 0, 0, 128],
+        };
+        let (buf3, ..) = compose_premultiplied_tight(&[semi_green, semi_red], 16, 16)
+            .expect("red over green");
+        assert_eq!(buf3, vec![128, 64, 0, 192]);
     }
 }

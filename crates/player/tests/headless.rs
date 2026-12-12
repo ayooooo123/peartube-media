@@ -255,9 +255,9 @@ fn play_to_end(url: &str) -> (Capture, player::State) {
     drop(p);
     let events: Vec<Event> = rx.try_iter().collect();
     assert!(
-        matches!(events.iter().any(|e| matches!(e, Event::Ended)), true),
-        "expected Ended event, got {:?}; state error: {:?}",
-        events.iter().map(|e| matches!(e, Event::Ended)).count(),
+        events.iter().any(|e| matches!(e, Event::Ended)),
+        "expected Ended event, got {} Ended events; state error: {:?}",
+        events.iter().filter(|e| matches!(e, Event::Ended)).count(),
         state.error
     );
     (backend.capture(), state)

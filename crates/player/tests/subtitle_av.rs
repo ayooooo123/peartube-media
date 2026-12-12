@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bitmap::{Scratch, ffmpeg};
-use oxideav_core::{CodecParameters, Packet, VideoFrame};
+use oxideav_core::{Packet, VideoFrame};
 use parking_lot::Mutex;
 use std::task::Poll;
 use player::backend::{

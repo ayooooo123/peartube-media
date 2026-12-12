@@ -2,6 +2,8 @@
 //! AV1 sequence headers and av1C records, HDR10 metadata (SEI and AV1 metadata
 //! OBUs), Dolby Vision detection, and E-AC-3 dec3 configuration.
 
+#![cfg_attr(not(any(target_os = "android", target_os = "macos", target_os = "ios")), allow(dead_code))]
+
 use oxideav_av1::{parse_leb128, parse_sequence_header, Av1CodecConfig, SequenceHeader};
 use oxideav_core::CodecParameters;
 
@@ -148,24 +150,24 @@ pub(crate) fn eac3_frame_samples(data: &[u8]) -> Option<u32> {
 // Helpers: NAL / RBSP / SEI
 // ---------------------------------------------------------------------------
 
-fn extract_nals<'a>(data: &'a [u8], framing: Framing) -> Vec<&'a [u8]> {
+fn extract_nals(data: &[u8], framing: Framing) -> Vec<&[u8]> {
     let mut nals = Vec::new();
     match framing {
         Framing::LengthPrefixed(size) => {
             let s = size as usize;
-            if s > 0 {
-                let mut pos = 0;
-                while pos + s <= data.len() {
+            if (1..=4).contains(&s) {
+                let mut pos = 0usize;
+                while data.len().saturating_sub(pos) >= s {
                     let mut len = 0usize;
                     for &b in &data[pos..pos + s] {
                         len = (len << 8) | (b as usize);
                     }
                     pos += s;
-                    if pos + len > data.len() {
+                    let Some(nal) = data.get(pos..).and_then(|rest| rest.get(..len)) else {
                         break;
-                    }
-                    if len > 0 {
-                        nals.push(&data[pos..pos + len]);
+                    };
+                    if !nal.is_empty() {
+                        nals.push(nal);
                     }
                     pos += len;
                 }
@@ -295,7 +297,7 @@ fn max_dpb_mbs_for_h264_level(level_idc: u8, constraint_set3_flag: bool) -> u32 
         42 => 34_816,
         50 => 110_400,
         51 | 52 => 184_320,
-        60 | 61 | 62 => 696_320,
+        60..=62 => 696_320,
         _ => 396,
     }
 }
@@ -398,13 +400,14 @@ fn h264_config(params: &CodecParameters, first_keyframe: &[u8]) -> Option<VideoC
 
     if !is_avcc {
         nal_length_size = 4;
-        let mut avcc = Vec::new();
-        avcc.push(1); // configurationVersion = 1
-        avcc.push(sps.profile_idc);
-        avcc.push(sps.constraint_set_flags);
-        avcc.push(sps.level_idc);
-        avcc.push(0xFC | 3); // 4-byte length prefixes
-        avcc.push(0xE0 | (sps_list.len() as u8 & 0x1F));
+        let mut avcc = vec![
+            1, // configurationVersion = 1
+            sps.profile_idc,
+            sps.constraint_set_flags,
+            sps.level_idc,
+            0xFC | 3, // 4-byte length prefixes
+            0xE0 | (sps_list.len() as u8 & 0x1F),
+        ];
         for s in &sps_list {
             avcc.extend_from_slice(&(s.len() as u16).to_be_bytes());
             avcc.extend_from_slice(s);
@@ -431,7 +434,7 @@ fn h264_config(params: &CodecParameters, first_keyframe: &[u8]) -> Option<VideoC
     let pic_height_in_samples = frame_height_in_mbs * 16;
     let (crop_unit_x, crop_unit_y) = match (sps.chroma_format_idc, sps.separate_colour_plane_flag) {
         (1, false) => (2, 2 * (2 - sps.frame_mbs_only_flag as u32)),
-        (2, false) => (2, 1 * (2 - sps.frame_mbs_only_flag as u32)),
+        (2, false) => (2, 2 - sps.frame_mbs_only_flag as u32),
         _ => (1, 2 - sps.frame_mbs_only_flag as u32),
     };
     let (crop_l, crop_r, crop_t, crop_b) = sps
@@ -1038,6 +1041,7 @@ fn find_fourcc_box<'a>(bytes: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
 
 /// Extracts an ITU-T T.35 `HDR10+` (SMPTE ST 2094-40: country `0xB5`, provider `0x003C`,
 /// oriented `0x0001`, application `4`) dynamic metadata payload from an HEVC or AV1 packet.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn extract_hdr10_plus_t35(codec_id: &str, packet: &[u8], framing: Framing) -> Option<Vec<u8>> {
     let is_st2094_40 = |p: &[u8]| -> bool {
         p.len() >= 7
@@ -2393,7 +2397,7 @@ mod tests {
         let frmsiz: u16 = 383; // 768 bytes total
         frame.push(((frmsiz >> 8) & 0x07) as u8); // strmtyp=0, substreamid=0
         frame.push((frmsiz & 0xFF) as u8);
-        frame.push((0 << 6) | (3 << 4) | (7 << 1) | 1); // fscod=0, numblkscod=3, acmod=7, lfeon=1
+        frame.push((3 << 4) | (7 << 1) | 1); // fscod=0, numblkscod=3, acmod=7, lfeon=1
 
         let mut bw = BitWriter::new();
         bw.write_bits(16, 5); // bsid = 16
@@ -2710,5 +2714,11 @@ mod av1_tests {
         assert_eq!(le_u16(19), 50); // min luminance (0.005 nits)
         assert_eq!(le_u16(21), 1000); // MaxCLL
         assert_eq!(le_u16(23), 400); // MaxFALL
+    }
+
+    #[test]
+    fn extract_nals_handles_max_u32_length_prefix_without_overflow() {
+        let pkt = [0xFFu8, 0xFF, 0xFF, 0xFF, 0x4E, 0x01, 0x80];
+        assert!(extract_nals(&pkt, Framing::LengthPrefixed(4)).is_empty());
     }
 }

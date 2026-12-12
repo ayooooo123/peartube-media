@@ -1004,16 +1004,15 @@ pub fn rewrite_p7_packet_to_p81(data: &[u8], framing: Framing) -> Option<Vec<u8>
             let mut out = Vec::with_capacity(data.len());
             let mut pos = 0usize;
             let mut modified = false;
-            while pos + s <= data.len() {
+            while data.len().saturating_sub(pos) >= s {
                 let mut nal_len = 0usize;
                 for &b in &data[pos..pos + s] {
                     nal_len = (nal_len << 8) | usize::from(b);
                 }
                 pos += s;
-                if pos + nal_len > data.len() {
+                let Some(nal) = data.get(pos..).and_then(|rest| rest.get(..nal_len)) else {
                     break;
-                }
-                let nal = &data[pos..pos + nal_len];
+                };
                 pos += nal_len;
                 if nal.len() < 2 {
                     continue;
@@ -1148,16 +1147,16 @@ pub fn split_stdl_fel_access_unit(
             let s = usize::from(len_size);
             if (1..=4).contains(&s) {
                 let mut pos = 0usize;
-                while pos + s <= data.len() {
+                while data.len().saturating_sub(pos) >= s {
                     let mut len = 0usize;
                     for &b in &data[pos..pos + s] {
                         len = (len << 8) | usize::from(b);
                     }
                     pos += s;
-                    if pos + len > data.len() {
+                    let Some(nal) = data.get(pos..).and_then(|rest| rest.get(..len)) else {
                         break;
-                    }
-                    visit_nal(&data[pos..pos + len]);
+                    };
+                    visit_nal(nal);
                     pos += len;
                 }
             }
@@ -1454,10 +1453,10 @@ pub fn reconstruct_fel_frame(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn synthetic_p7_fel_rpu() -> ParsedRpu {
+    pub(crate) fn synthetic_p7_fel_rpu() -> ParsedRpu {
         ParsedRpu {
             profile: 7,
             el_type: Some(DoviElType::Fel),
@@ -1633,5 +1632,15 @@ mod tests {
         let y_base = u16::from_le_bytes([base_12.planes[0].data[0], base_12.planes[0].data[1]]) >> 4;
         let y_fel = u16::from_le_bytes([fel_12.planes[0].data[0], fel_12.planes[0].data[1]]) >> 4;
         assert!(y_fel > y_base + 400, "FEL positive highlight residual must raise 12-bit luma: {y_fel} vs {y_base}");
+    }
+
+    #[test]
+    fn dovi_length_prefix_readers_handle_max_u32_without_overflow() {
+        let pkt = [0xFFu8, 0xFF, 0xFF, 0xFF, 0x7E, 0x01, 0x26, 0x09];
+        assert!(rewrite_p7_packet_to_p81(&pkt, Framing::LengthPrefixed(4)).is_none());
+        let (bl, el, rpu) = split_stdl_fel_access_unit(&pkt, Framing::LengthPrefixed(4));
+        assert!(bl.is_empty());
+        assert!(el.is_none());
+        assert!(rpu.is_none());
     }
 }

@@ -273,10 +273,10 @@ fn serve_chunked(stream: TcpStream, payload: &[u8], stop: &AtomicBool) {
             return;
         }
     }
-    if writer.write_all(b"0\r\n\r\n").is_ok() {
-        if writer.flush().is_err() {
-            return;
-        }
+    if writer.write_all(b"0\r\n\r\n").is_ok()
+        && let Err(err) = writer.flush()
+    {
+        eprintln!("chunked test server flush error: {err}");
     }
 }
 

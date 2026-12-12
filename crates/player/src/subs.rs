@@ -533,11 +533,11 @@ impl Screen {
     fn show(&mut self, on: &OnScreen) {
         match &on.bitmap {
             Some((state, _)) => {
-                let images = state.image.as_ref().map(std::slice::from_ref).unwrap_or_default();
+                let images = state.image.as_slice();
                 self.put(images, state.canvas_width, state.canvas_height);
             }
             None if on.ass.is_some() => {
-                let images = on.ass_image.as_ref().map(std::slice::from_ref).unwrap_or_default();
+                let images = on.ass_image.as_slice();
                 self.put(images, self.video_width, self.video_height);
             }
             None if self.has_clipped(on) => {

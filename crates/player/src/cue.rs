@@ -4,8 +4,6 @@
 //! the same directory/URL prefix without path traversal) and embedded `CUESHEET`
 //! tags in FLAC, WavPack, Monkey's Audio, and Matroska containers.
 
-#![forbid(unsafe_code)]
-
 use std::time::Duration;
 
 /// Maximum `.cue` text accepted from untrusted input (256 KiB).
@@ -82,11 +80,24 @@ struct PendingTrack {
     index00: Option<Duration>,
 }
 
+/// Returns true when `url`'s path ends with `.cue` (ASCII case-insensitive),
+/// without slicing at non-UTF-8 character boundaries.
+pub fn is_cue_url(url: &str) -> bool {
+    let path_part = url.split(['?', '#']).next().unwrap_or(url);
+    let Some(at) = path_part.len().checked_sub(4) else {
+        return false;
+    };
+    at > 0
+        && path_part
+            .get(at..)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(".cue"))
+}
+
 /// Parses a UTF-8 (with optional BOM) CUE sheet into [`CueSheet`].
 pub fn parse_cue_sheet(input: &str) -> CueSheet {
     let text = input.strip_prefix('\u{feff}').unwrap_or(input);
     let text = if text.len() > MAX_CUE_BYTES {
-        &text[..MAX_CUE_BYTES]
+        &text[..text.floor_char_boundary(MAX_CUE_BYTES)]
     } else {
         text
     };
@@ -244,5 +255,28 @@ FILE "ram_24_882.flac" WAVE
 
         let hostile = r#"FILE "../../etc/passwd" WAVE"#;
         assert!(parse_cue_sheet(hostile).audio_file.is_none());
+    }
+
+    #[test]
+    fn parse_cue_sheet_does_not_panic_when_utf8_straddles_max_bytes() {
+        let mut s = String::from("FILE \"album.flac\" WAVE\nREM ");
+        while s.len() < MAX_CUE_BYTES - 1 {
+            s.push('a');
+        }
+        // 'é' is 2 UTF-8 bytes; starting at MAX_CUE_BYTES - 1 puts byte MAX_CUE_BYTES inside it.
+        s.push('é');
+        assert_eq!(s.len(), MAX_CUE_BYTES + 1);
+        let sheet = parse_cue_sheet(&s);
+        assert_eq!(sheet.audio_file.as_deref(), Some("album.flac"));
+    }
+
+    #[test]
+    fn is_cue_url_handles_non_ascii_suffixes_without_panicking() {
+        assert!(!is_cue_url("/music/Pokémon"));
+        assert!(!is_cue_url("/music/音楽"));
+        assert!(!is_cue_url("/music/曲12"));
+        assert!(!is_cue_url(".cue"));
+        assert!(is_cue_url("/music/Pokémon.cue"));
+        assert!(is_cue_url("http://127.0.0.1:8080/音楽.CUE?token=1#frag"));
     }
 }
