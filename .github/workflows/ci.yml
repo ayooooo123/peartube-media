@@ -107,11 +107,11 @@ jobs:
                 --skip overlapping_text_cues_stay_bounded_beside_1440p_video \
                 --skip subtitles_joined_by_audio_end_cleared
             elif [ "$t" = "channel_identity" ]; then
-              # Mixed binary: run only the self-generating tone cases that decode
-              # in the declared slot order. The TrueHD and DTS-HD cases read
-              # FATE assets with the pinned FFmpeg build, and opus 7.1 fails the
-              # same channel-order check as the `#[ignore]`d AAC 7.1 case (the
-              # decoder emits opus stream order, FC first, not the 7.1 layout).
+              # Mixed binary: run only the self-generating tone cases that pass
+              # the slot-order check. The TrueHD and DTS-HD cases read FATE
+              # assets with the pinned FFmpeg build, and opus 7.1 fails the
+              # check: slot 1 is labelled FrontRight but carries the FrontCenter
+              # tone (slots ["FrontLeft=FL", "FrontRight=FC"]).
               cargo test -p player --test channel_identity -- \
                 --skip opus_7_1_slots_carry_their_speakers \
                 --skip truehd_7_1_slots_match_ffmpeg_by_speaker \

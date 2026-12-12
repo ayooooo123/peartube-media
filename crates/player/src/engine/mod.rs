@@ -940,7 +940,17 @@ impl Player {
     /// Blocks until the playback ended or failed (a stream error that leaves
     /// the rest playing does not end the wait), or the player is dropped.
     pub fn wait(&self) -> State {
+        self.wait_after_lock(|| {})
+    }
+
+    /// Test support: [`Self::wait`], but runs `signal` while holding the state
+    /// lock before the first predicate check. A test's signal therefore proves
+    /// the waiter has acquired the state lock, and any later `set_error` must
+    /// wait for the waiter to park on the condvar before it can publish.
+    #[doc(hidden)]
+    pub fn wait_after_lock(&self, signal: impl FnOnce()) -> State {
         let mut st = self.shared.state.lock();
+        signal();
         while !st.ended
             && !self.shared.failed.load(Ordering::SeqCst)
             && !self.shared.stopped.load(Ordering::SeqCst)
@@ -2372,6 +2382,24 @@ fn read_to_recovery(run: &mut Run<'_>, video: u32, params: &CodecParameters) -> 
     None
 }
 
+/// Writes a selection snapshot into `State` without resurrecting a dead audio
+/// lane: audio state changes only when the audio selection changed, so a
+/// subtitle-only switch cannot undo an `audio_sink_failed` retirement. The
+/// deferred device loss is resolved separately, only once a replacement lane
+/// actually takes over.
+fn apply_selection_state(
+    shared: &SharedState,
+    audio_changed: bool,
+    wanted_audio: Option<u32>,
+    wanted_subtitle: Option<u32>,
+) {
+    let mut st = shared.state.lock();
+    if audio_changed {
+        st.audio = wanted_audio;
+    }
+    st.subtitle = wanted_subtitle;
+}
+
 /// Switch the selected pipeline while keeping already-delivered picture and
 /// subtitle packets intact; audio alone re-reads from the playback clock.
 fn apply_selection_switch(run: &mut Run<'_>, active: &mut Vec<u32>) {
@@ -2411,13 +2439,7 @@ fn apply_selection_switch(run: &mut Run<'_>, active: &mut Vec<u32>) {
     run.audio_tb = time_base(wanted_audio);
     run.sub_tb = time_base(wanted_subtitle);
 
-    {
-        let mut st = shared.state.lock();
-        st.audio = wanted_audio;
-        st.subtitle = wanted_subtitle;
-        // A freshly (re)selected audio lane replaces any deferred device loss.
-        shared.audio_failure_deferred.store(false, Ordering::SeqCst);
-    }
+    apply_selection_state(shared, audio_changed, wanted_audio, wanted_subtitle);
     notify_changed(shared);
 
     if let Some(headless) = find_headless(Arc::as_ptr(&shared.backend) as *const () as usize) {
@@ -2470,6 +2492,17 @@ fn apply_selection_switch(run: &mut Run<'_>, active: &mut Vec<u32>) {
                 shared.request_seek(target);
             }
             run.audio_thread = spawn_audio(shared, stream, run.audio_lane, run.demux_cv, realtime, refresh.map(|_| target));
+        }
+        if run.audio_thread.is_some() {
+            // A replacement audio lane actually took over: a deferred device
+            // loss is resolved (a fresh sink re-reports it if still lost).
+            shared.audio_failure_deferred.store(false, Ordering::SeqCst);
+        } else {
+            // No audio consumer remains (deselection, or the replacement lane
+            // could not start): retire the lane so a deferred device loss is
+            // surfaced on the last video retirement, not stranded behind a
+            // selected-but-dead `State.audio`.
+            shared.state.lock().audio = None;
         }
     }
     // Subtitles beside video or audio, running or new, end with them.
@@ -7198,6 +7231,52 @@ mod smoothness_tests {
             let st = shared.state.lock();
             assert_eq!(st.video, None, "video lane must retire");
             assert_eq!(st.audio, Some(1), "audio lane must stay active");
+        }
+    }
+
+    #[test]
+    fn subtitle_selection_preserves_a_deferred_audio_sink_failure() {
+        // Device loss with video still playing defers the terminal failure.
+        let shared = test_shared();
+        shared.state.lock().audio = Some(1);
+        shared.state.lock().video = Some(0);
+        audio_sink_failed(&shared);
+        assert!(
+            !shared.failed.load(Ordering::SeqCst),
+            "a present video lane must keep playback alive"
+        );
+
+        // A subtitle-only selection must not resurrect the dead audio track
+        // nor discard the deferred device loss.
+        apply_selection_state(&shared, false, Some(1), Some(2));
+        {
+            let st = shared.state.lock();
+            assert_eq!(
+                st.audio,
+                None,
+                "a subtitle-only selection must not restore the retired audio lane"
+            );
+            assert_eq!(st.subtitle, Some(2), "the subtitle selection must apply");
+        }
+        assert!(
+            shared.audio_failure_deferred.load(Ordering::SeqCst),
+            "a subtitle-only selection must not discard the deferred device loss"
+        );
+
+        // Retiring the surviving video lane surfaces the deferred failure.
+        retire_video(&shared, "no video decoder found".to_string());
+        assert!(
+            shared.failed.load(Ordering::SeqCst),
+            "the deferred device loss must be terminal after the video retires"
+        );
+        {
+            let st = shared.state.lock();
+            assert_eq!(
+                st.error.as_deref(),
+                Some("audio output failed: device lost"),
+                "the deferred device loss must be the terminal error"
+            );
+            assert!(!st.playing, "the terminal failure must stop the clock");
         }
     }
 
