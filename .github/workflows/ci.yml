@@ -48,7 +48,7 @@ jobs:
         run: cargo check -p player --lib --tests --target armv7-linux-androideabi
 
   full-host-tests:
-    name: Full host test suite & clippy
+    name: Host fixture-independent suite & clippy
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -74,7 +74,7 @@ jobs:
             --skip pgs_show_replace_clear_times_and_canvases_match_ffmpeg_exactly \
             --skip iec61937_ac3_eac3_dts_dtshd_and_truehd_mat_match_ffmpeg_spdif_byte_for_byte \
             --skip subtitles_whose_media_ended_first_still_end_cleared
-      - name: Run full host-runnable player integration test suite
+      - name: Run host fixture-independent player integration test suite
         run: |
           # fixture-independent (incl. pip_surface_rebind per Sol). FATE/pinned/corpus
           # tests (gapless, lpcm, webvtt) stay out: those assets are not provisioned.
@@ -82,9 +82,11 @@ jobs:
             android_clock \
             android_vsync \
             audio_trim \
+            audio_trim_formats \
             background_audio \
             byte_source \
             live_start_pts \
+            mov_video \
             mp4_chapters \
             pip_surface_rebind \
             pixel_aspect \
@@ -103,6 +105,16 @@ jobs:
                 --skip selecting_embedded_subrip_and_ass_draws_caption_pixels \
                 --skip overlapping_text_cues_stay_bounded_beside_1440p_video \
                 --skip subtitles_joined_by_audio_end_cleared
+            elif [ "$t" = "audio_trim_formats" ]; then
+              # Mixed binary: only the scripted, FFmpeg-free case runs here; the
+              # rest read FATE/pinned assets.
+              cargo test -p player --test audio_trim_formats -- \
+                declared_priming_is_not_applied_again_from_negative_timestamps
+            elif [ "$t" = "mov_video" ]; then
+              # Mixed binary: only the case that builds both inputs with system
+              # FFmpeg and compares their playback runs here.
+              cargo test -p player --test mov_video -- \
+                aac_mp4_with_millisecond_stamps_plays_contiguously
             else
               cargo test -p player --test "$t"
             fi

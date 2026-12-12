@@ -436,13 +436,20 @@ impl PipelineThread {
         Ok(PipelineThread { handle, retired })
     }
 
-    /// Stops the thread without stopping the player, and waits for it.
-    fn retire(self, shared: &SharedState, lane: &Lane) {
+    /// Marks the lane retired and wakes it wherever it waits (on its lane or
+    /// the clock) without joining: the teardown wakes every survivor before
+    /// its first join, so a stuck lane cannot delay retiring the others.
+    fn retire_lane(&self, shared: &SharedState, lane: &Lane) {
         self.retired.store(true, Ordering::SeqCst);
         // Wake it wherever it waits: on its lane or on the clock.
         drop(lane.queue.lock());
         lane.cv.notify_all();
         shared.wake_clock_waiters();
+    }
+
+    /// Stops the thread without stopping the player, and waits for it.
+    fn retire(self, shared: &SharedState, lane: &Lane) {
+        self.retire_lane(shared, lane);
         self.join();
     }
 
@@ -1003,19 +1010,32 @@ fn notify_changed_now(shared: &SharedState) {
 
 fn set_error(shared: &SharedState, err: String) {
     {
+        // Publish the terminal failure exactly once: a panicking `Error`
+        // callback re-enters here from the pipeline catch, and a second report
+        // must not overwrite the original diagnostic or re-invoke the callback.
+        // The swap stays under the state lock so `failed` and `error` become
+        // visible together: a `wait()` grabbing the lock in between must not
+        // observe the failure with no diagnostic assigned yet.
         let mut st = shared.state.lock();
+        if shared.failed.swap(true, Ordering::SeqCst) {
+            return;
+        }
         // A terminal failure replaces any nonfatal lane warning that may
         // have occupied `error`, and always stops the clock's `playing`.
         st.error = Some(err.clone());
         st.playing = false;
-        shared.failed.store(true, Ordering::SeqCst);
     }
+    // Wake waiters immediately after publishing, BEFORE stopping the source:
+    // the stop runs the host `ByteSource::cancel` hook synchronously, which
+    // may block or panic, and a parked waiter must not stay parked.
+    shared.condvar.notify_all();
     // Cancel a demuxer blocked on a source read so the loop observes the
-    // failure and exits instead of pulling more packets.
-    if let Some(source) = &*shared.source.lock() {
+    // failure and exits instead of pulling more packets. Do not hold the
+    // source mutex across the host hook.
+    let source = shared.source.lock().clone();
+    if let Some(source) = source {
         source.stop();
     }
-    shared.condvar.notify_all(); // wake waiters BEFORE callbacks/finish (item 3)
     shared.finish();
     (shared.on_event)(Event::Error(err));
 }
@@ -1429,25 +1449,41 @@ fn run_player_pipeline(
     // exited; any survivor may still be blocked on its lane or the clock,
     // so retire (wake + join) it instead of joining it bare.
     let terminal = shared.failed.load(Ordering::SeqCst);
-    if let Some(thread) = run.video_thread.take() {
-        if terminal {
-            thread.retire(&shared, run.video_lane);
-        } else {
+    if terminal {
+        // Wake every surviving lane BEFORE the first join: a failing worker
+        // may still be inside its Error callback, and joining it first would
+        // delay retiring the audio and subtitle lanes (item 3).
+        if let Some(thread) = &run.video_thread {
+            thread.retire_lane(&shared, run.video_lane);
+        }
+        if let Some(thread) = &run.audio_thread {
+            thread.retire_lane(&shared, run.audio_lane);
+        }
+        if let Some(thread) = &run.sub_thread {
+            thread.retire_lane(&shared, run.sub_lane);
+        }
+        if let Some(thread) = run.video_thread.take() {
             thread.join();
         }
-    }
-    if let Some(thread) = run.audio_thread.take() {
-        if terminal {
-            thread.retire(&shared, run.audio_lane);
-        } else {
+        if let Some(thread) = run.audio_thread.take() {
             thread.join();
         }
-    }
-    if let Some(subtitles) = run.sub_thread.take() {
-        if (paced && realtime) || terminal {
-            subtitles.retire(&shared, run.sub_lane);
-        } else {
-            subtitles.join();
+        if let Some(thread) = run.sub_thread.take() {
+            thread.join();
+        }
+    } else {
+        if let Some(thread) = run.video_thread.take() {
+            thread.join();
+        }
+        if let Some(thread) = run.audio_thread.take() {
+            thread.join();
+        }
+        if let Some(subtitles) = run.sub_thread.take() {
+            if paced && realtime {
+                subtitles.retire(&shared, run.sub_lane);
+            } else {
+                subtitles.join();
+            }
         }
     }
     // Everything has played: the idle audio output stops with the clock.
@@ -2723,28 +2759,32 @@ fn run_audio_thread(
                 // it plays (FFmpeg ignores such padding).
                 trimmer.finish(&mut kept);
                 record_trim_fallbacks(&shared, &mut trimmer);
-                let tail = present_kept(sink, &shared, &mut out, &mut kept, seen_seek, realtime, &retired);
-                if matches!(tail, PcmOutcome::SinkFailed) {
-                    audio_sink_failed(&shared);
-                    return;
-                }
-                if !quit() && matches!(tail, PcmOutcome::Written) {
-                    // Squeeze every last coalesced drop into the renderer before waiting on the clock.
-                    while !quit() && shared.seek_gen.load(Ordering::SeqCst) == seen_seek {
-                        sync_audio_sink(sink, &shared, &mut out.written.running);
-                        if realtime && let Some(at) = sink.take_recovery_position() {
-                            let _ = shared.request_audio_recovery_seek(at, seen_seek);
-                            break;
-                        }
-                        match sink.drain() {
-                            Ok(true) | Err(_) => break,
-                            Ok(false) => {
-                                if realtime && let Some(at) = sink.take_recovery_position() {
-                                    let _ = shared.request_audio_recovery_seek(at, seen_seek);
-                                    break;
-                                }
-                                if !shared.wait_output(seen_seek, &retired) {
-                                    break;
+                // A retired or stopped consumer must not reopen or write its
+                // sink with the tail: present only while the lane is wanted.
+                if !quit() {
+                    let tail = present_kept(sink, &shared, &mut out, &mut kept, seen_seek, realtime, &retired);
+                    if matches!(tail, PcmOutcome::SinkFailed) {
+                        audio_sink_failed(&shared);
+                        return;
+                    }
+                    if matches!(tail, PcmOutcome::Written) {
+                        // Squeeze every last coalesced drop into the renderer before waiting on the clock.
+                        while !quit() && shared.seek_gen.load(Ordering::SeqCst) == seen_seek {
+                            sync_audio_sink(sink, &shared, &mut out.written.running);
+                            if realtime && let Some(at) = sink.take_recovery_position() {
+                                let _ = shared.request_audio_recovery_seek(at, seen_seek);
+                                break;
+                            }
+                            match sink.drain() {
+                                Ok(true) | Err(_) => break,
+                                Ok(false) => {
+                                    if realtime && let Some(at) = sink.take_recovery_position() {
+                                        let _ = shared.request_audio_recovery_seek(at, seen_seek);
+                                        break;
+                                    }
+                                    if !shared.wait_output(seen_seek, &retired) {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -6819,6 +6859,147 @@ mod smoothness_tests {
         assert_eq!(always_fail.received_frames.load(Ordering::SeqCst), 0);
     }
 
+    /// An audio sink whose `open_pcm` fails `open_fail_remaining` times before
+    /// succeeding, and whose `write_pcm` fails `write_fail_remaining` times.
+    struct RealtimeRecoverSink {
+        clock: Arc<FreeRunningClock>,
+        write_fail_remaining: usize,
+        open_fail_remaining: usize,
+        opens: usize,
+        received_frames: AtomicUsize,
+    }
+
+    impl AudioSink for RealtimeRecoverSink {
+        fn open(&mut self, _: u32, _: ChannelLayout) -> Result<(), SinkError> {
+            Ok(())
+        }
+        fn open_pcm(
+            &mut self,
+            _: u32,
+            _: ChannelLayout,
+            _: PcmFormat,
+            _: AudioOutputMode,
+        ) -> Result<(), SinkError> {
+            self.opens += 1;
+            if self.open_fail_remaining > 0 {
+                self.open_fail_remaining -= 1;
+                Err(SinkError::Fatal("open failed".into()))
+            } else {
+                Ok(())
+            }
+        }
+        fn write(&mut self, pcm: &[f32], _: Duration) -> Result<usize, SinkError> {
+            let frames = pcm.len() / 2;
+            self.received_frames.fetch_add(frames, Ordering::SeqCst);
+            Ok(frames)
+        }
+        fn write_pcm(&mut self, pcm: PcmSlice<'_>, _: Duration) -> Result<usize, SinkError> {
+            if self.write_fail_remaining > 0 {
+                self.write_fail_remaining -= 1;
+                return Err(SinkError::Fatal("AAudio write: Disconnected".into()));
+            }
+            let frames = pcm.frames();
+            self.received_frames.fetch_add(frames, Ordering::SeqCst);
+            Ok(frames)
+        }
+        fn play(&mut self) {
+            self.clock.play();
+        }
+        fn pause(&mut self) {
+            self.clock.pause();
+        }
+        fn flush(&mut self) {}
+        fn clock(&self) -> Arc<dyn Clock> {
+            Arc::clone(&self.clock) as Arc<dyn Clock>
+        }
+    }
+
+    #[test]
+    fn write_pcm_reopen_retries_once_then_writes_while_clock_is_held() {
+        // Realtime reopen while the clock is held (buffering): the first open
+        // fails and the bounded `wait_reopen` retry succeeds, so the same PCM
+        // chunk is written with no gap. Replacing the bounded wait with the
+        // unbounded `wait_output` would hang here (the held clock never runs).
+        let shared = test_shared();
+        let retired = AtomicBool::new(false);
+        let rate = 48_000u32;
+        let frames = 960usize; // 20 ms stereo S16
+        let data = vec![0u8; frames * 2 * 2];
+        let slice = PcmSlice {
+            format: PcmFormat::S16,
+            channels: 2,
+            data: &data,
+        };
+        let mut sink = RealtimeRecoverSink {
+            clock: Arc::new(FreeRunningClock::new()),
+            write_fail_remaining: 1,
+            open_fail_remaining: 1,
+            opens: 0,
+            received_frames: AtomicUsize::new(0),
+        };
+        let mut written = Written::default();
+        assert!(matches!(write_pcm(
+            &mut sink,
+            &shared,
+            slice,
+            ChannelLayout::Stereo,
+            rate,
+            Duration::ZERO,
+            0,
+            true,
+            &mut written,
+            &retired,
+        ), PcmOutcome::Written), "the reopen retry must write the remaining PCM while the clock is held");
+        assert_eq!(sink.opens, 2, "must retry the open exactly once");
+        assert_eq!(
+            sink.received_frames.load(Ordering::SeqCst),
+            frames,
+            "the same PCM chunk must be written after the reopen"
+        );
+    }
+
+    #[test]
+    fn write_pcm_persistent_reopen_failure_is_terminal_while_clock_is_held() {
+        // A reopen that keeps failing must stop after one bounded retry and
+        // report a terminal sink failure, even while the clock is held.
+        let shared = test_shared();
+        let retired = AtomicBool::new(false);
+        let rate = 48_000u32;
+        let frames = 960usize; // 20 ms stereo S16
+        let data = vec![0u8; frames * 2 * 2];
+        let slice = PcmSlice {
+            format: PcmFormat::S16,
+            channels: 2,
+            data: &data,
+        };
+        let mut sink = RealtimeRecoverSink {
+            clock: Arc::new(FreeRunningClock::new()),
+            write_fail_remaining: 1,
+            open_fail_remaining: usize::MAX,
+            opens: 0,
+            received_frames: AtomicUsize::new(0),
+        };
+        let mut written = Written::default();
+        assert!(matches!(write_pcm(
+            &mut sink,
+            &shared,
+            slice,
+            ChannelLayout::Stereo,
+            rate,
+            Duration::ZERO,
+            0,
+            true,
+            &mut written,
+            &retired,
+        ), PcmOutcome::SinkFailed), "a reopen that keeps failing must be terminal");
+        assert_eq!(sink.opens, 2, "must bound the reopen retry to once");
+        assert_eq!(
+            sink.received_frames.load(Ordering::SeqCst),
+            0,
+            "nothing must be written when the reopen never succeeds"
+        );
+    }
+
     #[test]
     fn audio_sink_failure_is_terminal_without_a_video_lane() {
         // Audio-only playback: no video lane to keep playing, so a permanent
@@ -9320,11 +9501,21 @@ mod platform_sw_fallback_tests {
         }
         assert!(nonzero, "reconstruction must produce non-zero samples");
 
-        // A BL PTS no longer retained (evicted from the queue) must not compose.
+        // A BL with a matching EL but no RPU at its PTS must not compose: the
+        // RPU is looked up by PTS, so a mismatched RPU must reject even when
+        // the EL matches (proving the `rpu?` step, not a missing EL).
+        composer.pending_el.push_back(VideoFrame {
+            pts: Some(7),
+            planes: vec![
+                VideoPlane { stride: 4, data: vec![0; 8] },
+                VideoPlane { stride: 2, data: vec![0; 2] },
+                VideoPlane { stride: 2, data: vec![0; 2] },
+            ],
+        });
         let mismatched = VideoFrame { pts: Some(7), ..bl };
         assert!(
             composer.compose_if_ready(&mismatched, 4, 4).is_none(),
-            "mismatched pair must not compose"
+            "a matching EL with a mismatched RPU must not compose"
         );
     }
 

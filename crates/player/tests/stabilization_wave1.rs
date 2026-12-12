@@ -61,6 +61,31 @@ fn make_ivf(pts: &[i64]) -> Vec<u8> {
     out
 }
 
+/// A video+audio FLV clip (H.264 + AAC) built with system FFmpeg. FLV carries
+/// its codec config in sequence headers (no `find_stream_info` read-ahead), so
+/// a live, non-seekable source can serve it, and it is large enough to fill
+/// the 256 KiB probe window so `probe_container` sees both streams.
+fn make_av_clip() -> Vec<u8> {
+    let path = std::env::temp_dir().join(format!(
+        "peartube_stab_av_{}_{}.flv",
+        std::process::id(),
+        std::thread::current().name().unwrap_or("clip"),
+    ));
+    let status = std::process::Command::new(refcheck::system_ffmpeg())
+        .args(["-nostdin", "-v", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=5"])
+        .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=5"])
+        .args(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "28"])
+        .args(["-c:a", "aac", "-b:a", "128k", "-f", "flv"])
+        .arg(&path)
+        .status()
+        .expect("failed to run system ffmpeg");
+    assert!(status.success(), "ffmpeg clip generation failed");
+    let bytes = std::fs::read(&path).expect("failed to read generated clip");
+    std::fs::remove_file(&path).expect("remove temp clip");
+    bytes
+}
+
 struct VecByteSource {
     bytes: Vec<u8>,
     ext: Option<String>,
@@ -413,7 +438,13 @@ fn extreme_ivf_pts_does_not_panic_in_duration_conversion() {
 /// must be rejected so the good frames still play out to a finite tail.
 #[test]
 fn bad_packet_end_first_does_not_poison_trusted_end() {
-    let ivf = make_ivf(&[i64::MAX, 0, 1]);
+    // `i64::MAX` * 3 s far exceeds the media cap and must be dropped. The
+    // late frame (pts 20 -> 60 s) is representable but jumps away from the
+    // good frames (0 s, 3 s) by more than MAX_JUMP_SECS, so the trusted end
+    // must stay on the continuous 3 s timeline. If the invalid first end
+    // seeded `trusted_end`, the EOF tail would run to the outlier's 60 s
+    // (or past it) instead of being bounded to the good tail.
+    let ivf = make_ivf(&[i64::MAX, 0, 1, 20]);
     let src: Arc<dyn ByteSource> = Arc::new(VecByteSource {
         bytes: ivf,
         ext: Some("ivf".into()),
@@ -430,7 +461,7 @@ fn bad_packet_end_first_does_not_poison_trusted_end() {
         PlayerOptions::default(),
         |_| {},
     ));
-    let state = wait_with_timeout(Arc::clone(&player), Duration::from_secs(5))
+    let state = wait_with_timeout(Arc::clone(&player), Duration::from_secs(8))
         .expect("bad first end must not panic or hang");
     assert!(
         state.error.is_none(),
@@ -439,13 +470,13 @@ fn bad_packet_end_first_does_not_poison_trusted_end() {
     );
     assert!(state.ended, "bad first end must still reach EOF");
     assert!(
-        state.position < Duration::from_secs(60),
-        "bad first end must leave a finite tail, got {:?}",
+        state.position < Duration::from_secs(15),
+        "EOF tail must stay on the continuous timeline, not the 60 s outlier, got {:?}",
         state.position
     );
     assert!(
-        pushed.load(Ordering::SeqCst) >= 2,
-        "both good frames must still reach the sink"
+        pushed.load(Ordering::SeqCst) >= 3,
+        "the good frames and the representable late frame must still reach the sink"
     );
 }
 
@@ -739,15 +770,28 @@ fn wait_wakes_before_blocking_terminal_callback() {
 }
 
 /// #3: With a live source and a failed but not-yet-dropped Player, a terminal
-/// failure must cancel the blocked source read: the demux stops reading
-/// before `Player::drop`.
+/// failure must cancel the blocked source read (proved by explicit read_at
+/// entry/exit signals) and retire a surviving audio lane before `Player::drop`.
 #[test]
 fn terminal_failure_stops_live_demux_read_before_drop() {
     use parking_lot::{Condvar, Mutex};
 
+    /// Releases the parked error callback on drop, so a failing assertion
+    /// still lets the pipeline unwind instead of deadlocking `Player::drop`.
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let mut released = self.0.0.lock();
+            *released = true;
+            self.0.1.notify_all();
+        }
+    }
+
     struct GatedLiveSource {
-        ivf: Vec<u8>,
+        bytes: Vec<u8>,
         cancelled: Arc<(Mutex<bool>, Condvar)>,
+        entered: Arc<(Mutex<bool>, Condvar)>,
+        exited: Arc<(Mutex<bool>, Condvar)>,
         cancel_count: Arc<AtomicUsize>,
     }
     impl ByteSource for GatedLiveSource {
@@ -755,17 +799,27 @@ fn terminal_failure_stops_live_demux_read_before_drop() {
             None // live: unbounded
         }
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-            let start = usize::try_from(offset).unwrap_or(self.ivf.len());
-            if start < self.ivf.len() {
-                let take = buf.len().min(self.ivf.len() - start);
-                buf[..take].copy_from_slice(&self.ivf[start..start + take]);
+            let start = usize::try_from(offset).unwrap_or(self.bytes.len());
+            if start < self.bytes.len() {
+                let take = buf.len().min(self.bytes.len() - start);
+                buf[..take].copy_from_slice(&self.bytes[start..start + take]);
                 return Ok(take);
             }
-            // Past the delivered bytes: park like a live stream waiting for
-            // more data until `cancel` unblocks us.
+            // Past the delivered bytes: signal entry, then park like a live
+            // stream until `cancel` unblocks us.
+            {
+                let mut entered = self.entered.0.lock();
+                *entered = true;
+                self.entered.1.notify_all();
+            }
             let mut cancelled = self.cancelled.0.lock();
             while !*cancelled {
                 self.cancelled.1.wait(&mut cancelled);
+            }
+            {
+                let mut exited = self.exited.0.lock();
+                *exited = true;
+                self.exited.1.notify_all();
             }
             Err(std::io::Error::other("cancelled"))
         }
@@ -777,27 +831,71 @@ fn terminal_failure_stops_live_demux_read_before_drop() {
         }
     }
 
-    // Deliver a full probe window (~256 KiB) so `probe_container` sees the
-    // VP8 stream, then park: the live source has nothing further.
-    let pts: Vec<i64> = (0..14_000).collect();
+    // A video+audio clip delivers both lanes: the audio lane survives the
+    // video failure and must be retired (woken), not left blocked on the read.
+    let clip = make_av_clip();
+    assert!(
+        clip.len() >= 256 * 1024,
+        "clip must fill the probe window, got {} bytes",
+        clip.len()
+    );
     let cancelled = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let exited = Arc::new((Mutex::new(false), Condvar::new()));
     let cancel_count = Arc::new(AtomicUsize::new(0));
     let src: Arc<dyn ByteSource> = Arc::new(GatedLiveSource {
-        ivf: make_ivf(&pts),
+        bytes: clip,
         cancelled,
+        entered: Arc::clone(&entered),
+        exited: Arc::clone(&exited),
         cancel_count: Arc::clone(&cancel_count),
     });
     let backend: Arc<dyn Backend> = Arc::new(PanickingVideoBackend {
         inner: Headless::new(),
     });
-    let player = Arc::new(Player::open_source(
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_cb = Arc::clone(&release);
+    let callback_entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let callback_entered_cb = Arc::clone(&callback_entered);
+    let player = Player::open_source(
         src,
         backend,
         Arc::new(codecs::context()),
         PlayerOptions::default(),
-        |_| {},
-    ));
-    let state = wait_with_timeout(Arc::clone(&player), Duration::from_secs(5))
+        move |ev| {
+            if matches!(ev, Event::Error(_)) {
+                // Signal the callback entered, dropping the guard first so the
+                // test can observe it (holding it while parked would deadlock),
+                // then park the video thread so the teardown's first join would
+                // block on it.
+                {
+                    let mut entered = callback_entered_cb.0.lock();
+                    *entered = true;
+                    callback_entered_cb.1.notify_all();
+                }
+                let mut released = release_cb.0.lock();
+                while !*released {
+                    release_cb.1.wait(&mut released);
+                }
+            }
+        },
+    );
+    let _release_guard = ReleaseOnDrop(Arc::clone(&release));
+
+    // One thread owns the player end-to-end: it waits for the terminal state
+    // and then drops it (its last owner), so `Player::drop` runs there and we
+    // can observe whether it completes instead of hanging on a survivor lane.
+    let (state_tx, state_rx) = mpsc::channel();
+    let (dropped_tx, dropped_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let state = player.wait();
+        let _ = state_tx.send(state);
+        drop(player);
+        let _ = dropped_tx.send(());
+    });
+
+    let state = state_rx
+        .recv_timeout(Duration::from_secs(10))
         .expect("video panic on a live source must wake Player::wait()");
     assert!(
         state
@@ -807,12 +905,47 @@ fn terminal_failure_stops_live_demux_read_before_drop() {
         "expected video panic error, got {:?}",
         state.error
     );
-    // The terminal failure canceled the blocked read BEFORE drop: the Player
-    // is still alive here (only `drop` at the end releases it).
+
+    // The demux actually entered the blocked read, the terminal callback
+    // parked, and the failure canceled the read BEFORE drop (the Player is
+    // still alive here).
+    {
+        let mut e = entered.0.lock();
+        while !*e {
+            entered.1.wait(&mut e);
+        }
+    }
+    {
+        let mut e = callback_entered.0.lock();
+        while !*e {
+            callback_entered.1.wait(&mut e);
+        }
+    }
     assert_eq!(
         cancel_count.load(Ordering::SeqCst),
         1,
         "terminal failure must cancel the blocked live read exactly once before drop"
     );
-    drop(player);
+    {
+        let mut e = exited.0.lock();
+        while !*e {
+            exited.1.wait(&mut e);
+        }
+    }
+
+    // Release the parked callback so the video thread returns and the pipeline
+    // can finish its teardown.
+    {
+        let mut released = release.0.lock();
+        *released = true;
+        release.1.notify_all();
+    }
+
+    // The owner thread's drop joins the surviving audio lane, which is blocked
+    // on the live read. It must have been retired (woken) by the terminal
+    // teardown before the first join, not left blocked: a hang here means the
+    // survivor was not retired.
+    dropped_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("surviving audio lane must be retired, not left blocked on the read");
 }
