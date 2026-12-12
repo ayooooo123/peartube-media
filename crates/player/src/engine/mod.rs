@@ -2494,15 +2494,18 @@ fn apply_selection_switch(run: &mut Run<'_>, active: &mut Vec<u32>) {
             run.audio_thread = spawn_audio(shared, stream, run.audio_lane, run.demux_cv, realtime, refresh.map(|_| target));
         }
         if run.audio_thread.is_some() {
-            // A replacement audio lane actually took over: a deferred device
-            // loss is resolved (a fresh sink re-reports it if still lost).
-            shared.audio_failure_deferred.store(false, Ordering::SeqCst);
+            // The replacement thread is running, but its decoder or output can
+            // still fail: a deferred device loss stays pending until the
+            // output actually opens (`audio_output_opened`), or until a lane
+            // retirement resolves it under the `state` lock.
         } else {
-            // No audio consumer remains (deselection, or the replacement lane
-            // could not start): retire the lane so a deferred device loss is
-            // surfaced on the last video retirement, not stranded behind a
-            // selected-but-dead `State.audio`.
-            shared.state.lock().audio = None;
+            // No audio consumer remains (deselection, no backend sink, or the
+            // replacement thread could not start): retire the lane and, if
+            // that removed the last media lane, surface a deferred device loss
+            // under the `state` lock.
+            if let Some(terminal) = retire_media_lane(shared, None, false, true) {
+                set_error(shared, terminal);
+            }
         }
     }
     // Subtitles beside video or audio, running or new, end with them.
@@ -2532,14 +2535,57 @@ fn subtitle_start(packet: &Packet) -> f64 {
 /// The terminal diagnostic for a permanent audio-sink failure (device lost).
 const AUDIO_SINK_FAILED: &str = "audio output failed: device lost";
 
-/// Retires only the audio lane (a skipped or failed track while a video lane
-/// still plays): the warning stays in `State.error` and the rest plays on.
-fn audio_failed(shared: &SharedState, message: String) {
+/// Retires the named media lanes under one `state` lock and, when no media
+/// lane survives, resolves a deferred device loss into the terminal diagnostic
+/// to publish. `message` (if any) is the nonfatal warning the retirement
+/// records. Keeping the clear and the last-lane decision in one lock means a
+/// concurrent retirement in the opposite order cannot leave both lanes
+/// cleared with the deferred terminal failure unpublished.
+fn retire_media_lane(
+    shared: &SharedState,
+    message: Option<String>,
+    video: bool,
+    audio: bool,
+) -> Option<String> {
     let mut st = shared.state.lock();
-    st.error.get_or_insert(message);
-    st.audio = None;
-    drop(st);
-    notify_changed(shared);
+    if let Some(message) = message {
+        st.error.get_or_insert(message);
+    }
+    if video {
+        st.video = None;
+        st.video_size = None;
+        st.video_pixel_aspect = None;
+        st.video_fps = None;
+    }
+    if audio {
+        st.audio = None;
+    }
+    if st.video.is_none() && st.audio.is_none() && shared.audio_failure_deferred.swap(false, Ordering::SeqCst) {
+        Some(AUDIO_SINK_FAILED.to_string())
+    } else {
+        None
+    }
+}
+
+/// Records that an audio output actually opened: a device loss deferred onto
+/// the retiring video lane is resolved only here, once a replacement output is
+/// usable — not when `spawn_audio` returns a thread handle, because decoder
+/// creation can still fail before the sink opens.
+fn audio_output_opened(shared: &SharedState) {
+    shared.audio_failure_deferred.store(false, Ordering::SeqCst);
+}
+
+/// Retires only the audio lane (a skipped or failed track while a video lane
+/// still plays): the warning stays in `State.error` and the rest plays on. If
+/// clearing the audio lane removed the last media lane, a deferred device loss
+/// is surfaced as the terminal error instead.
+fn audio_failed(shared: &SharedState, message: String) {
+    let deferred = retire_media_lane(shared, Some(message), false, true);
+    if let Some(terminal) = deferred {
+        set_error(shared, terminal);
+    } else {
+        notify_changed(shared);
+    }
 }
 
 /// A permanent audio-sink failure (device lost). With a video lane still
@@ -2582,19 +2628,7 @@ fn video_decoder_failed(shared: &SharedState, error: oxideav_core::Error) {
 /// lane: surface that deferred terminal failure under the same `state` lock
 /// that cleared the video, so the decision cannot race `audio_sink_failed`.
 fn retire_video(shared: &SharedState, message: String) {
-    let deferred = {
-        let mut state = shared.state.lock();
-        state.error.get_or_insert(message);
-        state.video = None;
-        state.video_size = None;
-        state.video_pixel_aspect = None;
-        state.video_fps = None;
-        if state.audio.is_none() && shared.audio_failure_deferred.swap(false, Ordering::SeqCst) {
-            Some(AUDIO_SINK_FAILED.to_string())
-        } else {
-            None
-        }
-    };
+    let deferred = retire_media_lane(shared, Some(message), true, false);
     if let Some(terminal) = deferred {
         set_error(shared, terminal);
     } else {
@@ -2713,6 +2747,7 @@ fn run_audio_thread(
     if stream.params.sample_format.is_some() {
         out.open = sink.open_pcm(out.rate, out.layout, out.format, shared.audio_mode).is_ok();
         if out.open {
+            audio_output_opened(&shared);
             let desc = describe_pcm_output(out.format, out.rate, out.layout, shared.audio_mode, sink.output_channels());
             if shared.state.lock().audio_output.replace(desc.clone()) != Some(desc) {
                 notify_changed(&shared);
@@ -3604,6 +3639,7 @@ fn present_audio(
             .open_pcm(out.rate, out.layout, out.format, shared.audio_mode)
             .is_ok();
         if out.open {
+            audio_output_opened(shared);
             let desc = describe_pcm_output(out.format, out.rate, out.layout, shared.audio_mode, sink.output_channels());
             if shared.state.lock().audio_output.replace(desc.clone()) != Some(desc) {
                 notify_changed(shared);
@@ -7268,6 +7304,93 @@ mod smoothness_tests {
         assert!(
             shared.failed.load(Ordering::SeqCst),
             "the deferred device loss must be terminal after the video retires"
+        );
+        {
+            let st = shared.state.lock();
+            assert_eq!(
+                st.error.as_deref(),
+                Some("audio output failed: device lost"),
+                "the deferred device loss must be the terminal error"
+            );
+            assert!(!st.playing, "the terminal failure must stop the clock");
+        }
+    }
+
+    #[test]
+    fn video_retirement_during_failed_audio_replacement_surfaces_deferred_loss() {
+        // A device loss with a video lane still playing defers the terminal
+        // failure. A replacement audio selection is then made but fails before
+        // its output opens; whichever lane clears last must still surface the
+        // deferred terminal error, in both orders.
+        //
+        // Order 1: the video lane retires while the replacement is still
+        // starting (its index is named in `State.audio`), then the replacement
+        // fails to open — clearing the last media lane must publish the loss.
+        let shared = test_shared();
+        shared.state.lock().audio = Some(1);
+        shared.state.lock().video = Some(0);
+        audio_sink_failed(&shared);
+        assert!(
+            !shared.failed.load(Ordering::SeqCst),
+            "a present video lane must keep playback alive"
+        );
+        assert!(
+            shared.audio_failure_deferred.load(Ordering::SeqCst),
+            "the device loss must be deferred onto the video retirement"
+        );
+
+        // The demux thread names the replacement in `State.audio` before its
+        // output has opened.
+        apply_selection_state(&shared, true, Some(2), None);
+        assert_eq!(
+            shared.state.lock().audio,
+            Some(2),
+            "the replacement must be selected before it opens"
+        );
+
+        // The video lane retires while the replacement is still starting: the
+        // pending replacement keeps the deferred loss pending.
+        retire_video(&shared, "no video decoder found".to_string());
+        assert!(
+            !shared.failed.load(Ordering::SeqCst),
+            "a pending replacement must keep the deferred loss pending"
+        );
+
+        // The replacement then fails (no audio decoder): clearing the last
+        // media lane must surface the deferred device loss.
+        audio_failed(&shared, "no audio decoder found: x".to_string());
+        assert!(
+            shared.failed.load(Ordering::SeqCst),
+            "a failed replacement that removes the last lane must surface the deferred device loss"
+        );
+        {
+            let st = shared.state.lock();
+            assert_eq!(
+                st.error.as_deref(),
+                Some("audio output failed: device lost"),
+                "the deferred device loss must be the terminal error"
+            );
+            assert!(!st.playing, "the terminal failure must stop the clock");
+            assert_eq!(st.video, None, "video lane must retire");
+            assert_eq!(st.audio, None, "the failed replacement must retire the audio lane");
+        }
+
+        // Order 2: the replacement fails first, then the video lane retires.
+        // Both lanes are cleared and the deferred loss must still be terminal.
+        let shared = test_shared();
+        shared.state.lock().audio = Some(1);
+        shared.state.lock().video = Some(0);
+        audio_sink_failed(&shared);
+        apply_selection_state(&shared, true, Some(2), None);
+        audio_failed(&shared, "no audio decoder found: x".to_string());
+        assert!(
+            !shared.failed.load(Ordering::SeqCst),
+            "a failed replacement with video still playing must not yet be terminal"
+        );
+        retire_video(&shared, "no video decoder found".to_string());
+        assert!(
+            shared.failed.load(Ordering::SeqCst),
+            "retiring the last lane after a failed replacement must surface the deferred loss"
         );
         {
             let st = shared.state.lock();

@@ -202,34 +202,127 @@ impl VideoSink for PanickingVideoSink {
     }
 }
 
-/// Wraps a subtitle sink and counts how many times it is dropped, so a test
-/// can observe a subtitle lane retiring (its sink dropped) while the video
-/// thread is still parked in its error callback.
+/// Where the video sink parks before its terminal panic: at its first
+/// `output()` probe (the video pipe never primes, so the transport stays
+/// buffering and the master clock holds), or once it has shown one decoded
+/// frame (the pipe is primed and the clock runs).
+#[derive(Clone, Copy)]
+enum VideoParkStage {
+    Output,
+    Frame,
+}
+
+/// A frames video sink that shows one decoded frame — priming the video pipe
+/// so the transport leaves its buffering hold and the clock runs — and then
+/// parks in the next `push_frame` until the gate opens, where it panics. The
+/// parked thread keeps the video pipe live, so the subtitle retirement test
+/// can first observe a cue rendered and then retire the lane before joining.
+struct FrameParkingVideoSink {
+    gate: Arc<(Mutex<bool>, Condvar)>,
+    ready: Option<PictureReady>,
+    pushed: AtomicUsize,
+}
+impl VideoSink for FrameParkingVideoSink {
+    fn output(&self) -> VideoOutput {
+        VideoOutput {
+            revision: 0,
+            available: true,
+        }
+    }
+    fn poll_transition(&mut self, req: &VideoRequest) -> Poll<Result<VideoMode, VideoError>> {
+        match &req.target {
+            VideoTarget::Frames { ready, .. } => {
+                self.ready = Some(ready.clone());
+                Poll::Ready(Ok(VideoMode::Frames))
+            }
+            VideoTarget::Retired => Poll::Ready(Ok(VideoMode::Retired)),
+            VideoTarget::Compressed { .. } => Poll::Ready(Err(VideoError::Unsupported)),
+        }
+    }
+    fn push_packet(
+        &mut self,
+        _: ProducerId,
+        _: &mut Option<Packet>,
+        _: Duration,
+        _: bool,
+    ) -> Result<(), VideoError> {
+        Err(VideoError::Unsupported)
+    }
+    fn push_frame(
+        &mut self,
+        _: ProducerId,
+        frame: &mut Option<VideoFrame>,
+        pts: Duration,
+    ) -> Result<(), VideoError> {
+        // The first frame primes the pipe; every later one parks until the
+        // gate opens and then panics, keeping the video worker live.
+        if let Some(ready) = self.ready.take() {
+            ready.ready(pts);
+        }
+        let _ = frame.take();
+        if self.pushed.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Ok(());
+        }
+        let mut gate = self.gate.0.lock();
+        while !*gate {
+            self.gate.1.wait(&mut gate);
+        }
+        panic!("injected video thread panic");
+    }
+    fn present_from(&mut self, _: ProducerId, _: Duration) -> Result<(), VideoError> {
+        Ok(())
+    }
+    fn set_playing(&mut self, _: ProducerId, _: bool) -> Result<(), VideoError> {
+        Ok(())
+    }
+    fn frame_lead(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn poll_finish(&mut self, _: ProducerId) -> Poll<Result<(), VideoError>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Signals a subtitle lane's activity (a cue actually rendered) and its drop,
+/// so a test can observe the lane both opening its decoder and producing a cue
+/// (`shown`) and retiring (dropping its sink).
+struct SubtitleProbe {
+    shown: AtomicUsize,
+    dropped: AtomicUsize,
+}
+
+/// Wraps a subtitle sink and signals each cue shown and its own drop, so a
+/// test can observe the subtitle lane becoming active (a cue rendered) and
+/// retiring (its sink dropped) while the video thread is parked in its error
+/// callback.
 struct SignalingSubtitleSink {
     inner: Box<dyn SubtitleSink>,
-    dropped: Arc<AtomicUsize>,
+    probe: Arc<SubtitleProbe>,
 }
 impl SubtitleSink for SignalingSubtitleSink {
     fn show(&mut self, images: &[SubtitleImage], video_width: u32, video_height: u32) {
+        self.probe.shown.fetch_add(1, Ordering::SeqCst);
         self.inner.show(images, video_width, video_height);
     }
 }
 impl Drop for SignalingSubtitleSink {
     fn drop(&mut self) {
-        self.dropped.fetch_add(1, Ordering::SeqCst);
+        self.probe.dropped.fetch_add(1, Ordering::SeqCst);
     }
 }
 
 /// Backend whose video sink panics (on probe, or gated on the demux read
 /// entry when a gate is given), and which captures the playback clock so a
 /// test can observe the audio lane leading and therefore its later retirement.
-/// When `subtitle_dropped` is set, the subtitle sink signals its drop so the
-/// test can observe the subtitle lane retiring too.
+/// When `subtitle_probe` is set, the subtitle sink signals each cue shown and
+/// its drop so the test can observe the subtitle lane becoming active and then
+/// retiring.
 struct PanickingVideoBackend {
     inner: Arc<Headless>,
     clock: Arc<Mutex<Option<Arc<dyn Clock>>>>,
     entered: Option<Arc<(Mutex<bool>, Condvar)>>,
-    subtitle_dropped: Option<Arc<AtomicUsize>>,
+    subtitle_probe: Option<Arc<SubtitleProbe>>,
+    park: VideoParkStage,
 }
 impl Backend for PanickingVideoBackend {
     fn audio(&self) -> Box<dyn AudioSink> {
@@ -241,18 +334,25 @@ impl Backend for PanickingVideoBackend {
         _mode: FrameRateMode,
     ) -> Box<dyn VideoSink> {
         *self.clock.lock() = Some(Arc::clone(&clock));
-        Box::new(PanickingVideoSink {
-            entered: self.entered.clone(),
-        })
+        match self.park {
+            VideoParkStage::Output => Box::new(PanickingVideoSink {
+                entered: self.entered.clone(),
+            }),
+            VideoParkStage::Frame => Box::new(FrameParkingVideoSink {
+                gate: self.entered.clone().expect("frame parking requires a gate"),
+                ready: None,
+                pushed: AtomicUsize::new(0),
+            }),
+        }
     }
     fn video(&self, clock: Arc<dyn Clock>) -> Box<dyn VideoSink> {
         self.video_with_frame_rate(clock, FrameRateMode::default())
     }
     fn subtitles(&self) -> Box<dyn SubtitleSink> {
-        match &self.subtitle_dropped {
-            Some(dropped) => Box::new(SignalingSubtitleSink {
+        match &self.subtitle_probe {
+            Some(probe) => Box::new(SignalingSubtitleSink {
                 inner: self.inner.subtitles(),
-                dropped: Arc::clone(dropped),
+                probe: Arc::clone(probe),
             }),
             None => self.inner.subtitles(),
         }
@@ -440,7 +540,8 @@ fn video_thread_panic_reports_error_and_wakes_wait() {
         inner: Headless::new(),
         clock: Arc::new(Mutex::new(None)),
         entered: None,
-        subtitle_dropped: None,
+        subtitle_probe: None,
+        park: VideoParkStage::Output,
     });
     let player = Arc::new(Player::open_source(
         src,
@@ -837,7 +938,8 @@ fn wait_wakes_before_blocking_terminal_callback() {
         inner: Headless::new(),
         clock: Arc::new(Mutex::new(None)),
         entered: None,
-        subtitle_dropped: None,
+        subtitle_probe: None,
+        park: VideoParkStage::Output,
     });
     let player = Arc::new(Player::open_source(
         src,
@@ -1020,7 +1122,8 @@ fn terminal_failure_stops_live_demux_read_before_drop() {
         inner: Headless::new(),
         clock: Arc::clone(&clock_slot),
         entered: Some(Arc::clone(&entered)),
-        subtitle_dropped: None,
+        subtitle_probe: None,
+        park: VideoParkStage::Output,
     });
     let release = Arc::new((Mutex::new(false), Condvar::new()));
     let release_cb = Arc::clone(&release);
@@ -1188,18 +1291,24 @@ fn terminal_failure_retires_subtitle_lane_before_video_join() {
         bytes: clip,
         ext: Some("mkv".into()),
     });
-    // The video sink blocks in `output()` until the test has confirmed the
-    // audio output leads (which implies the demux loop has also spawned the
-    // subtitle thread) and then panics. The backend captures the clock and
-    // signals the subtitle sink's drop so the test can observe retirement.
+    // The video sink shows one decoded frame (priming the pipe so the clock
+    // runs) and then parks in `push_frame` until the test has confirmed the
+    // audio output leads and a subtitle cue has rendered (proving the subtitle
+    // decoder opened), and then panics. The backend captures the clock and
+    // signals the subtitle sink's cues and drop so the test can observe the
+    // lane becoming active and then retiring.
     let trigger = Arc::new((Mutex::new(false), Condvar::new()));
     let clock_slot: Arc<Mutex<Option<Arc<dyn Clock>>>> = Arc::new(Mutex::new(None));
-    let subtitle_dropped = Arc::new(AtomicUsize::new(0));
+    let probe = Arc::new(SubtitleProbe {
+        shown: AtomicUsize::new(0),
+        dropped: AtomicUsize::new(0),
+    });
     let backend: Arc<dyn Backend> = Arc::new(PanickingVideoBackend {
         inner: Headless::new(),
         clock: Arc::clone(&clock_slot),
         entered: Some(Arc::clone(&trigger)),
-        subtitle_dropped: Some(Arc::clone(&subtitle_dropped)),
+        subtitle_probe: Some(Arc::clone(&probe)),
+        park: VideoParkStage::Frame,
     });
     let release = Arc::new((Mutex::new(false), Condvar::new()));
     let release_cb = Arc::clone(&release);
@@ -1230,6 +1339,10 @@ fn terminal_failure_retires_subtitle_lane_before_video_join() {
         },
     );
     let _release_guard = ReleaseOnDrop(Arc::clone(&release));
+    // Declared after `_player` so it drops before it on unwind: releasing the
+    // video sink's gate keeps `Player::drop` from joining a still-gated video
+    // thread if a prerequisite assertion below times out.
+    let _trigger_guard = ReleaseOnDrop(Arc::clone(&trigger));
 
     // Wait for the audio output to lead before releasing the video sink: PCM
     // flowing means the demux loop is delivering packets, which happens only
@@ -1250,6 +1363,25 @@ fn terminal_failure_retires_subtitle_lane_before_video_join() {
             std::thread::sleep(Duration::from_millis(10));
         }
     };
+    // A cue must actually render before the panic: `show` is called only once
+    // the subtitle decoder has opened and produced a cue, so this proves the
+    // subtitle worker is genuinely active (not merely spawned), and that it
+    // has not already dropped its sink.
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while probe.shown.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a subtitle cue must render before the video failure fires"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            probe.dropped.load(Ordering::SeqCst),
+            0,
+            "the subtitle lane must still be alive before the video failure fires"
+        );
+    }
     // Release the video sink: its `output()` panics, the terminal failure
     // fires, and the error callback parks.
     {
@@ -1280,7 +1412,7 @@ fn terminal_failure_retires_subtitle_lane_before_video_join() {
     }
     {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while subtitle_dropped.load(Ordering::SeqCst) == 0 {
+        while probe.dropped.load(Ordering::SeqCst) == 0 {
             assert!(
                 std::time::Instant::now() < deadline,
                 "subtitle lane must retire while the video callback is parked"
