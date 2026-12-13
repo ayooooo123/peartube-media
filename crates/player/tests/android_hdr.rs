@@ -12,6 +12,7 @@ use oxideav_core::{
 use oxideav_pixfmt::ColorSpace;
 use player::android_hdr::{
     media_codec_color_keys, stream_color_signal, sw_color, sw_rgba, video_is_hdr, HdrTransfer, MediaCodecColorKeys,
+    HAL_PIXEL_FORMAT_RGBA_8888, HAL_PIXEL_FORMAT_RGBX_8888,
     SwFrameShape, SwPlan, SwStandard, SwSurface, SwSurfaceState, COLOR_RANGE_LIMITED, COLOR_STANDARD_BT2020,
     COLOR_STANDARD_BT709, COLOR_TRANSFER_HLG, COLOR_TRANSFER_SDR_VIDEO, COLOR_TRANSFER_ST2084,
 };
@@ -283,9 +284,9 @@ fn t5_pq_reference_white_tone_maps_near_sdr_white() {
     assert_eq!(a, 255);
 }
 
-/// Grey stays grey: the 16-bit chroma rounding may move a channel by 2.
+/// Grey stays grey: neutral chroma must not tint after the tone map.
 fn assert_neutral(r: u8, g: u8, b: u8) {
-    assert!(r.abs_diff(g) <= 2 && r.abs_diff(b) <= 2, "grey mapped to ({r}, {g}, {b})");
+    assert!(r == g && r == b, "grey mapped to ({r}, {g}, {b})");
 }
 
 /// T5: black stays black, the 10 000 cd/m² peak stays below clipping noise,
@@ -308,6 +309,65 @@ fn t5_hlg_reference_white_tone_maps_near_sdr_white() {
     let [r, g, b, _] = rgba_of(&grey_p10(y10(0.75)), Some(HdrTransfer::Hlg));
     assert!((230..=252).contains(&r), "HLG reference white mapped to {r}");
     assert_neutral(r, g, b);
+}
+
+/// `HAL_PIXEL_FORMAT_YV12` and `HAL_PIXEL_FORMAT_RGB_565`.
+const HAL_PIXEL_FORMAT_YV12: i32 = 0x3231_5659;
+const HAL_PIXEL_FORMAT_RGB_565: i32 = 4;
+const YV12_SHAPE: SwFrameShape = SwFrameShape { p010: false, yv12: true };
+
+/// Runs one 8-bit frame through a YV12 lock refusal on a same-size RGBA
+/// buffer, then the RGBA route, and returns the plan and the first pixel.
+fn after_yv12_refusal(y: u8, transfer: Option<HdrTransfer>, rgba: ColorSpace) -> (SwPlan, [u8; 4]) {
+    let mut state = SwSurfaceState::default();
+    assert_eq!(state.plan(YV12_SHAPE, transfer).surface, SwSurface::Yv12);
+    let (w, h) = (W as usize, H as usize);
+    assert!(state.yv12_write_refused(HAL_PIXEL_FORMAT_RGBA_8888, w, h, w, h), "a same-size RGBA buffer carries the frame");
+    let plan = state.plan(YV12_SHAPE, transfer);
+    assert_eq!(state.plan(YV12_SHAPE, transfer), plan, "the refusal must hold for the next frame");
+    let (pixels, _) = sw_rgba(&grey_p8(y), PixelFormat::Yuv420P, W, H, rgba, plan.tone_map).unwrap();
+    (plan, pixels[..4].try_into().unwrap())
+}
+
+/// T7: an 8-bit HLG frame whose locked buffer refuses YV12 goes through the
+/// RGBA route: tone-mapped to SDR, and the subtitle surface leaves HDR. The
+/// raw matrix copy gives 75 % grey (191) and keeps the HDR mode.
+#[test]
+fn t7_hdr_yv12_lock_refusal_tone_maps_through_rgba_route() {
+    let (plan, [r, g, b, a]) = after_yv12_refusal(180, Some(HdrTransfer::Hlg), ColorSpace::Bt2020Limited);
+    assert_eq!(plan, SwPlan { surface: SwSurface::Rgba, tone_map: Some(HdrTransfer::Hlg), hdr_output: false });
+    assert!((230..=252).contains(&r), "HLG reference white mapped to {r}");
+    assert_neutral(r, g, b);
+    assert_eq!(a, 255);
+}
+
+/// T7 SDR control: the same refusal on SDR is the plain conversion with the
+/// HDR mode off.
+#[test]
+fn t7_sdr_yv12_lock_refusal_is_not_tone_mapped() {
+    let (plan, px) = after_yv12_refusal(126, None, ColorSpace::Bt709Limited);
+    assert_eq!(plan, SwPlan { surface: SwSurface::Rgba, tone_map: None, hdr_output: false });
+    assert!((126..=130).contains(&px[0]), "mid grey mapped to {}", px[0]);
+    assert_eq!(px, [px[0], px[0], px[0], 255]);
+}
+
+/// T7: only a 4-byte RGBA buffer of the frame's size is reused. Others are
+/// posted and the RGBA route locks a new buffer, but YV12 stays refused.
+#[test]
+fn t7_yv12_lock_refusal_reuses_only_same_size_rgba_buffers() {
+    let (w, h) = (W as usize, H as usize);
+    for (format, bw, bh, reuse) in [
+        (HAL_PIXEL_FORMAT_RGBA_8888, w, h, true),
+        (HAL_PIXEL_FORMAT_RGBX_8888, w, h, true),
+        (HAL_PIXEL_FORMAT_RGBA_8888, w * 2, h, false),
+        (HAL_PIXEL_FORMAT_RGBA_8888, w, h + 2, false),
+        (HAL_PIXEL_FORMAT_RGB_565, w, h, false),
+        (HAL_PIXEL_FORMAT_YV12, w * 2, h * 2, false),
+    ] {
+        let mut state = SwSurfaceState::default();
+        assert_eq!(state.yv12_write_refused(format, bw, bh, w, h), reuse, "format {format:#x} {bw}x{bh}");
+        assert_eq!(state.plan(YV12_SHAPE, None).surface, SwSurface::Rgba);
+    }
 }
 
 /// T5 SDR control: without a tone map, RGBA is the plain matrix conversion.

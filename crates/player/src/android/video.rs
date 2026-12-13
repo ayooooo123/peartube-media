@@ -2606,6 +2606,8 @@ fn run_video_owner(
                                     // This surface keeps rejecting P010: later frames go straight to RGBA.
                                     sw_surfaces.reject(SwSurface::P010);
                                 }
+                                // A buffer locked for YV12 that the RGBA route below writes instead.
+                                let mut rgba_held = None;
                                 let yv12_plan = sw_surfaces.plan(shape, color.transfer);
                                 if yv12_plan.surface == SwSurface::Yv12 {
                                     let should_present = match prepared {
@@ -2673,51 +2675,21 @@ fn run_video_owner(
                                                     mailbox.release_input_credit();
                                                     continue;
                                                 }
-                                                if let (Some(bpp), Ok(rgba_frame)) = (
-                                                    guard.format().bytes_per_pixel(),
-                                                    oxideav_pixfmt::convert(
-                                                        &frame,
-                                                        FrameInfo::new(src_fmt, w, h),
-                                                        PixelFormat::Rgba,
-                                                        &oxideav_pixfmt::ConvertOptions::new().with_color_space(rgba_cs),
-                                                    ),
-                                                ) && guard.width() >= w as usize
-                                                    && guard.height() >= h as usize
-                                                {
-                                                    let dst_stride_bytes = guard.stride() * bpp;
-                                                    if let Some(dst) = guard.bytes() {
-                                                        let src_stride = rgba_frame.planes[0].stride;
-                                                        let src_bytes = &rgba_frame.planes[0].data;
-                                                    let row_bytes = w as usize * bpp;
-                                                    if dst_stride_bytes >= row_bytes
-                                                        && src_stride >= row_bytes
-                                                        && (h as usize - 1) * src_stride + row_bytes
-                                                            <= src_bytes.len()
-                                                        && (h as usize - 1) * dst_stride_bytes
-                                                            + row_bytes
-                                                            <= dst.len()
-                                                    {
-                                                        for y in 0..h as usize {
-                                                            let s_off = y * src_stride;
-                                                            let d_off = y * dst_stride_bytes;
-                                                            write_bytes_to_uninit(
-                                                                &mut dst[d_off..d_off + row_bytes],
-                                                                &src_bytes[s_off..s_off + row_bytes],
-                                                            );
-                                                        }
-                                                        drop(guard);
-                                                        sw_surfaces.reject(SwSurface::Yv12);
-                                                        applied_sw_geometry = None;
-                                                        ready.ready(pts);
-                                                        mailbox.release_input_credit();
-                                                        continue;
-                                                        }
-                                                    }
+                                                // The buffer refused YV12, so the frame takes the RGBA route
+                                                // below (tone map, sRGB, HDR mode). An RGBA buffer of the
+                                                // frame's size carries it. Any other buffer is posted as is:
+                                                // a wrong-size YV12 buffer holds neutral black.
+                                                if sw_surfaces.yv12_write_refused(
+                                                    i32::from(guard.format()),
+                                                    guard.width(),
+                                                    guard.height(),
+                                                    w as usize,
+                                                    h as usize,
+                                                ) {
+                                                    rgba_held = Some(guard);
+                                                } else {
+                                                    drop(guard);
                                                 }
-                                                // Locked YV12 geometry mismatched: neutral black was written;
-                                                // drop guard and fall through to reconfigure as RGBA for this frame.
-                                                drop(guard);
-                                                sw_surfaces.reject(SwSurface::Yv12);
                                                 applied_sw_geometry = None;
                                             }
                                             Err(_) => {
@@ -2765,7 +2737,12 @@ fn run_video_owner(
                                         }
                                         let rgba_fmt_id = i32::from(HardwareBufferFormat::R8G8B8A8_UNORM);
                                         let srgb_ds_id = i32::from(DataSpace::Srgb);
-                                        let geom_res = if applied_sw_geometry
+                                        let geom_res = if rgba_held.is_some() {
+                                            // The held buffer already has this size; the next frame
+                                            // sets the RGBA geometry.
+                                            let _ = window.set_buffers_data_space(DataSpace::Srgb);
+                                            Ok(())
+                                        } else if applied_sw_geometry
                                             == Some((w, h, rgba_fmt_id, srgb_ds_id))
                                         {
                                             Ok(())
@@ -2791,7 +2768,7 @@ fn run_video_owner(
                                             );
                                             mailbox.release_input_credit();
                                         } else {
-                                            match window.lock(None) {
+                                            match rgba_held.take().map_or_else(|| window.lock(None), Ok) {
                                                 Ok(mut guard) => {
                                                     let Some(bpp) =
                                                         guard.format().bytes_per_pixel()

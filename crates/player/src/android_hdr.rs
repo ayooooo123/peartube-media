@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 
 use oxideav_core::{
     CodecParameters, ColorPrimaries, ColorRange, ColorSignal, MatrixCoefficients, PixelFormat,
-    TransferCharacteristics, VideoFrame,
+    TransferCharacteristics, VideoFrame, VideoPlane,
 };
 use oxideav_pixfmt::{ColorSpace, ConvertOptions, FrameInfo};
 
@@ -220,6 +220,10 @@ pub fn sw_color(
     SwColor { standard, transfer: HdrTransfer::of(transfer), full_range, rgba }
 }
 
+/// The 4-byte HAL formats that take [`sw_rgba`] pixels byte for byte.
+pub const HAL_PIXEL_FORMAT_RGBA_8888: i32 = 1;
+pub const HAL_PIXEL_FORMAT_RGBX_8888: i32 = 2;
+
 /// The buffer format a software frame goes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwSurface {
@@ -281,6 +285,16 @@ impl SwSurfaceState {
         }
     }
 
+    /// A buffer locked for YV12 refused the YV12 write. The surface stops
+    /// using YV12, and the frame takes the RGBA route ([`Self::plan`] then
+    /// [`sw_rgba`]). Returns true when the locked buffer can carry that frame:
+    /// `RGBA_8888` or `RGBX_8888` of the frame's size. Otherwise the caller
+    /// posts the buffer and locks a new one.
+    pub fn yv12_write_refused(&mut self, format: i32, buf_w: usize, buf_h: usize, w: usize, h: usize) -> bool {
+        self.yv12_rejected = true;
+        matches!(format, HAL_PIXEL_FORMAT_RGBA_8888 | HAL_PIXEL_FORMAT_RGBX_8888) && (buf_w, buf_h) == (w, h)
+    }
+
     pub fn is_rejected(&self, surface: SwSurface) -> bool {
         match surface {
             SwSurface::P010 => self.p010_rejected,
@@ -310,12 +324,50 @@ pub fn sw_rgba(
             Ok((plane.data, plane.stride))
         }
         Some(transfer) => {
+            let wide = yuv420_to_16(frame, src_fmt, w as usize, h as usize);
+            let (frame, info) = match &wide {
+                Some(wide) => (wide, FrameInfo::new(PixelFormat::Yuv420P16Le, w, h)),
+                None => (frame, info),
+            };
             let deep = oxideav_pixfmt::convert(frame, info, PixelFormat::Rgba64Le, &opts)?;
             let plane = &deep.planes[0];
             let (w, h) = (w as usize, h as usize);
             Ok((tone_map_rgba64(&plane.data, plane.stride, w, h, transfer), w * 4))
         }
     }
+}
+
+/// Widens 8- to 12-bit YUV 4:2:0 to 16 bits with the BT.2100 bit shift, so
+/// limited-range black and the chroma midpoint stay exact. The converter
+/// widens 8-bit samples by ×257, which moves the chroma midpoint, and the
+/// tone map turns that offset into a visible tint on grey. Returns `None`
+/// for other formats and for planes too short for `w` × `h`.
+fn yuv420_to_16(frame: &VideoFrame, src_fmt: PixelFormat, w: usize, h: usize) -> Option<VideoFrame> {
+    let (bytes, shift) = match src_fmt {
+        PixelFormat::Yuv420P => (1, 8),
+        PixelFormat::Yuv420P10Le => (2, 6),
+        PixelFormat::Yuv420P12Le => (2, 4),
+        _ => return None,
+    };
+    let mask = u16::MAX >> shift;
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let mut planes = Vec::with_capacity(3);
+    for (plane, (pw, ph)) in frame.planes.get(..3)?.iter().zip([(w, h), (cw, ch), (cw, ch)]) {
+        let mut data = Vec::with_capacity(pw * ph * 2);
+        for row in 0..ph {
+            let line = plane.data.get(row * plane.stride..)?.get(..pw * bytes)?;
+            if bytes == 1 {
+                data.extend(line.iter().flat_map(|&v| (u16::from(v) << shift).to_le_bytes()));
+            } else {
+                data.extend(
+                    line.chunks_exact(2)
+                        .flat_map(|b| ((u16::from_le_bytes([b[0], b[1]]) & mask) << shift).to_le_bytes()),
+                );
+            }
+        }
+        planes.push(VideoPlane { stride: pw * 2, data });
+    }
+    Some(VideoFrame { pts: frame.pts, planes })
 }
 
 /// BT.2408 HDR reference white: SDR white on the output.
