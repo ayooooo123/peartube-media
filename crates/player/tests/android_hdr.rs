@@ -1,0 +1,319 @@
+//! Android HDR policy with real demuxed parameters: MediaCodec colour keys,
+//! the HDR flag the subtitle surface follows, and the software surface route
+//! (P010, then tone-mapped RGBA).
+
+use std::fs::File;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use oxideav_core::{
+    CodecId, CodecParameters, MediaType, Packet, PixelFormat, RuntimeContext, StreamInfo, TimeBase,
+    TransferCharacteristics, VideoFrame, VideoPlane,
+};
+use oxideav_pixfmt::ColorSpace;
+use player::android_hdr::{
+    media_codec_color_keys, stream_color_signal, sw_color, sw_rgba, video_is_hdr, HdrTransfer, MediaCodecColorKeys,
+    SwFrameShape, SwPlan, SwStandard, SwSurface, SwSurfaceState, COLOR_RANGE_LIMITED, COLOR_STANDARD_BT2020,
+    COLOR_STANDARD_BT709, COLOR_TRANSFER_HLG, COLOR_TRANSFER_SDR_VIDEO, COLOR_TRANSFER_ST2084,
+};
+
+/// hvcC from hevc10_hdr10_eac3.mkv: Main 10, BT.2020 / PQ / BT.2020 NCL in
+/// the SPS VUI, then a prefix SEI array with CLL (1000, 400) and ST 2086
+/// mastering (1000 / 0.005 cd/m²).
+fn hdr10_hvcc() -> Vec<u8> {
+    vec![
+        0x01, 0x02, 0x20, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0xf0, 0x00, 0xfc, 0xfd, 0xfa,
+        0xfa, 0x00, 0x00, 0x0f, 0x04, // header, 4 arrays
+        0x20, 0x00, 0x01, 0x00, 0x18, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90,
+        0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0x95, 0x94, 0x09, // VPS
+        0x21, 0x00, 0x01, 0x00, 0x2e, 0x42, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03,
+        0x00, 0x00, 0x03, 0x00, 0x78, 0xa0, 0x03, 0xc0, 0x80, 0x11, 0x07, 0xca, 0xd9, 0x65, 0x65, 0x4a, 0x4c, 0x2f,
+        0x01, 0x6a, 0x12, 0x20, 0x12, 0x08, 0x00, 0x00, 0x1f, 0x48, 0x00, 0x02, 0xee, 0x00, 0x40, // SPS
+        0x22, 0x00, 0x01, 0x00, 0x06, 0x44, 0x01, 0xc0, 0x73, 0xc1, 0x89, // PPS
+        0x27, 0x00, 0x02, // prefix SEI: CLL, then mastering display
+        0x00, 0x09, 0x4e, 0x01, 0x90, 0x04, 0x03, 0xe8, 0x01, 0x90, 0x80, //
+        0x00, 0x1e, 0x4e, 0x01, 0x89, 0x18, 0x33, 0xc2, 0x86, 0xc4, 0x1d, 0x4c, 0x0b, 0xb8, 0x84, 0xd0, 0x3e, 0x80,
+        0x3d, 0x13, 0x40, 0x42, 0x00, 0x98, 0x96, 0x80, 0x00, 0x00, 0x03, 0x00, 0x32, 0x80,
+    ]
+}
+
+/// Bit offset of the SPS VUI colour description (primaries, transfer,
+/// matrix: 8 bits each) inside `hdr10_hvcc`.
+const VUI_COLOUR_BIT: usize = 57 * 8 + 263;
+const SEI_ARRAY_START: usize = 57 + 46 + 11;
+
+/// `hdr10_hvcc` with other VUI colour code points and no SEI array, so the
+/// record carries no mastering or light-level metadata.
+fn hvcc_with_colour(primaries: u8, transfer: u8, matrix: u8) -> Vec<u8> {
+    let mut hvcc = hdr10_hvcc();
+    let mut set = |at: usize, value: u8| {
+        for bit in 0..8 {
+            let pos = at + bit;
+            let mask = 0x80u8 >> (pos % 8);
+            if value & (0x80 >> bit) != 0 {
+                hvcc[pos / 8] |= mask;
+            } else {
+                hvcc[pos / 8] &= !mask;
+            }
+        }
+    };
+    set(VUI_COLOUR_BIT, primaries);
+    set(VUI_COLOUR_BIT + 8, transfer);
+    set(VUI_COLOUR_BIT + 16, matrix);
+    assert_eq!(hvcc[SEI_ARRAY_START], 0x27, "SEI array position");
+    hvcc.truncate(SEI_ARRAY_START);
+    hvcc[22] = 3;
+    hvcc
+}
+
+/// Writes one HEVC sample with `hvcc` to an MP4 and returns the parameters
+/// the MP4 demuxer reports for it.
+fn mp4_params(name: &str, hvcc: Vec<u8>, width: u32, height: u32) -> CodecParameters {
+    let mut ctx = RuntimeContext::new();
+    oxideav_mp4::register(&mut ctx);
+    let time_base = TimeBase::new(1, 25);
+    let mut params = CodecParameters::video(CodecId::new("h265"));
+    params.width = Some(width);
+    params.height = Some(height);
+    params.extradata = hvcc;
+    let stream = StreamInfo { index: 0, time_base, duration: Some(1), start_time: Some(0), params };
+    // Tests run in parallel and share fixtures, so every call gets its own file.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("android-hdr-{}-{name}-{n}.mp4", std::process::id()));
+    // The workspace builds oxideav-core decode-only, so the registry has no muxers.
+    let mut muxer = oxideav_mp4::muxer::open(Box::new(File::create(&path).unwrap()), &[stream]).unwrap();
+    muxer.write_header().unwrap();
+    let mut packet = Packet::new(0, time_base, vec![0, 0, 0, 3, 0x26, 0x01, 0xaf]).with_pts(0).with_keyframe(true);
+    packet.dts = Some(0);
+    packet.duration = Some(1);
+    muxer.write_packet(&packet).unwrap();
+    muxer.write_trailer().unwrap();
+    drop(muxer);
+    let demuxer = ctx.containers.open_demuxer("mp4", Box::new(File::open(&path).unwrap()), &ctx.codecs).unwrap();
+    let params = demuxer.streams().iter().find(|s| s.params.media_type == MediaType::Video).unwrap().params.clone();
+    drop(demuxer);
+    std::fs::remove_file(&path).unwrap();
+    // The MP4 shape: the record is the only colour source.
+    assert!(params.color_signal.transfer.is_unspecified(), "{name}: MP4 demuxer now reports a transfer");
+    params
+}
+
+fn hdr10_mp4() -> CodecParameters {
+    mp4_params("hdr10", hdr10_hvcc(), 1920, 1080)
+}
+
+fn hlg_mp4() -> CodecParameters {
+    mp4_params("hlg", hvcc_with_colour(9, 18, 9), 1920, 1080)
+}
+
+fn sdr_mp4() -> CodecParameters {
+    mp4_params("sdr", hvcc_with_colour(1, 1, 1), 1920, 1080)
+}
+
+/// T0: HDR10 HEVC in MP4 (signal only in the SPS VUI and SEI) is HDR, so
+/// the subtitle surface uses BT.2020 PQ over it.
+#[test]
+fn t0_mp4_hdr10_hevc_is_hdr() {
+    assert!(video_is_hdr(&hdr10_mp4()));
+}
+
+/// T0b: HLG HEVC in MP4 has no mastering metadata, so only the transfer
+/// marks it HDR.
+#[test]
+fn t0b_mp4_hlg_hevc_without_mastering_is_hdr() {
+    assert!(video_is_hdr(&hlg_mp4()));
+}
+
+/// Positive control: the Matroska shape, a container colour signal with no
+/// codec record.
+#[test]
+fn t0_control_container_pq_signal_is_hdr() {
+    let mut params = CodecParameters::video(CodecId::new("h265"));
+    params.color_signal.transfer = TransferCharacteristics::SMPTE_ST2084;
+    assert!(video_is_hdr(&params));
+}
+
+/// SDR control: BT.709 HEVC in MP4 is not HDR.
+#[test]
+fn t0_sdr_mp4_hevc_is_not_hdr() {
+    assert!(!video_is_hdr(&sdr_mp4()));
+}
+
+/// T1: HDR10 MediaCodec keys, with the 25-byte CTA-861.3 static info
+/// (primaries G/B/R, white point, 1000 / 0.005 cd/m², CLL 1000, FALL 400).
+#[test]
+fn t1_mp4_hdr10_color_keys() {
+    let expected_static_info = [
+        0x00, 0xd0, 0x84, 0x80, 0x3e, 0xc2, 0x33, 0xc4, 0x86, 0x4c, 0x1d, 0xb8, 0x0b, 0x13, 0x3d, 0x42, 0x40, 0xe8,
+        0x03, 0x32, 0x00, 0xe8, 0x03, 0x90, 0x01,
+    ];
+    assert_eq!(
+        media_codec_color_keys(&hdr10_mp4()),
+        MediaCodecColorKeys {
+            standard: Some(COLOR_STANDARD_BT2020),
+            transfer: Some(COLOR_TRANSFER_ST2084),
+            range: Some(COLOR_RANGE_LIMITED),
+            hdr_static_info: Some(expected_static_info),
+        }
+    );
+}
+
+/// T2: HLG keys carry the HLG transfer and no static info.
+#[test]
+fn t2_mp4_hlg_color_keys() {
+    assert_eq!(
+        media_codec_color_keys(&hlg_mp4()),
+        MediaCodecColorKeys {
+            standard: Some(COLOR_STANDARD_BT2020),
+            transfer: Some(COLOR_TRANSFER_HLG),
+            range: Some(COLOR_RANGE_LIMITED),
+            hdr_static_info: None,
+        }
+    );
+}
+
+/// SDR control for T1/T2.
+#[test]
+fn t1_sdr_mp4_color_keys() {
+    assert_eq!(
+        media_codec_color_keys(&sdr_mp4()),
+        MediaCodecColorKeys {
+            standard: Some(COLOR_STANDARD_BT709),
+            transfer: Some(COLOR_TRANSFER_SDR_VIDEO),
+            range: Some(COLOR_RANGE_LIMITED),
+            hdr_static_info: None,
+        }
+    );
+}
+
+const W: u32 = 4;
+const H: u32 = 2;
+
+/// A Yuv420P10Le frame of one grey level, with no frame colour signal.
+fn grey_p10(y: u16) -> VideoFrame {
+    let plane = |value: u16, samples: usize| VideoPlane {
+        stride: samples * 2,
+        data: std::iter::repeat_n(value.to_le_bytes(), samples * if samples == W as usize { H as usize } else { 1 })
+            .flatten()
+            .collect(),
+    };
+    VideoFrame { pts: Some(0), planes: vec![plane(y, W as usize), plane(512, W as usize / 2), plane(512, W as usize / 2)] }
+}
+
+/// A Yuv420P frame of one grey level, with no frame colour signal.
+fn grey_p8(y: u8) -> VideoFrame {
+    let plane = |value: u8, samples: usize, rows: usize| VideoPlane { stride: samples, data: vec![value; samples * rows] };
+    VideoFrame {
+        pts: Some(0),
+        planes: vec![plane(y, W as usize, H as usize), plane(128, W as usize / 2, 1), plane(128, W as usize / 2, 1)],
+    }
+}
+
+/// 10-bit limited-range luma code for a non-linear signal `e`.
+fn y10(e: f32) -> u16 {
+    (64.0 + e * 876.0).round() as u16
+}
+
+/// T4: an HDR10 MP4 frame without its own colour signal still gets a
+/// BT.2020 / ST 2084 / limited P010 surface, and the surface shows HDR.
+#[test]
+fn t4_software_hdr10_frame_uses_p010_with_pq_data_space() {
+    let params = hdr10_mp4();
+    let color = sw_color(&params, stream_color_signal(&params), &grey_p10(512), PixelFormat::Yuv420P10Le, 1920, 1080);
+    assert_eq!(color.standard, SwStandard::Bt2020);
+    assert_eq!(color.transfer, Some(HdrTransfer::Pq));
+    assert!(!color.full_range);
+    assert_eq!(color.rgba, ColorSpace::Bt2020Limited);
+    let plan = SwSurfaceState::default().plan(SwFrameShape { p010: true, yv12: false }, color.transfer);
+    assert_eq!(plan, SwPlan { surface: SwSurface::P010, tone_map: None, hdr_output: true });
+}
+
+/// T4 SDR control: an 8-bit BT.709 frame goes to YV12 as SDR.
+#[test]
+fn t4_software_sdr_frame_uses_yv12_bt709() {
+    let params = sdr_mp4();
+    let color = sw_color(&params, stream_color_signal(&params), &grey_p8(126), PixelFormat::Yuv420P, 1920, 1080);
+    assert_eq!(color.standard, SwStandard::Bt709);
+    assert_eq!(color.transfer, None);
+    assert_eq!(color.rgba, ColorSpace::Bt709Limited);
+    let plan = SwSurfaceState::default().plan(SwFrameShape { p010: false, yv12: true }, color.transfer);
+    assert_eq!(plan, SwPlan { surface: SwSurface::Yv12, tone_map: None, hdr_output: false });
+}
+
+/// T5 + T6: once a surface rejects P010, every later HDR frame goes to RGBA
+/// tone-mapped to SDR, and the subtitle surface leaves PQ. A new surface
+/// tries P010 again.
+#[test]
+fn t5_t6_p010_rejection_holds_and_routes_hdr_to_tone_mapped_rgba() {
+    let shape = SwFrameShape { p010: true, yv12: false };
+    let mut state = SwSurfaceState::default();
+    assert_eq!(state.plan(shape, Some(HdrTransfer::Pq)).surface, SwSurface::P010);
+    state.reject(SwSurface::P010);
+    let rgba = SwPlan { surface: SwSurface::Rgba, tone_map: Some(HdrTransfer::Pq), hdr_output: false };
+    assert_eq!(state.plan(shape, Some(HdrTransfer::Pq)), rgba);
+    assert_eq!(state.plan(shape, Some(HdrTransfer::Pq)), rgba, "the rejection must hold for the next frame");
+    assert_eq!(
+        state.plan(shape, None),
+        SwPlan { surface: SwSurface::Rgba, tone_map: None, hdr_output: false },
+        "SDR is never tone-mapped"
+    );
+    assert_eq!(SwSurfaceState::default().plan(shape, Some(HdrTransfer::Pq)).surface, SwSurface::P010);
+}
+
+fn rgba_of(frame: &VideoFrame, tone_map: Option<HdrTransfer>) -> [u8; 4] {
+    let (pixels, stride) = sw_rgba(frame, PixelFormat::Yuv420P10Le, W, H, ColorSpace::Bt2020Limited, tone_map).unwrap();
+    assert!(stride >= W as usize * 4 && pixels.len() >= stride * (H as usize - 1) + W as usize * 4);
+    let first: [u8; 4] = pixels[..4].try_into().unwrap();
+    for row in 0..H as usize {
+        for px in pixels[row * stride..][..W as usize * 4].chunks_exact(4) {
+            assert_eq!(px, first, "a flat frame must stay flat");
+        }
+    }
+    first
+}
+
+/// T5: PQ reference white (203 cd/m²) lands near SDR white, not at the
+/// 58 % grey a plain matrix conversion of the PQ code gives.
+#[test]
+fn t5_pq_reference_white_tone_maps_near_sdr_white() {
+    let white = y10(oxideav_pixfmt::transfer::pq_inverse_eotf(203.0));
+    let [r, g, b, a] = rgba_of(&grey_p10(white), Some(HdrTransfer::Pq));
+    assert!((235..=250).contains(&r), "reference white mapped to {r}");
+    assert_neutral(r, g, b);
+    assert_eq!(a, 255);
+}
+
+/// Grey stays grey: the 16-bit chroma rounding may move a channel by 2.
+fn assert_neutral(r: u8, g: u8, b: u8) {
+    assert!(r.abs_diff(g) <= 2 && r.abs_diff(b) <= 2, "grey mapped to ({r}, {g}, {b})");
+}
+
+/// T5: black stays black, the 10 000 cd/m² peak stays below clipping noise,
+/// and a grey ramp never gets darker as the signal rises.
+#[test]
+fn t5_pq_tone_map_is_monotonic_from_black_to_peak() {
+    assert!(rgba_of(&grey_p10(64), Some(HdrTransfer::Pq))[0] <= 1);
+    assert!(rgba_of(&grey_p10(940), Some(HdrTransfer::Pq))[0] >= 250);
+    let mut last = 0;
+    for code in (64..=940).step_by(16) {
+        let level = rgba_of(&grey_p10(code), Some(HdrTransfer::Pq))[0];
+        assert!(level >= last, "Y={code} mapped to {level}, below {last}");
+        last = level;
+    }
+}
+
+/// T5: HLG 75 % (BT.2408 reference white) lands near SDR white too.
+#[test]
+fn t5_hlg_reference_white_tone_maps_near_sdr_white() {
+    let [r, g, b, _] = rgba_of(&grey_p10(y10(0.75)), Some(HdrTransfer::Hlg));
+    assert!((230..=252).contains(&r), "HLG reference white mapped to {r}");
+    assert_neutral(r, g, b);
+}
+
+/// T5 SDR control: without a tone map, RGBA is the plain matrix conversion.
+#[test]
+fn t5_sdr_rgba_is_not_tone_mapped() {
+    let (pixels, _) = sw_rgba(&grey_p8(126), PixelFormat::Yuv420P, W, H, ColorSpace::Bt709Limited, None).unwrap();
+    assert!((126..=130).contains(&pixels[0]), "mid grey mapped to {}", pixels[0]);
+    assert_eq!(&pixels[..4], &[pixels[0], pixels[0], pixels[0], 255]);
+}

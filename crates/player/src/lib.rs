@@ -5,6 +5,8 @@
 mod ass;
 #[forbid(unsafe_code)]
 pub(crate) mod android_audio_policy;
+#[forbid(unsafe_code)]
+pub mod android_hdr;
 #[cfg(any(target_os = "android", target_os = "macos", target_os = "ios", test))]
 #[forbid(unsafe_code)]
 mod audio_mix;
