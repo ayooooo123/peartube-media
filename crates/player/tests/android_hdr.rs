@@ -2,6 +2,7 @@
 //! the HDR flag the subtitle surface follows, and the software surface route
 //! (P010, then tone-mapped RGBA).
 
+use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -12,7 +13,7 @@ use oxideav_core::{
 use oxideav_pixfmt::ColorSpace;
 use player::android_hdr::{
     media_codec_color_keys, stream_color_signal, sw_color, sw_rgba, video_is_hdr, HdrTransfer, MediaCodecColorKeys,
-    HAL_PIXEL_FORMAT_RGBA_8888, HAL_PIXEL_FORMAT_RGBX_8888,
+    HAL_PIXEL_FORMAT_RGBA_8888, HAL_PIXEL_FORMAT_RGBX_8888, SwApplied, SwWindow,
     SwFrameShape, SwPlan, SwStandard, SwSurface, SwSurfaceState, COLOR_RANGE_LIMITED, COLOR_STANDARD_BT2020,
     COLOR_STANDARD_BT709, COLOR_TRANSFER_HLG, COLOR_TRANSFER_SDR_VIDEO, COLOR_TRANSFER_ST2084,
 };
@@ -368,6 +369,101 @@ fn t7_yv12_lock_refusal_reuses_only_same_size_rgba_buffers() {
         assert_eq!(state.yv12_write_refused(format, bw, bh, w, h), reuse, "format {format:#x} {bw}x{bh}");
         assert_eq!(state.plan(YV12_SHAPE, None).surface, SwSurface::Rgba);
     }
+}
+
+/// A window that refuses the calls a test names and records the rest.
+#[derive(Default)]
+struct FakeWindow {
+    refuse_geometry: Cell<bool>,
+    refuse_data_space: Cell<bool>,
+    geometry_calls: Cell<u32>,
+    data_spaces: RefCell<Vec<i32>>,
+}
+
+impl SwWindow for FakeWindow {
+    fn set_geometry(&self, _w: u32, _h: u32, _format: i32) -> bool {
+        self.geometry_calls.set(self.geometry_calls.get() + 1);
+        !self.refuse_geometry.get()
+    }
+
+    fn set_data_space(&self, data_space: i32) -> bool {
+        self.data_spaces.borrow_mut().push(data_space);
+        !self.refuse_data_space.get()
+    }
+}
+
+const HAL_PIXEL_FORMAT_YCBCR_P010: i32 = 0x36;
+/// ADATASPACE_BT2020_HLG and ADATASPACE_SRGB.
+const BT2020_HLG: i32 = 168_165_376;
+const SRGB: i32 = 142_671_872;
+
+/// T8: a window that refuses the HLG data space after it took the geometry.
+/// P010 and YV12 must not present under the older data space or keep the
+/// HDR mode: the route is rejected, the geometry is forgotten, and the next
+/// plan is the tone-mapped RGBA route with the HDR mode off.
+#[test]
+fn t8_refused_hdr_data_space_rejects_route_without_caching() {
+    for (surface, shape, format) in [
+        (SwSurface::P010, SwFrameShape { p010: true, yv12: false }, HAL_PIXEL_FORMAT_YCBCR_P010),
+        (SwSurface::Yv12, YV12_SHAPE, HAL_PIXEL_FORMAT_YV12),
+    ] {
+        let window = FakeWindow { refuse_data_space: Cell::new(true), ..FakeWindow::default() };
+        let mut state = SwSurfaceState::default();
+        let mut applied: SwApplied = None;
+        assert_eq!(state.plan(shape, Some(HdrTransfer::Hlg)).surface, surface);
+        assert!(!state.configure(&window, &mut applied, surface, (W, H), format, BT2020_HLG), "{surface:?}");
+        assert_eq!(applied, None, "{surface:?}: a refused data space must not be cached");
+        assert_eq!(
+            state.plan(shape, Some(HdrTransfer::Hlg)),
+            SwPlan { surface: SwSurface::Rgba, tone_map: Some(HdrTransfer::Hlg), hdr_output: false },
+            "{surface:?}"
+        );
+    }
+}
+
+/// T8 negative control: the same window accepting the data space keeps the
+/// route, caches the geometry, and still sets the data space on every frame.
+#[test]
+fn t8_accepted_data_space_caches_geometry_and_sets_it_every_frame() {
+    let window = FakeWindow::default();
+    let mut state = SwSurfaceState::default();
+    let mut applied: SwApplied = None;
+    let shape = SwFrameShape { p010: true, yv12: false };
+    for _ in 0..2 {
+        assert!(state.configure(&window, &mut applied, SwSurface::P010, (W, H), HAL_PIXEL_FORMAT_YCBCR_P010, BT2020_HLG));
+    }
+    assert_eq!(applied, Some((W, H, HAL_PIXEL_FORMAT_YCBCR_P010, BT2020_HLG)));
+    assert_eq!(window.geometry_calls.get(), 1, "a cached geometry is not set again");
+    assert_eq!(*window.data_spaces.borrow(), [BT2020_HLG, BT2020_HLG], "the data space is set for every frame");
+    assert!(state.plan(shape, Some(HdrTransfer::Hlg)).hdr_output);
+}
+
+/// T8: a refused sRGB data space on the RGBA route is not cached, so the next
+/// frame sets the geometry and the data space again.
+#[test]
+fn t8_refused_srgb_is_retried_on_the_next_frame() {
+    let rgba = HAL_PIXEL_FORMAT_RGBA_8888;
+    let window = FakeWindow { refuse_data_space: Cell::new(true), ..FakeWindow::default() };
+    let mut state = SwSurfaceState::default();
+    let mut applied: SwApplied = Some((W, H, HAL_PIXEL_FORMAT_YV12, BT2020_HLG));
+    assert!(!state.configure(&window, &mut applied, SwSurface::Rgba, (W, H), rgba, SRGB));
+    assert_eq!(applied, None);
+    window.refuse_data_space.set(false);
+    assert!(state.configure(&window, &mut applied, SwSurface::Rgba, (W, H), rgba, SRGB));
+    assert_eq!(window.geometry_calls.get(), 2, "the retry sets the geometry again");
+    assert_eq!(*window.data_spaces.borrow(), [SRGB, SRGB]);
+    assert_eq!(applied, Some((W, H, rgba, SRGB)));
+}
+
+/// T8: a refused geometry stops before the data space.
+#[test]
+fn t8_refused_geometry_skips_data_space() {
+    let window = FakeWindow { refuse_geometry: Cell::new(true), ..FakeWindow::default() };
+    let mut state = SwSurfaceState::default();
+    let mut applied: SwApplied = None;
+    assert!(!state.configure(&window, &mut applied, SwSurface::Yv12, (W, H), HAL_PIXEL_FORMAT_YV12, BT2020_HLG));
+    assert!(window.data_spaces.borrow().is_empty());
+    assert_eq!(state.plan(YV12_SHAPE, None).surface, SwSurface::Rgba);
 }
 
 /// T5 SDR control: without a tone map, RGBA is the plain matrix conversion.

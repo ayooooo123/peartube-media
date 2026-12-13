@@ -224,6 +224,18 @@ pub fn sw_color(
 pub const HAL_PIXEL_FORMAT_RGBA_8888: i32 = 1;
 pub const HAL_PIXEL_FORMAT_RGBX_8888: i32 = 2;
 
+/// The window calls a software route makes before it locks a buffer.
+pub trait SwWindow {
+    /// `ANativeWindow_setBuffersGeometry` with a HAL pixel format.
+    fn set_geometry(&self, w: u32, h: u32, format: i32) -> bool;
+    /// `ANativeWindow_setBuffersDataSpace` with an `ADataSpace` value.
+    fn set_data_space(&self, data_space: i32) -> bool;
+}
+
+/// The software geometry last applied to a window: width, height, HAL format
+/// and data space.
+pub type SwApplied = Option<(u32, u32, i32, i32)>;
+
 /// The buffer format a software frame goes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwSurface {
@@ -293,6 +305,33 @@ impl SwSurfaceState {
     pub fn yv12_write_refused(&mut self, format: i32, buf_w: usize, buf_h: usize, w: usize, h: usize) -> bool {
         self.yv12_rejected = true;
         matches!(format, HAL_PIXEL_FORMAT_RGBA_8888 | HAL_PIXEL_FORMAT_RGBX_8888) && (buf_w, buf_h) == (w, h)
+    }
+
+    /// Points `window` at `surface` buffers: `w` × `h` in the HAL `format`,
+    /// queued under `data_space`. `applied` caches only the geometry; the data
+    /// space is set for every frame, so a buffer never goes out under an older
+    /// one. Returns false when the window refuses either call. Then `applied`
+    /// is cleared, so the next frame sets both again, and P010 or YV12 is
+    /// rejected for this surface. After false, the caller must not present
+    /// the frame or change the HDR mode for it.
+    pub fn configure(
+        &mut self,
+        window: &impl SwWindow,
+        applied: &mut SwApplied,
+        surface: SwSurface,
+        (w, h): (u32, u32),
+        format: i32,
+        data_space: i32,
+    ) -> bool {
+        let key = Some((w, h, format, data_space));
+        let ok = (*applied == key || window.set_geometry(w, h, format)) && window.set_data_space(data_space);
+        if ok {
+            *applied = key;
+        } else {
+            *applied = None;
+            self.reject(surface);
+        }
+        ok
     }
 
     pub fn is_rejected(&self, surface: SwSurface) -> bool {

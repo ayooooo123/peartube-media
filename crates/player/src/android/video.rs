@@ -38,6 +38,28 @@ fn write_bytes_to_uninit(dst: &mut [std::mem::MaybeUninit<u8>], src: &[u8]) {
     }
 }
 
+impl crate::android_hdr::SwWindow for NativeWindow {
+    fn set_geometry(&self, w: u32, h: u32, format: i32) -> bool {
+        self.set_buffers_geometry(w as i32, h as i32, Some(HardwareBufferFormat::from(format))).is_ok()
+    }
+
+    fn set_data_space(&self, data_space: i32) -> bool {
+        self.set_buffers_data_space(DataSpace::from(data_space)).is_ok()
+    }
+}
+
+/// Posts a held RGBA buffer as opaque black, which looks the same under any
+/// data space, so stale or SDR pixels never show under an HDR one.
+fn post_black_rgba(mut guard: ndk::native_window::NativeWindowBufferLockGuard<'_>) {
+    if let Some(dst) = guard.bytes() {
+        for px in dst.chunks_exact_mut(4) {
+            for (d, b) in px.iter_mut().zip([0u8, 0, 0, 255]) {
+                d.write(b);
+            }
+        }
+    }
+}
+
 /// Android `ADataSpace` for a software P010 or YV12 surface.
 fn sw_data_space(color: &SwColor) -> DataSpace {
     let standard = match color.standard {
@@ -2572,17 +2594,14 @@ fn run_video_owner(
                                     decision_checked = true;
                                     let p010_fmt = super::surface::HAL_PIXEL_FORMAT_YCBCR_P010;
                                     let p010_ds_id = i32::from(yv12_ds);
-                                    if applied_sw_geometry == Some((w, h, p010_fmt, p010_ds_id))
-                                        || window
-                                            .set_buffers_geometry(
-                                                w as i32,
-                                                h as i32,
-                                                Some(HardwareBufferFormat::from(p010_fmt)),
-                                            )
-                                            .is_ok()
-                                    {
-                                        applied_sw_geometry = Some((w, h, p010_fmt, p010_ds_id));
-                                        let _ = window.set_buffers_data_space(yv12_ds);
+                                    if sw_surfaces.configure(
+                                        window,
+                                        &mut applied_sw_geometry,
+                                        SwSurface::P010,
+                                        (w, h),
+                                        p010_fmt,
+                                        p010_ds_id,
+                                    ) {
                                         if let Ok(mut guard) = window.lock(None) {
                                             if super::surface::write_p010_locked_guard(
                                                 &mut guard,
@@ -2639,25 +2658,14 @@ fn run_video_owner(
                                     decision_checked = true;
                                     let yv12_fmt = super::surface::HAL_PIXEL_FORMAT_YV12;
                                     let yv12_ds_id = i32::from(yv12_ds);
-                                    if applied_sw_geometry != Some((w, h, yv12_fmt, yv12_ds_id)) {
-                                        match window.set_buffers_geometry(
-                                            w as i32,
-                                            h as i32,
-                                            Some(HardwareBufferFormat::from(yv12_fmt)),
-                                        ) {
-                                            Ok(()) => {
-                                                let _ = window.set_buffers_data_space(yv12_ds);
-                                                applied_sw_geometry =
-                                                    Some((w, h, yv12_fmt, yv12_ds_id));
-                                            }
-                                            Err(_) => {
-                                                sw_surfaces.reject(SwSurface::Yv12);
-                                                applied_sw_geometry = None;
-                                            }
-                                        }
-                                    }
-                                    if !sw_surfaces.is_rejected(SwSurface::Yv12) {
-                                        let _ = window.set_buffers_data_space(yv12_ds);
+                                    if sw_surfaces.configure(
+                                        window,
+                                        &mut applied_sw_geometry,
+                                        SwSurface::Yv12,
+                                        (w, h),
+                                        yv12_fmt,
+                                        yv12_ds_id,
+                                    ) {
                                         match window.lock(None) {
                                             Ok(mut guard) => {
                                                 if super::surface::write_yv12_locked_guard(
@@ -2737,34 +2745,32 @@ fn run_video_owner(
                                         }
                                         let rgba_fmt_id = i32::from(HardwareBufferFormat::R8G8B8A8_UNORM);
                                         let srgb_ds_id = i32::from(DataSpace::Srgb);
-                                        let geom_res = if rgba_held.is_some() {
+                                        let configured = if rgba_held.is_some() {
                                             // The held buffer already has this size; the next frame
                                             // sets the RGBA geometry.
-                                            let _ = window.set_buffers_data_space(DataSpace::Srgb);
-                                            Ok(())
-                                        } else if applied_sw_geometry
-                                            == Some((w, h, rgba_fmt_id, srgb_ds_id))
-                                        {
-                                            Ok(())
+                                            crate::android_hdr::SwWindow::set_data_space(window, srgb_ds_id)
                                         } else {
-                                            let r = window.set_buffers_geometry(
-                                                w as i32,
-                                                h as i32,
-                                                Some(HardwareBufferFormat::R8G8B8A8_UNORM),
-                                            );
-                                            if r.is_ok() {
-                                                let _ = window.set_buffers_data_space(DataSpace::Srgb);
-                                                applied_sw_geometry =
-                                                    Some((w, h, rgba_fmt_id, srgb_ds_id));
-                                            }
-                                            r
+                                            sw_surfaces.configure(
+                                                window,
+                                                &mut applied_sw_geometry,
+                                                SwSurface::Rgba,
+                                                (w, h),
+                                                rgba_fmt_id,
+                                                srgb_ds_id,
+                                            )
                                         };
-                                        if let Err(e) = geom_res {
+                                        if !configured {
+                                            // The SDR pixels must not reach a buffer under the
+                                            // older (possibly HDR) data space.
+                                            if let Some(guard) = rgba_held.take() {
+                                                post_black_rgba(guard);
+                                            }
                                             mailbox.set_async_error(
                                                 producer,
-                                                VideoError::Sink(SinkError::Fatal(format!(
-                                                    "geometry: {e:?}"
-                                                ))),
+                                                VideoError::Sink(SinkError::Fatal(
+                                                    "software RGBA surface refused its geometry or sRGB data space"
+                                                        .into(),
+                                                )),
                                             );
                                             mailbox.release_input_credit();
                                         } else {
@@ -2832,6 +2838,9 @@ fn run_video_owner(
                                         }
                                     }
                                     Err(e) => {
+                                        if let Some(guard) = rgba_held.take() {
+                                            post_black_rgba(guard);
+                                        }
                                         mailbox.set_async_error(
                                             producer,
                                             VideoError::Sink(SinkError::Fatal(format!(
