@@ -1248,7 +1248,7 @@ dependencies = [
 [[package]]
 name = "oxideav-ac3"
 version = "0.0.12"
-source = "git+https://github.com/OxideAV/oxideav-ac3?rev=e427c5c0e8d0da184826721065a4abff56efd3a2#e427c5c0e8d0da184826721065a4abff56efd3a2"
+source = "git+https://github.com/ayooooo123/oxideav-ac3?rev=e5a10f268d93f8e8ac98f9eaad5d24685fdc924b#e5a10f268d93f8e8ac98f9eaad5d24685fdc924b"
 dependencies = [
  "oxideav-core",
 ]
