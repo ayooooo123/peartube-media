@@ -75,6 +75,38 @@ pub(crate) fn overlay_for_new_surface<T: Clone>(
     latest.cloned().or(pending)
 }
 
+/// The captions that a subtitle sink redraws on a newly bound surface.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) struct CaptionMemory<T> {
+    latest: Option<T>,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl<T: Clone> CaptionMemory<T> {
+    pub(crate) const fn new() -> Self {
+        Self { latest: None }
+    }
+
+    /// Starts a `show()` request and returns whether the sink draws it. Every
+    /// request forgets the captions up, even while the sink is suspended: a
+    /// suspended request never reaches the surface, so a clear or a new caption
+    /// asked for then must not bring the old caption back on the next surface.
+    pub(crate) fn begin_show(&mut self, suspended: bool) -> bool {
+        self.latest = None;
+        !suspended
+    }
+
+    /// The sink queued `captions`, which draw at least one image.
+    pub(crate) fn remember(&mut self, captions: T) {
+        self.latest = Some(captions);
+    }
+
+    /// The overlay that a newly bound surface draws.
+    pub(crate) fn for_new_surface(&self, pending: Option<T>) -> Option<T> {
+        overlay_for_new_surface(pending, self.latest.as_ref())
+    }
+}
+
 /// Outcome of preparing an exclusive surface lease before drawing a subtitle
 /// overlay in the owner loop.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -166,6 +198,25 @@ mod tests {
         // Nothing up: a new surface needs nothing new, and a queued overlay stays queued.
         assert_eq!(overlay_for_new_surface(Some("clear"), None), Some("clear"));
         assert_eq!(overlay_for_new_surface::<&str>(None, None), None);
+    }
+
+    #[test]
+    fn new_surface_after_suspension_never_redraws_a_caption_that_ended() {
+        // Shown while active: a new surface redraws it over a queued clear.
+        let mut captions = CaptionMemory::new();
+        assert!(captions.begin_show(false));
+        captions.remember("caption");
+        assert_eq!(captions.for_new_surface(Some("clear")), Some("caption"));
+
+        // A seek while suspended clears the caption; the clear never reaches the surface.
+        assert!(!captions.begin_show(true));
+        assert_eq!(captions.for_new_surface(Some("clear")), Some("clear"));
+        assert_eq!(captions.for_new_surface(None), None);
+
+        // Any request while suspended, such as a new caption, forgets the caption up.
+        captions.remember("old");
+        assert!(!captions.begin_show(true));
+        assert_eq!(captions.for_new_surface(None), None);
     }
 
     #[test]

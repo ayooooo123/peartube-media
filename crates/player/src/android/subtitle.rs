@@ -7,9 +7,7 @@ use crate::subtitle_compose::{
     HDR_SUBTITLE_PEAK_NITS,
 };
 #[cfg(target_os = "android")]
-use crate::suspend_scope::{
-    overlay_for_new_surface, overlay_is_pq, prepare_overlay_lease, OverlayLeaseStep,
-};
+use crate::suspend_scope::{overlay_is_pq, prepare_overlay_lease, CaptionMemory, OverlayLeaseStep};
 use crate::video_owner::{try_spawn, OwnerError, OwnerTicket};
 #[cfg(target_os = "android")]
 use ndk::data_space::DataSpace;
@@ -53,8 +51,8 @@ pub struct AndroidSubtitleSink {
     state: Arc<SubtitleShared>,
     owner_ticket: Option<OwnerTicket>,
     needs_spawn: bool,
-    /// The captions last asked for; None while nothing is up.
-    latest: Option<DesiredOverlay>,
+    /// The captions last asked for, which a newly bound surface redraws.
+    captions: CaptionMemory<DesiredOverlay>,
 }
 
 impl AndroidSubtitleSink {
@@ -76,7 +74,7 @@ impl AndroidSubtitleSink {
             }),
             owner_ticket: None,
             needs_spawn: true,
-            latest: None,
+            captions: CaptionMemory::new(),
         };
         sink.try_start_owner();
         sink
@@ -159,7 +157,7 @@ impl AndroidSubtitleSink {
     pub fn on_surface_changed(&mut self) {
         {
             let mut desired = self.state.desired_overlay.lock();
-            *desired = overlay_for_new_surface(desired.take(), self.latest.as_ref());
+            *desired = self.captions.for_new_surface(desired.take());
         }
         self.state.capacity_registered.store(false, Ordering::SeqCst);
         self.try_start_owner();
@@ -179,13 +177,11 @@ impl AndroidSubtitleSink {
 
 impl SubtitleSink for AndroidSubtitleSink {
     fn show(&mut self, images: &[SubtitleImage], video_width: u32, video_height: u32) {
-        if self.backend.is_suspended() {
+        if !self.captions.begin_show(self.backend.is_suspended()) {
             return;
         }
 
         self.observe_ticket();
-
-        self.latest = None;
 
         // show([], 0, 0) must clear old pixels using actual surface geometry (C15).
         if images.is_empty() && (video_width == 0 || video_height == 0) {
@@ -227,7 +223,7 @@ impl SubtitleSink for AndroidSubtitleSink {
             clear_with_surface_geometry: false,
         };
         if !images.is_empty() {
-            self.latest = Some(overlay.clone());
+            self.captions.remember(overlay.clone());
         }
         *self.state.desired_overlay.lock() = Some(overlay);
 
