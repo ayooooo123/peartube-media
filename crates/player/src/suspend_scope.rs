@@ -75,6 +75,15 @@ pub(crate) fn overlay_for_new_surface<T: Clone>(
     latest.cloned().or(pending)
 }
 
+/// A subtitle overlay that waits in the sink's queue for the owner thread.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) trait QueuedOverlay: Clone {
+    /// Whether it draws captions, not only clears the surface.
+    fn draws_captions(&self) -> bool;
+    /// An overlay that clears the surface.
+    fn clear() -> Self;
+}
+
 /// The captions that a subtitle sink redraws on a newly bound surface.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) struct CaptionMemory<T> {
@@ -82,7 +91,7 @@ pub(crate) struct CaptionMemory<T> {
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-impl<T: Clone> CaptionMemory<T> {
+impl<T: QueuedOverlay> CaptionMemory<T> {
     pub(crate) const fn new() -> Self {
         Self { latest: None }
     }
@@ -91,8 +100,13 @@ impl<T: Clone> CaptionMemory<T> {
     /// request forgets the captions up, even while the sink is suspended: a
     /// suspended request never reaches the surface, so a clear or a new caption
     /// asked for then must not bring the old caption back on the next surface.
-    pub(crate) fn begin_show(&mut self, suspended: bool) -> bool {
+    /// For the same reason a suspended request turns a caption still waiting
+    /// in `pending` into a clear.
+    pub(crate) fn begin_show(&mut self, suspended: bool, pending: &mut Option<T>) -> bool {
         self.latest = None;
+        if suspended && pending.as_ref().is_some_and(T::draws_captions) {
+            *pending = Some(T::clear());
+        }
         !suspended
     }
 
@@ -200,23 +214,57 @@ mod tests {
         assert_eq!(overlay_for_new_surface::<&str>(None, None), None);
     }
 
+    impl QueuedOverlay for &'static str {
+        fn draws_captions(&self) -> bool {
+            *self != "clear"
+        }
+        fn clear() -> Self {
+            "clear"
+        }
+    }
+
     #[test]
     fn new_surface_after_suspension_never_redraws_a_caption_that_ended() {
         // Shown while active: a new surface redraws it over a queued clear.
         let mut captions = CaptionMemory::new();
-        assert!(captions.begin_show(false));
+        let mut pending = None;
+        assert!(captions.begin_show(false, &mut pending));
         captions.remember("caption");
         assert_eq!(captions.for_new_surface(Some("clear")), Some("caption"));
 
         // A seek while suspended clears the caption; the clear never reaches the surface.
-        assert!(!captions.begin_show(true));
+        assert!(!captions.begin_show(true, &mut pending));
         assert_eq!(captions.for_new_surface(Some("clear")), Some("clear"));
         assert_eq!(captions.for_new_surface(None), None);
 
         // Any request while suspended, such as a new caption, forgets the caption up.
         captions.remember("old");
-        assert!(!captions.begin_show(true));
+        assert!(!captions.begin_show(true, &mut pending));
         assert_eq!(captions.for_new_surface(None), None);
+    }
+
+    #[test]
+    fn suspended_request_turns_a_queued_caption_into_a_clear() {
+        // A caption was queued while active, and the owner has not drawn it yet.
+        let mut captions = CaptionMemory::new();
+        let mut pending = None;
+        assert!(captions.begin_show(false, &mut pending));
+        pending = Some("caption");
+        captions.remember("caption");
+
+        // A clear asked for while suspended never reaches the surface itself.
+        assert!(!captions.begin_show(true, &mut pending));
+        assert_eq!(pending, Some("clear"), "the queued caption has ended");
+        // Resume binds the surface again: it must not draw the ended caption.
+        assert_eq!(captions.for_new_surface(pending.take()), Some("clear"));
+
+        // A queued clear stays queued: it removes pixels drawn before.
+        let mut pending = Some("clear");
+        assert!(!captions.begin_show(true, &mut pending));
+        assert_eq!(pending, Some("clear"));
+        let mut pending = None;
+        assert!(!captions.begin_show(true, &mut pending));
+        assert_eq!(pending, None);
     }
 
     #[test]

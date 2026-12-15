@@ -7,7 +7,9 @@ use crate::subtitle_compose::{
     HDR_SUBTITLE_PEAK_NITS,
 };
 #[cfg(target_os = "android")]
-use crate::suspend_scope::{overlay_is_pq, prepare_overlay_lease, CaptionMemory, OverlayLeaseStep};
+use crate::suspend_scope::{
+    overlay_is_pq, prepare_overlay_lease, CaptionMemory, OverlayLeaseStep, QueuedOverlay,
+};
 use crate::video_owner::{try_spawn, OwnerError, OwnerTicket};
 #[cfg(target_os = "android")]
 use ndk::data_space::DataSpace;
@@ -31,6 +33,25 @@ struct DesiredOverlay {
     video_height: u32,
     /// True when show([],0,0) or surface loss must clear using actual geometry (C15).
     clear_with_surface_geometry: bool,
+}
+
+#[cfg(target_os = "android")]
+impl QueuedOverlay for DesiredOverlay {
+    fn draws_captions(&self) -> bool {
+        !self.clear_with_surface_geometry
+            && self.video_width != 0
+            && self.video_height != 0
+            && !self.images.is_empty()
+    }
+
+    fn clear() -> Self {
+        DesiredOverlay {
+            images: Vec::new(),
+            video_width: 0,
+            video_height: 0,
+            clear_with_surface_geometry: true,
+        }
+    }
 }
 
 struct SubtitleShared {
@@ -177,7 +198,11 @@ impl AndroidSubtitleSink {
 
 impl SubtitleSink for AndroidSubtitleSink {
     fn show(&mut self, images: &[SubtitleImage], video_width: u32, video_height: u32) {
-        if !self.captions.begin_show(self.backend.is_suspended()) {
+        let suspended = self.backend.is_suspended();
+        if !self
+            .captions
+            .begin_show(suspended, &mut self.state.desired_overlay.lock())
+        {
             return;
         }
 
