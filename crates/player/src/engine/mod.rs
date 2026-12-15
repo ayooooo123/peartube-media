@@ -4578,7 +4578,7 @@ impl VideoSession {
         match e {
             VideoError::Superseded | VideoError::Sink(SinkError::Unavailable) => PresentOutcome::NeedsPump,
             VideoError::Sink(SinkError::WouldBlock) => {
-                shared.video_wait_retry();
+                shared.video_wait_brief();
                 PresentOutcome::NeedsPump
             }
             other => {
@@ -4651,11 +4651,16 @@ impl VideoSession {
                     self.retained_frame = Some(retained_val);
                 }
                 Err(VideoError::Sink(SinkError::WouldBlock))
-                | Err(VideoError::Superseded)
                 | Err(VideoError::Sink(SinkError::Unavailable)) => {
                     retained_val.payload = RetainedFramePayload::Frame(frame_opt.unwrap());
                     self.retained_frame = Some(retained_val);
-                    shared.video_wait_retry();
+                    shared.video_wait_retry(self.seek_generation, retired);
+                    return PresentOutcome::NeedsPump;
+                }
+                Err(VideoError::Superseded) => {
+                    retained_val.payload = RetainedFramePayload::Frame(frame_opt.unwrap());
+                    self.retained_frame = Some(retained_val);
+                    shared.video_wait_brief();
                     return PresentOutcome::NeedsPump;
                 }
                 Err(e) => {
@@ -4728,12 +4733,12 @@ impl VideoSession {
                                 latched_discard: true,
                             };
                             self.retained_frame = Some(retained_val);
-                            shared.video_wait_retry();
+                            shared.video_wait_retry(self.seek_generation, retired);
                             PresentOutcome::NeedsPump
                         }
                         Err(VideoError::Superseded) => {
                             self.retained_frame = None;
-                            shared.video_wait_retry();
+                            shared.video_wait_brief();
                             PresentOutcome::NeedsPump
                         }
                         Err(e) => {
@@ -4773,12 +4778,12 @@ impl VideoSession {
                     | Err(VideoError::Sink(SinkError::Unavailable)) => {
                         retained_val.payload = RetainedFramePayload::Prepared { token, latched_discard };
                         self.retained_frame = Some(retained_val);
-                        shared.video_wait_retry();
+                        shared.video_wait_retry(self.seek_generation, retired);
                         PresentOutcome::NeedsPump
                     }
                     Err(VideoError::Superseded) => {
                         self.retained_frame = None;
-                        shared.video_wait_retry();
+                        shared.video_wait_brief();
                         PresentOutcome::NeedsPump
                     }
                     Err(e) => {
@@ -4798,14 +4803,18 @@ impl VideoSession {
                         self.retained_frame = None;
                         PresentOutcome::Admitted
                     }
-                    Err(VideoError::Sink(SinkError::WouldBlock))
-                    | Err(VideoError::Superseded)
-                    | Err(VideoError::Sink(SinkError::Unavailable)) => {
+                    Err(error @ (VideoError::Sink(SinkError::WouldBlock)
+                    | VideoError::Superseded
+                    | VideoError::Sink(SinkError::Unavailable))) => {
                         if let Some(frame) = frame_opt {
                             retained_val.payload = RetainedFramePayload::Frame(frame);
                             self.retained_frame = Some(retained_val);
                         }
-                        shared.video_wait_retry();
+                        if matches!(error, VideoError::Superseded) {
+                            shared.video_wait_brief();
+                        } else {
+                            shared.video_wait_retry(self.seek_generation, retired);
+                        }
                         PresentOutcome::NeedsPump
                     }
                     Err(e) => {
@@ -5215,7 +5224,7 @@ fn run_video_thread(
                     {
                         break 'pump;
                     }
-                    shared.video_wait_retry();
+                    shared.video_wait_brief();
                     continue;
                 }
 
@@ -5373,7 +5382,7 @@ fn run_video_thread(
                 // Publish recovery origin/deadline atomically with the new generation.
                 let _ = shared.request_recovery_seek(held, recovery_dl, session.seek_generation);
             } else {
-                shared.video_wait_retry();
+                shared.video_wait_retry(session.seek_generation, &retired);
             }
             continue;
         }
@@ -5557,7 +5566,7 @@ fn run_video_thread(
         // Every transient result still services readiness and the active budget.
         // In particular, unavailable output must not turn into an unbounded spin.
         if !transition_ready {
-            shared.video_wait_retry();
+            shared.video_wait_retry(session.seek_generation, &retired);
             continue;
         }
 
@@ -5585,7 +5594,7 @@ fn run_video_thread(
 
         // Mode must be configured before admitting media (except retained during format install).
         if session.mode.is_none() {
-            shared.video_wait_retry();
+            shared.video_wait_retry(session.seek_generation, &retired);
             continue;
         }
 
@@ -5854,7 +5863,7 @@ fn step_video_phase(
                             );
                             return PhaseStep::Return;
                         }
-                        shared.video_wait_retry();
+                        shared.video_wait_retry(session.seek_generation, retired);
                         return PhaseStep::Continue(VideoPhase::Feeding(feeding));
                     }
                     Err(error @ VideoError::Sink(SinkError::Fallback(_))) => {
@@ -6077,7 +6086,7 @@ fn step_video_phase(
                         set_error(shared, "platform video decoder stalled while draining".into());
                         return PhaseStep::Return;
                     }
-                    shared.video_wait_retry();
+                    shared.video_wait_retry(session.seek_generation, retired);
                     PhaseStep::Continue(VideoPhase::SinkFinish(finish))
                 }
             }
@@ -6112,7 +6121,7 @@ fn step_video_phase(
                         );
                         return PhaseStep::Return;
                     }
-                    shared.video_wait_retry();
+                    shared.video_wait_retry(session.seek_generation, retired);
                     return PhaseStep::Continue(VideoPhase::PresentationTail(tail));
                 }
             }
