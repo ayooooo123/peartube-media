@@ -55,6 +55,26 @@ impl SuspendScope {
     }
 }
 
+/// Whether a subtitle buffer is tagged absolute-luminance BT2020 PQ instead of
+/// sRGB. Only captions drawn over HDR video need PQ. A cleared buffer shows
+/// nothing, and a PQ tag on it makes SurfaceFlinger count the empty overlay
+/// layer as HDR content.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn overlay_is_pq(hdr_video: bool, draws_captions: bool) -> bool {
+    hdr_video && draws_captions
+}
+
+/// The overlay that a newly bound subtitle surface draws: the captions last
+/// asked for, because a new surface starts blank and captions change only when
+/// a cue starts or ends. With no captions up, the pending overlay stays.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn overlay_for_new_surface<T: Clone>(
+    pending: Option<T>,
+    latest: Option<&T>,
+) -> Option<T> {
+    latest.cloned().or(pending)
+}
+
 /// Outcome of preparing an exclusive surface lease before drawing a subtitle
 /// overlay in the owner loop.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -117,6 +137,36 @@ pub(crate) fn prepare_overlay_lease<Id: Copy + Eq, L, E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subtitle_buffer_is_pq_only_while_it_draws_captions_over_hdr_video() {
+        assert!(
+            overlay_is_pq(true, true),
+            "captions over HDR video keep their PQ brightness"
+        );
+        assert!(
+            !overlay_is_pq(true, false),
+            "a cleared buffer over HDR video is plain sRGB"
+        );
+        assert!(!overlay_is_pq(false, true));
+        assert!(!overlay_is_pq(false, false));
+    }
+
+    #[test]
+    fn new_subtitle_surface_redraws_the_captions_last_asked_for() {
+        // The old surface was lost, which queued a clear, while a caption is still up.
+        assert_eq!(
+            overlay_for_new_surface(Some("clear"), Some(&"caption")),
+            Some("caption")
+        );
+        assert_eq!(
+            overlay_for_new_surface(None, Some(&"caption")),
+            Some("caption")
+        );
+        // Nothing up: a new surface needs nothing new, and a queued overlay stays queued.
+        assert_eq!(overlay_for_new_surface(Some("clear"), None), Some("clear"));
+        assert_eq!(overlay_for_new_surface::<&str>(None, None), None);
+    }
 
     #[test]
     fn scope_suspension_is_isolated_across_pause_home_back_new_stream() {
