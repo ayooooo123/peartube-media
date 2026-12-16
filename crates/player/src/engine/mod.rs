@@ -2313,9 +2313,21 @@ fn audio_failed(shared: &SharedState, message: String) {
     notify_changed(shared);
 }
 
-fn video_decoder_failed(shared: &SharedState, error: oxideav_core::Error) {
+/// No decoder here plays this stream: the platform decoders refused it (a
+/// Pi 4 TV refuses 7680x4320 HEVC, for example) and the build has no software
+/// decoder for its codec. The message names the codec and the frame size, so
+/// a viewer can tell "this TV can't play 8K" from a missing codec.
+fn video_decoder_failed(shared: &SharedState, params: &CodecParameters, error: oxideav_core::Error) {
     if matches!(error, oxideav_core::Error::CodecNotFound(_)) {
-        retire_video(shared, format!("no video decoder found: {error}"));
+        let size = match (params.width, params.height) {
+            (Some(w), Some(h)) => format!(" at {w}x{h}"),
+            _ => String::new(),
+        };
+        let codec = params.codec_id.as_str();
+        retire_video(
+            shared,
+            format!("this device can't decode {codec} video{size} (no video decoder found: {error})"),
+        );
     } else {
         set_error(shared, format!("video software decoder fallback failed: {error}"));
     }
@@ -4241,7 +4253,7 @@ impl VideoSession {
                 true
             }
             Err(e) => {
-                video_decoder_failed(shared, e);
+                video_decoder_failed(shared, &stream.params, e);
                 true
             }
         }
@@ -4288,7 +4300,7 @@ impl VideoSession {
                 Some(true)
             }
             Err(e) => {
-                video_decoder_failed(shared, e);
+                video_decoder_failed(shared, &stream.params, e);
                 None
             }
         }
@@ -5259,7 +5271,7 @@ fn run_video_thread(
                             continue;
                         }
                         Err(e) => {
-                            video_decoder_failed(&shared, e);
+                            video_decoder_failed(&shared, &stream.params, e);
                             return;
                         }
                     }
@@ -5278,7 +5290,7 @@ fn run_video_thread(
                             continue;
                         }
                         Err(e) => {
-                            video_decoder_failed(&shared, e);
+                            video_decoder_failed(&shared, &stream.params, e);
                             return;
                         }
                     }
@@ -5476,7 +5488,7 @@ fn step_video_phase(
                         return PhaseStep::Continue(VideoPhase::feeding());
                     }
                     Err(e) => {
-                        video_decoder_failed(shared, e);
+                        video_decoder_failed(shared, &stream.params, e);
                         return PhaseStep::Return;
                     }
                 }
@@ -5637,7 +5649,7 @@ fn step_video_phase(
                                 return PhaseStep::Continue(VideoPhase::feeding());
                             }
                             Err(e) => {
-                                video_decoder_failed(shared, e);
+                                video_decoder_failed(shared, &stream.params, e);
                                 return PhaseStep::Return;
                             }
                         }
@@ -5656,7 +5668,7 @@ fn step_video_phase(
                                 return PhaseStep::Continue(VideoPhase::feeding());
                             }
                             Err(e) => {
-                                video_decoder_failed(shared, e);
+                                video_decoder_failed(shared, &stream.params, e);
                                 return PhaseStep::Return;
                             }
                         }
@@ -8235,7 +8247,10 @@ mod platform_sw_fallback_tests {
         assert_eq!(pushed_frames.load(Ordering::SeqCst), 1);
 
         // Case 2: Rust decoder pruned (e.g. Android HEVC/AV1) -> clean retire_video without fatal crash.
-        let (stream_pruned, shared_pruned) = make_video_stream_and_shared(false);
+        // An 8K film a Pi 4 TV's decoders refuse; the error names what it can't play.
+        let (mut stream_pruned, shared_pruned) = make_video_stream_and_shared(false);
+        stream_pruned.params.width = Some(7680);
+        stream_pruned.params.height = Some(4320);
         let lane2 = Lane::new();
         let demux_cv2 = Arc::new(Condvar::new());
         let _consumer2 = Consumer::new(&lane2, &demux_cv2);
@@ -8262,7 +8277,11 @@ mod platform_sw_fallback_tests {
         assert_eq!(compressed2.lock().len(), 2);
         let st = shared_pruned.state.lock();
         assert!(st.video.is_none(), "pruned video stream must retire cleanly");
-        assert!(st.error.as_deref().is_some_and(|e| e.contains("no video decoder found")));
+        let error = st.error.as_deref().unwrap_or_default();
+        assert!(
+            error.starts_with("this device can't decode h265 video at 7680x4320 (no video decoder found:"),
+            "{error}"
+        );
     }
 
     #[test]
