@@ -8,7 +8,8 @@ use crate::subtitle_compose::{
 };
 #[cfg(target_os = "android")]
 use crate::suspend_scope::{
-    overlay_is_pq, prepare_overlay_lease, CaptionMemory, OverlayLeaseStep, QueuedOverlay,
+    overlay_is_pq, prepare_overlay_lease, CaptionMemory, OverlayLeaseStep, OverlayQueue,
+    QueuedOverlay,
 };
 use crate::video_owner::{try_spawn, OwnerError, OwnerTicket};
 #[cfg(target_os = "android")]
@@ -55,7 +56,7 @@ impl QueuedOverlay for DesiredOverlay {
 }
 
 struct SubtitleShared {
-    desired_overlay: Mutex<Option<DesiredOverlay>>,
+    desired_overlay: Mutex<OverlayQueue<DesiredOverlay>>,
     wake_owner: Condvar,
     retire: AtomicBool,
     /// Owner failure retained and observed (C14).
@@ -85,7 +86,7 @@ impl AndroidSubtitleSink {
         let mut sink = Self {
             backend,
             state: Arc::new(SubtitleShared {
-                desired_overlay: Mutex::new(None),
+                desired_overlay: Mutex::new(OverlayQueue::new()),
                 wake_owner: Condvar::new(),
                 retire: AtomicBool::new(false),
                 owner_error: Mutex::new(None),
@@ -164,12 +165,10 @@ impl AndroidSubtitleSink {
     }
 
     pub fn on_surface_lost(&mut self) {
-        *self.state.desired_overlay.lock() = Some(DesiredOverlay {
-            images: Vec::new(),
-            video_width: 0,
-            video_height: 0,
-            clear_with_surface_geometry: true,
-        });
+        self.state
+            .desired_overlay
+            .lock()
+            .set(Some(DesiredOverlay::clear()));
         self.state.capacity_registered.store(false, Ordering::SeqCst);
         self.try_start_owner();
         self.state.wake_owner.notify_all();
@@ -178,7 +177,8 @@ impl AndroidSubtitleSink {
     pub fn on_surface_changed(&mut self) {
         {
             let mut desired = self.state.desired_overlay.lock();
-            *desired = self.captions.for_new_surface(desired.take());
+            let pending = desired.take();
+            desired.set(self.captions.for_new_surface(pending));
         }
         self.state.capacity_registered.store(false, Ordering::SeqCst);
         self.try_start_owner();
@@ -187,7 +187,7 @@ impl AndroidSubtitleSink {
 
     #[cfg(test)]
     pub(crate) fn has_pending_overlay_for_test(&self) -> bool {
-        self.state.desired_overlay.lock().is_some()
+        self.state.desired_overlay.lock().is_pending()
     }
 
     #[cfg(test)]
@@ -210,24 +210,20 @@ impl SubtitleSink for AndroidSubtitleSink {
 
         // show([], 0, 0) must clear old pixels using actual surface geometry (C15).
         if images.is_empty() && (video_width == 0 || video_height == 0) {
-            *self.state.desired_overlay.lock() = Some(DesiredOverlay {
-                images: Vec::new(),
-                video_width: 0,
-                video_height: 0,
-                clear_with_surface_geometry: true,
-            });
+            self.state
+                .desired_overlay
+                .lock()
+                .set(Some(DesiredOverlay::clear()));
             self.try_start_owner();
             self.state.wake_owner.notify_all();
             return;
         }
 
         if video_width == 0 || video_height == 0 {
-            *self.state.desired_overlay.lock() = Some(DesiredOverlay {
-                images: Vec::new(),
-                video_width: 0,
-                video_height: 0,
-                clear_with_surface_geometry: true,
-            });
+            self.state
+                .desired_overlay
+                .lock()
+                .set(Some(DesiredOverlay::clear()));
             self.try_start_owner();
             self.state.wake_owner.notify_all();
             return;
@@ -250,7 +246,7 @@ impl SubtitleSink for AndroidSubtitleSink {
         if !images.is_empty() {
             self.captions.remember(overlay.clone());
         }
-        *self.state.desired_overlay.lock() = Some(overlay);
+        self.state.desired_overlay.lock().set(Some(overlay));
 
         self.try_start_owner();
         self.state.wake_owner.notify_all();
@@ -274,15 +270,16 @@ fn run_subtitle_owner(
     let mut leased_id: Option<super::surface::SurfaceId> = None;
     #[cfg(target_os = "android")]
     let mut row_scratch: Vec<u8> = Vec::new();
+    // The overlay drawn last, and the request count it belongs to.
     #[cfg(target_os = "android")]
-    let mut last_overlay: Option<DesiredOverlay> = None;
+    let mut last_overlay: Option<(DesiredOverlay, u64)> = None;
     #[cfg(target_os = "android")]
     let mut last_hdr_mode: Option<bool> = None;
 
     loop {
-        let (mut overlay_opt, retire) = {
+        let (mut overlay_opt, retire, requests) = {
             let mut guard = shared.desired_overlay.lock();
-            while guard.is_none() && !shared.retire.load(Ordering::SeqCst) {
+            while !guard.is_pending() && !shared.retire.load(Ordering::SeqCst) {
                 #[cfg(target_os = "android")]
                 {
                     let cur_hdr = backend.is_video_hdr();
@@ -295,15 +292,17 @@ fn run_subtitle_owner(
                     .wait_for(&mut guard, Duration::from_millis(50));
             }
             let retire = shared.retire.load(Ordering::SeqCst);
-            (guard.take(), retire)
+            (guard.take(), retire, guard.requests())
         };
 
         #[cfg(target_os = "android")]
         if !retire && overlay_opt.is_none() {
             let cur_hdr = backend.is_video_hdr();
             if last_hdr_mode != Some(cur_hdr) {
-                if let Some(prev) = last_overlay.clone() {
-                    overlay_opt = Some(prev);
+                // A later request, also one made while suspended, ended the caption.
+                match last_overlay.clone() {
+                    Some((prev, drawn_at)) if drawn_at == requests => overlay_opt = Some(prev),
+                    _ => last_overlay = None,
                 }
             }
         }
@@ -359,11 +358,8 @@ fn run_subtitle_owner(
                         }));
                         owner_capacity_changed();
                     }
-                    // Put overlay back as latest desired.
-                    let mut guard = shared.desired_overlay.lock();
-                    if guard.is_none() {
-                        *guard = Some(overlay);
-                    }
+                    // Put the overlay back, unless a newer one waits or a later request ended it.
+                    shared.desired_overlay.lock().requeue(overlay, requests);
                     continue;
                 }
                 OverlayLeaseStep::Ready => {}
@@ -374,9 +370,11 @@ fn run_subtitle_owner(
                 None => continue,
             };
 
-            // Cancellation/loss check before native (C3).
+            // Cancellation/loss check before native (C3). A later request
+            // supersedes the overlay; one made while suspended has no other draw.
             if backend.is_suspended()
                 || backend.subtitle_surface_binding().map(|b| b.id()) != leased_id
+                || !shared.desired_overlay.lock().is_current(requests)
             {
                 if let Some(lease) = active_lease.take() {
                     lease.release_healthy();
@@ -515,7 +513,7 @@ fn run_subtitle_owner(
             if clear_only || overlay.images.is_empty() {
                 last_overlay = None;
             } else {
-                last_overlay = Some(overlay);
+                last_overlay = Some((overlay, requests));
             }
             last_hdr_mode = Some(hdr_mode);
         }
