@@ -176,9 +176,10 @@ impl AndroidSubtitleSink {
 
     pub fn on_surface_changed(&mut self) {
         {
+            let suspended = self.backend.is_suspended();
             let mut desired = self.state.desired_overlay.lock();
             let pending = desired.take();
-            desired.set(self.captions.for_new_surface(pending));
+            desired.set(self.captions.for_new_surface(suspended, pending));
         }
         self.state.capacity_registered.store(false, Ordering::SeqCst);
         self.try_start_owner();
@@ -199,55 +200,38 @@ impl AndroidSubtitleSink {
 impl SubtitleSink for AndroidSubtitleSink {
     fn show(&mut self, images: &[SubtitleImage], video_width: u32, video_height: u32) {
         let suspended = self.backend.is_suspended();
-        if !self
-            .captions
-            .begin_show(suspended, &mut self.state.desired_overlay.lock())
+        let overlay = if suspended {
+            // The request never reaches the surface; `request` owes a clear for resume.
+            None
+        } else if video_width == 0 || video_height == 0 {
+            // show([], 0, 0) must clear old pixels using actual surface geometry (C15).
+            Some(DesiredOverlay::clear())
+        } else if video_width > 16384
+            || video_height > 16384
+            || u64::from(video_width) * u64::from(video_height) > MAX_BUFFER_PIXELS
         {
+            None
+        } else {
+            // Coalesce to latest desired overlay only (bounded).
+            Some(DesiredOverlay {
+                images: images.to_vec(),
+                video_width,
+                video_height,
+                clear_with_surface_geometry: false,
+            })
+        };
+        let queued = overlay.is_some();
+        // One lock: the owner never sees the new request number with the old overlay.
+        let drawn = self.captions.request(
+            suspended,
+            &mut self.state.desired_overlay.lock(),
+            overlay,
+        );
+        if !drawn || !queued {
             return;
         }
 
         self.observe_ticket();
-
-        // show([], 0, 0) must clear old pixels using actual surface geometry (C15).
-        if images.is_empty() && (video_width == 0 || video_height == 0) {
-            self.state
-                .desired_overlay
-                .lock()
-                .set(Some(DesiredOverlay::clear()));
-            self.try_start_owner();
-            self.state.wake_owner.notify_all();
-            return;
-        }
-
-        if video_width == 0 || video_height == 0 {
-            self.state
-                .desired_overlay
-                .lock()
-                .set(Some(DesiredOverlay::clear()));
-            self.try_start_owner();
-            self.state.wake_owner.notify_all();
-            return;
-        }
-
-        if video_width > 16384 || video_height > 16384 {
-            return;
-        }
-        if u64::from(video_width) * u64::from(video_height) > MAX_BUFFER_PIXELS {
-            return;
-        }
-
-        // Coalesce to latest desired overlay only (bounded).
-        let overlay = DesiredOverlay {
-            images: images.to_vec(),
-            video_width,
-            video_height,
-            clear_with_surface_geometry: false,
-        };
-        if !images.is_empty() {
-            self.captions.remember(overlay.clone());
-        }
-        self.state.desired_overlay.lock().set(Some(overlay));
-
         self.try_start_owner();
         self.state.wake_owner.notify_all();
     }

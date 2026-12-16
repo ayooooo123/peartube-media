@@ -139,38 +139,62 @@ impl<T> OverlayQueue<T> {
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) struct CaptionMemory<T> {
     latest: Option<T>,
+    /// A request made while suspended left old pixels on the surface.
+    clear_on_resume: bool,
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 impl<T: QueuedOverlay> CaptionMemory<T> {
     pub(crate) const fn new() -> Self {
-        Self { latest: None }
-    }
-
-    /// Starts a `show()` request and returns whether the sink draws it. Every
-    /// request forgets the captions up, even while the sink is suspended: a
-    /// suspended request never reaches the surface, so a clear or a new caption
-    /// asked for then must not bring the old caption back on the next surface.
-    /// For the same reason a suspended request turns a caption still waiting
-    /// in `queue` into a clear, and counts as a request in `queue`, so the
-    /// owner neither requeues nor redraws a caption that it took before.
-    pub(crate) fn begin_show(&mut self, suspended: bool, queue: &mut OverlayQueue<T>) -> bool {
-        self.latest = None;
-        queue.requests = queue.requests.wrapping_add(1);
-        if suspended && queue.pending.as_ref().is_some_and(T::draws_captions) {
-            queue.pending = Some(T::clear());
+        Self {
+            latest: None,
+            clear_on_resume: false,
         }
-        !suspended
     }
 
-    /// The sink queued `captions`, which draw at least one image.
-    pub(crate) fn remember(&mut self, captions: T) {
-        self.latest = Some(captions);
+    /// Publishes a `show()` request for `overlay` in `queue` and returns
+    /// whether the sink draws it. The request number and the overlay change
+    /// together, under the caller's one lock on `queue`, so the owner never
+    /// takes an old caption with the new number. `None` publishes the request
+    /// without a new overlay.
+    ///
+    /// Every request forgets the captions up. A request made while suspended
+    /// never reaches the surface, so a caption that still waits in `queue`
+    /// becomes a clear, and the next surface bound while active is cleared.
+    pub(crate) fn request(
+        &mut self,
+        suspended: bool,
+        queue: &mut OverlayQueue<T>,
+        overlay: Option<T>,
+    ) -> bool {
+        queue.requests = queue.requests.wrapping_add(1);
+        self.latest = None;
+        if suspended {
+            if queue.pending.as_ref().is_some_and(T::draws_captions) {
+                queue.pending = Some(T::clear());
+            }
+            self.clear_on_resume = true;
+            return false;
+        }
+        if let Some(overlay) = overlay {
+            if overlay.draws_captions() {
+                self.latest = Some(overlay.clone());
+            }
+            queue.pending = Some(overlay);
+        }
+        true
     }
 
-    /// The overlay that a newly bound surface draws.
-    pub(crate) fn for_new_surface(&self, pending: Option<T>) -> Option<T> {
-        overlay_for_new_surface(pending, self.latest.as_ref())
+    /// The overlay that a newly bound surface draws. The owner drops overlays
+    /// while suspended, so a clear owed for a suspended request waits for the
+    /// first surface bound while active, also the same surface on resume.
+    pub(crate) fn for_new_surface(&mut self, suspended: bool, pending: Option<T>) -> Option<T> {
+        let overlay = overlay_for_new_surface(pending, self.latest.as_ref());
+        if suspended || !self.clear_on_resume {
+            return overlay;
+        }
+        self.clear_on_resume = false;
+        overlay.or_else(|| Some(T::clear()))
     }
 }
 
@@ -280,20 +304,42 @@ mod tests {
     fn new_surface_after_suspension_never_redraws_a_caption_that_ended() {
         // Shown while active: a new surface redraws it over a queued clear.
         let mut captions = CaptionMemory::new();
-        let mut pending = OverlayQueue::new();
-        assert!(captions.begin_show(false, &mut pending));
-        captions.remember("caption");
-        assert_eq!(captions.for_new_surface(Some("clear")), Some("caption"));
+        let mut queue = OverlayQueue::new();
+        assert!(captions.request(false, &mut queue, Some("caption")));
+        assert_eq!(captions.for_new_surface(false, Some("clear")), Some("caption"));
 
         // A seek while suspended clears the caption; the clear never reaches the surface.
-        assert!(!captions.begin_show(true, &mut pending));
-        assert_eq!(captions.for_new_surface(Some("clear")), Some("clear"));
-        assert_eq!(captions.for_new_surface(None), None);
+        assert!(!captions.request(true, &mut queue, Some("clear")));
+        assert_eq!(captions.for_new_surface(false, None), Some("clear"));
 
         // Any request while suspended, such as a new caption, forgets the caption up.
-        captions.remember("old");
-        assert!(!captions.begin_show(true, &mut pending));
-        assert_eq!(captions.for_new_surface(None), None);
+        assert!(captions.request(false, &mut queue, Some("old")));
+        assert!(!captions.request(true, &mut queue, Some("new")));
+        assert_eq!(captions.for_new_surface(false, None), Some("clear"));
+        assert_eq!(captions.for_new_surface(false, None), None);
+    }
+
+    #[test]
+    fn resume_on_the_same_surface_clears_pixels_left_by_a_suspended_seek() {
+        let mut captions = CaptionMemory::new();
+        let mut queue = OverlayQueue::new();
+        // The owner drew a caption, then the player was suspended.
+        assert!(captions.request(false, &mut queue, Some("caption")));
+        assert_eq!(queue.take(), Some("caption"));
+
+        // A seek while suspended ends the caption. The owner drops overlays
+        // while suspended, so nothing may reach the surface yet.
+        assert!(!captions.request(true, &mut queue, Some("clear")));
+        // A surface change while still suspended keeps the clear owed.
+        assert_eq!(captions.for_new_surface(true, queue.take()), None);
+        // Resume rebinds the same surface: its old pixels must go.
+        assert_eq!(
+            captions.for_new_surface(false, queue.take()),
+            Some("clear"),
+            "resume must clear the caption that the suspended seek ended"
+        );
+        // The clear is owed once.
+        assert_eq!(captions.for_new_surface(false, None), None);
     }
 
     #[test]
@@ -301,53 +347,61 @@ mod tests {
         // A caption was queued while active, and the owner has not drawn it yet.
         let mut captions = CaptionMemory::new();
         let mut queue = OverlayQueue::new();
-        assert!(captions.begin_show(false, &mut queue));
-        queue.set(Some("caption"));
-        captions.remember("caption");
+        assert!(captions.request(false, &mut queue, Some("caption")));
 
         // A clear asked for while suspended never reaches the surface itself.
-        assert!(!captions.begin_show(true, &mut queue));
-        // Resume binds the surface again: it must not draw the ended caption.
-        assert_eq!(
-            captions.for_new_surface(queue.take()),
-            Some("clear"),
-            "the queued caption has ended"
-        );
+        assert!(!captions.request(true, &mut queue, Some("clear")));
+        assert_eq!(queue.take(), Some("clear"), "the queued caption has ended");
 
         // A queued clear stays queued: it removes pixels drawn before.
         queue.set(Some("clear"));
-        assert!(!captions.begin_show(true, &mut queue));
+        assert!(!captions.request(true, &mut queue, None));
         assert_eq!(queue.take(), Some("clear"));
-        assert!(!captions.begin_show(true, &mut queue));
-        assert_eq!(queue.take(), None);
+    }
+
+    #[test]
+    fn a_request_publishes_its_number_and_overlay_together() {
+        let mut captions = CaptionMemory::new();
+        let mut queue = OverlayQueue::new();
+        assert!(captions.request(false, &mut queue, Some("caption")));
+        let caption_at = queue.requests();
+
+        // An active clear: whatever the owner takes next carries the new number.
+        assert!(captions.request(false, &mut queue, Some("clear")));
+        assert_eq!(
+            queue.take(),
+            Some("clear"),
+            "the new number must never go out with the old caption"
+        );
+        assert!(!queue.is_current(caption_at));
+        assert!(queue.is_current(queue.requests()));
+        // A request without a new overlay counts, and queues nothing.
+        assert!(captions.request(false, &mut queue, None));
+        assert!(!queue.is_pending());
     }
 
     #[test]
     fn suspended_request_ends_a_caption_the_owner_already_took() {
         let mut captions = CaptionMemory::new();
         let mut queue = OverlayQueue::new();
-        assert!(captions.begin_show(false, &mut queue));
-        queue.set(Some("caption"));
-        captions.remember("caption");
+        assert!(captions.request(false, &mut queue, Some("caption")));
 
         // The owner takes the caption, then finds the surface lease busy.
         let taken = queue.take().unwrap();
         let taken_at = queue.requests();
         // Before it requeues, a clear arrives while the sink is suspended.
-        assert!(!captions.begin_show(true, &mut queue));
+        assert!(!captions.request(true, &mut queue, Some("clear")));
         queue.requeue(taken, taken_at);
         assert!(
             !queue.is_pending(),
             "the owner must not requeue an ended caption"
         );
-        // Resume: the new surface draws nothing, and an HDR mode change after
-        // resume must not redraw the caption that the owner last drew.
-        assert_eq!(captions.for_new_surface(queue.take()), None);
+        // An HDR mode change after resume must not redraw the caption that the
+        // owner last drew.
         assert!(!queue.is_current(taken_at));
 
         // Control: with no later request, a busy lease requeues the caption.
-        assert!(captions.begin_show(false, &mut queue));
-        queue.set(Some("next"));
+        assert!(captions.request(false, &mut queue, Some("next")));
         let taken = queue.take().unwrap();
         let taken_at = queue.requests();
         queue.requeue(taken, taken_at);
