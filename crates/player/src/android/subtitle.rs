@@ -200,8 +200,9 @@ impl AndroidSubtitleSink {
 impl SubtitleSink for AndroidSubtitleSink {
     fn show(&mut self, images: &[SubtitleImage], video_width: u32, video_height: u32) {
         let suspended = self.backend.is_suspended();
+        // `None`: the sink cannot draw this request, and `request` queues a clear
+        // (active) or owes one for resume (suspended).
         let overlay = if suspended {
-            // The request never reaches the surface; `request` owes a clear for resume.
             None
         } else if video_width == 0 || video_height == 0 {
             // show([], 0, 0) must clear old pixels using actual surface geometry (C15).
@@ -220,14 +221,13 @@ impl SubtitleSink for AndroidSubtitleSink {
                 clear_with_surface_geometry: false,
             })
         };
-        let queued = overlay.is_some();
         // One lock: the owner never sees the new request number with the old overlay.
         let drawn = self.captions.request(
             suspended,
             &mut self.state.desired_overlay.lock(),
             overlay,
         );
-        if !drawn || !queued {
+        if !drawn {
             return;
         }
 

@@ -155,8 +155,8 @@ impl<T: QueuedOverlay> CaptionMemory<T> {
     /// Publishes a `show()` request for `overlay` in `queue` and returns
     /// whether the sink draws it. The request number and the overlay change
     /// together, under the caller's one lock on `queue`, so the owner never
-    /// takes an old caption with the new number. `None` publishes the request
-    /// without a new overlay.
+    /// takes an old caption with the new number. `None` is a request that the
+    /// sink cannot draw: it still ends the captions up, so it queues a clear.
     ///
     /// Every request forgets the captions up. A request made while suspended
     /// never reaches the surface, so a caption that still waits in `queue`
@@ -176,12 +176,11 @@ impl<T: QueuedOverlay> CaptionMemory<T> {
             self.clear_on_resume = true;
             return false;
         }
-        if let Some(overlay) = overlay {
-            if overlay.draws_captions() {
-                self.latest = Some(overlay.clone());
-            }
-            queue.pending = Some(overlay);
+        let overlay = overlay.unwrap_or_else(T::clear);
+        if overlay.draws_captions() {
+            self.latest = Some(overlay.clone());
         }
+        queue.pending = Some(overlay);
         true
     }
 
@@ -375,9 +374,21 @@ mod tests {
         );
         assert!(!queue.is_current(caption_at));
         assert!(queue.is_current(queue.requests()));
-        // A request without a new overlay counts, and queues nothing.
+    }
+
+    #[test]
+    fn a_request_the_sink_cannot_draw_ends_a_waiting_caption() {
+        let mut captions = CaptionMemory::new();
+        let mut queue = OverlayQueue::new();
+        assert!(captions.request(false, &mut queue, Some("caption")));
+        // Oversized captions: the sink cannot draw them, but the old caption has ended.
         assert!(captions.request(false, &mut queue, None));
-        assert!(!queue.is_pending());
+        assert_eq!(
+            queue.take(),
+            Some("clear"),
+            "the owner must not take the old caption with the new number"
+        );
+        assert_eq!(captions.for_new_surface(false, None), None);
     }
 
     #[test]
