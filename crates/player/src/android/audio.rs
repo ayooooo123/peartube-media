@@ -395,6 +395,10 @@ pub struct AndroidAudioSink {
     /// the next `write_packet` returns `SinkError::Fallback` for clean PCM recovery.
     iec_fallback_to_pcm: bool,
 }
+pub(super) fn log_resume_error(err: &SinkError) {
+    route_log(&format!("audio resume failed: {err}"));
+}
+
 impl AndroidAudioSink {
     pub fn new() -> (Self, Arc<dyn Clock>) {
         let clock = AudioClock { inner: Arc::new(Mutex::new(AudioClockState::new())) };
@@ -459,7 +463,16 @@ impl AndroidAudioSink {
             return Ok(());
         }
         if self.sample_rate != 0 {
-            self.create_pcm_stream(self.sample_rate, self.layout, self.output_format, self.mode)?;
+            if let Err(e) = self.create_pcm_stream(
+                self.sample_rate,
+                self.layout,
+                self.output_format,
+                self.mode,
+            ) {
+                route_log(&format!("pcm resume reopen failed: {e}"));
+                self.needs_reopen = true;
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -1056,9 +1069,10 @@ impl AudioSink for AndroidAudioSink {
         }
         let (stream, cb, playing) = {
             let state = self.clock.inner.lock();
+            let err = || crate::android_audio_policy::missing_pcm_stream_error(self.suspended);
             (
-                state.stream.clone().ok_or(SinkError::Unavailable)?,
-                state.pcm_callback.clone().ok_or(SinkError::Unavailable)?,
+                state.stream.clone().ok_or_else(err)?,
+                state.pcm_callback.clone().ok_or_else(err)?,
                 state.tracker.playing,
             )
         };
@@ -1380,11 +1394,21 @@ impl AudioSink for AndroidAudioSink {
                 }
             }
             self.close_stream();
-            let reopened = self
-                .create_pcm_stream(self.sample_rate, self.layout, self.output_format, self.mode)
-                .is_ok();
-            if reopened && playing {
-                self.play();
+            match self.create_pcm_stream(
+                self.sample_rate,
+                self.layout,
+                self.output_format,
+                self.mode,
+            ) {
+                Ok(()) => {
+                    if playing {
+                        self.play();
+                    }
+                }
+                Err(e) => {
+                    route_log(&format!("pcm flush reopen failed: {e}"));
+                    self.needs_reopen = true;
+                }
             }
         }
     }

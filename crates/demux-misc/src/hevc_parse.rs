@@ -595,14 +595,10 @@ fn decode_profile_tier_level(gb: &mut Bits) -> Option<()> {
     let check = |idc: u64| profile_idc == idc || compat[idc as usize];
     if (4..=10).any(check) {
         gb.skip(9);
-        if check(5) || check(9) || check(10) {
-            gb.skip(1 + 33);
-        } else {
-            gb.skip(34);
-        }
-    } else if check(2) {
-        gb.skip(7 + 1 + 35);
+        // Profiles 5/9/10 split the 34 bits into 1 + 33; others reserve all 34 bits.
+        gb.skip(34);
     } else {
+        // Profile 2 splits the 43 bits into 7 + 1 + 35; others reserve all 43 bits.
         gb.skip(43);
     }
     gb.skip(1); // inbld_flag or reserved
@@ -1057,7 +1053,7 @@ fn parse_sps(gb: &mut Bits, data: &[u8], vps_list: &[Option<Vps>]) -> Option<(us
     // The cropping window is checked only under AV_EF_EXPLODE.
     let _ = window;
     let log2_ctb_size = log2_min_cb_size + log2_diff_max_min_cb;
-    if log2_ctb_size > MAX_LOG2_CTB_SIZE || log2_ctb_size < 4 {
+    if !(4..=MAX_LOG2_CTB_SIZE).contains(&log2_ctb_size) {
         return None;
     }
     if width & ((1 << log2_min_cb_size) - 1) != 0 || height & ((1 << log2_min_cb_size) - 1) != 0 {

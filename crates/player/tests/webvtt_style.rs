@@ -68,8 +68,7 @@ fn shown(path: &Path) -> Vec<Vec<SubtitleImage>> {
         }
     }
     drop(player);
-    let shown = backend.shown.lock().clone();
-    shown
+    backend.shown.lock().clone()
 }
 
 const RED: [u8; 4] = [255, 0, 0, 255];

@@ -2,6 +2,8 @@
 //! Native values must be created inside the submitted body. A failed body or
 //! uncertain teardown quarantines capacity rather than admitting replacements.
 
+#![cfg_attr(not(any(target_os = "android", target_os = "macos", target_os = "ios")), allow(dead_code))]
+
 use parking_lot::{Condvar, Mutex};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, OnceLock};

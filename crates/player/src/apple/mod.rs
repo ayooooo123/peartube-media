@@ -15,7 +15,7 @@ pub(crate) mod vt_caps;
 mod video_tests;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use dispatch2::run_on_main;
@@ -59,7 +59,7 @@ pub struct AppleBackend {
     subtitle_placement: Arc<Mutex<Option<SubtitlePlacement>>>,
     frame: Mutex<[f64; 4]>,
     /// Audio renderers made from now on are muted (see `set_muted`).
-    muted: AtomicBool,
+    muted: Arc<AtomicBool>,
     layer_lease: Arc<parking_lot::Mutex<video::LayerLeaseState>>,
 }
 
@@ -114,7 +114,7 @@ impl AppleBackend {
             subtitle_image_layer: SendSync(subtitle_image_layer),
             subtitle_placement: Arc::new(Mutex::new(None)),
             frame: Mutex::new([0.0; 4]),
-            muted: AtomicBool::new(false),
+            muted: Arc::new(AtomicBool::new(false)),
             layer_lease: Arc::new(parking_lot::Mutex::new(video::LayerLeaseState::new())),
         })
     }
@@ -640,47 +640,209 @@ impl AppleBackend {
     }
 }
 
-impl Backend for AppleBackend {
+type RawAudioObjects = (
+    SendPtr<AVSampleBufferRenderSynchronizer>,
+    SendPtr<AVSampleBufferAudioRenderer>,
+    SendCF<objc2_core_media::CMTimebase>,
+);
+
+/// Allocates the synchronizer + audio renderer pair. Must run on the main thread.
+fn create_audio_objects_on_main(muted: bool) -> RawAudioObjects {
+    // SAFETY: object allocation and method calls run on the main thread.
+    let synchronizer = unsafe { AVSampleBufferRenderSynchronizer::new() };
+    let renderer = unsafe { AVSampleBufferAudioRenderer::new() };
+    let proto: Retained<
+        objc2::runtime::ProtocolObject<dyn objc2_av_foundation::AVQueuedSampleBufferRendering>,
+    > = objc2::runtime::ProtocolObject::from_retained(renderer.clone());
+    unsafe {
+        renderer.setMuted(muted);
+        // The engine holds for decoded output and buffered media.
+        // A second native hold can look like drained audio at EOF.
+        synchronizer.setDelaysRateChangeUntilHasSufficientMediaData(false);
+        synchronizer.addRenderer(&proto);
+        let timebase: Retained<objc2_core_media::CMTimebase> =
+            objc2::msg_send![&*synchronizer, timebase];
+        (
+            SendPtr(Retained::into_raw(synchronizer)),
+            SendPtr(Retained::into_raw(renderer)),
+            SendCF(retained_to_cf(timebase)),
+        )
+    }
+}
+
+fn drop_audio_objects(ptrs: RawAudioObjects) {
+    // SAFETY: `ptrs` holds +1 retained raw pointers from `create_audio_objects_on_main`.
+    unsafe {
+        drop(Retained::from_raw(ptrs.0.0));
+        drop(Retained::from_raw(ptrs.1.0));
+    }
+    drop(ptrs.2);
+}
+
+fn build_audio_sink(playback: &PlaybackSlot, ptrs: RawAudioObjects) -> Box<dyn AudioSink> {
+    // SAFETY: `ptrs` holds +1 retained raw pointers from `create_audio_objects_on_main`.
+    let synchronizer = unsafe { Retained::from_raw(ptrs.0.0).expect("synchronizer null") };
+    let renderer = unsafe { Retained::from_raw(ptrs.1.0).expect("renderer null") };
+    let clock = Arc::new(AppleClock::from_timebase(ptrs.2.into_inner()));
+    *playback.lock().expect("playback lock") = Some(SendSync(synchronizer.clone()));
+    Box::new(AppleAudioSink::new(
+        synchronizer,
+        renderer,
+        clock,
+        Arc::clone(playback),
+    ))
+}
+
+struct AudioSetupSlot {
+    cancelled: bool,
+    next_req: u64,
+    ready: Option<(u64, RawAudioObjects)>,
+}
+
+/// Per-player view of [`AppleBackend`] whose audio setup can be cancelled by
+/// `Player::drop` on the main thread without deadlocking against `DispatchQueue::main()`.
+struct ApplePlayerScope {
+    playback: PlaybackSlot,
+    main: DispatchRetained<DispatchQueue>,
+    video_layer: SendSync<Retained<objc2_av_foundation::AVSampleBufferDisplayLayer>>,
+    subtitle_layer: SendSync<Retained<CALayer>>,
+    subtitle_image_layer: SendSync<Retained<CALayer>>,
+    subtitle_placement: Arc<Mutex<Option<SubtitlePlacement>>>,
+    muted: Arc<AtomicBool>,
+    layer_lease: Arc<parking_lot::Mutex<video::LayerLeaseState>>,
+    audio_setup: Arc<(Mutex<AudioSetupSlot>, Condvar)>,
+}
+
+// SAFETY: same thread-safety guarantees as `AppleBackend`.
+unsafe impl Send for ApplePlayerScope {}
+unsafe impl Sync for ApplePlayerScope {}
+
+impl Backend for ApplePlayerScope {
     fn audio(&self) -> Box<dyn AudioSink> {
-        // One synchronizer + renderer per playback, created on main.
-        // The new objects are `!Send`, so they stay on the main thread and
-        // cross back as raw +1 pointers.
         let muted = self.muted.load(Ordering::Relaxed);
-        let ptrs = run_on_main(move |_mtm| {
-            // SAFETY: object allocation and the method calls; all run on
-            // the main thread.
-            let synchronizer = unsafe { AVSampleBufferRenderSynchronizer::new() };
-            let renderer = unsafe { AVSampleBufferAudioRenderer::new() };
-            let proto: Retained<objc2::runtime::ProtocolObject<
-                dyn objc2_av_foundation::AVQueuedSampleBufferRendering,
-            >> = objc2::runtime::ProtocolObject::from_retained(renderer.clone());
-            unsafe {
-                renderer.setMuted(muted);
-                // The engine holds for decoded output and buffered media.
-                // A second native hold can look like drained audio at EOF.
-                synchronizer.setDelaysRateChangeUntilHasSufficientMediaData(false);
-                synchronizer.addRenderer(&proto);
-                let timebase: Retained<objc2_core_media::CMTimebase> =
-                    objc2::msg_send![&*synchronizer, timebase];
-                (
-                    SendPtr(Retained::into_raw(synchronizer)),
-                    SendPtr(Retained::into_raw(renderer)),
-                    SendCF(retained_to_cf(timebase)),
-                )
+        let ptrs = run_on_main(move |_mtm| create_audio_objects_on_main(muted));
+        build_audio_sink(&self.playback, ptrs)
+    }
+
+    fn try_audio(&self) -> Option<Box<dyn AudioSink>> {
+        let muted = self.muted.load(Ordering::Relaxed);
+        let req_id = {
+            let mut guard = self.audio_setup.0.lock().expect("audio setup lock");
+            if guard.cancelled {
+                return None;
             }
-        });
-        let synchronizer = unsafe {
-            Retained::from_raw(ptrs.0 .0).expect("synchronizer null")
+            guard.next_req += 1;
+            if let Some((_, stale)) = guard.ready.take() {
+                drop_audio_objects(stale);
+            }
+            guard.next_req
         };
-        let renderer = unsafe { Retained::from_raw(ptrs.1 .0).expect("renderer null") };
-        let clock = Arc::new(AppleClock::from_timebase(ptrs.2.into_inner()));
-        *self.playback.lock().expect("playback lock") = Some(SendSync(synchronizer.clone()));
-        Box::new(AppleAudioSink::new(
+
+        let ptrs = if objc2::MainThreadMarker::new().is_some() {
+            create_audio_objects_on_main(muted)
+        } else {
+            let setup_for_main = Arc::clone(&self.audio_setup);
+            self.main.exec_async(move || {
+                {
+                    let guard = setup_for_main.0.lock().expect("audio setup lock");
+                    if guard.cancelled || guard.next_req != req_id {
+                        return;
+                    }
+                }
+                let ptrs = create_audio_objects_on_main(muted);
+                let mut guard = setup_for_main.0.lock().expect("audio setup lock");
+                if guard.cancelled || guard.next_req != req_id {
+                    drop_audio_objects(ptrs);
+                    return;
+                }
+                guard.ready = Some((req_id, ptrs));
+                setup_for_main.1.notify_all();
+            });
+
+            let mut guard = self.audio_setup.0.lock().expect("audio setup lock");
+            loop {
+                if guard.cancelled {
+                    if let Some((_, stale)) = guard.ready.take() {
+                        drop_audio_objects(stale);
+                    }
+                    return None;
+                }
+                if let Some((id, ptrs)) = guard.ready.take() {
+                    if id == req_id {
+                        break ptrs;
+                    }
+                    drop_audio_objects(ptrs);
+                }
+                guard = self.audio_setup.1.wait(guard).expect("audio setup lock");
+            }
+        };
+
+        Some(build_audio_sink(&self.playback, ptrs))
+    }
+
+    fn cancel(&self) {
+        let mut guard = self.audio_setup.0.lock().expect("audio setup lock");
+        guard.cancelled = true;
+        if let Some((_, stale)) = guard.ready.take() {
+            drop_audio_objects(stale);
+        }
+        self.audio_setup.1.notify_all();
+    }
+
+    fn video(&self, clock: Arc<dyn Clock>) -> Box<dyn VideoSink> {
+        let synchronizer = self
+            .playback
+            .lock()
+            .expect("playback lock")
+            .as_ref()
+            .map(|synchronizer| synchronizer.0.clone());
+        Box::new(AppleVideoSink::new(
+            self.video_layer.0.clone(),
             synchronizer,
-            renderer,
             clock,
-            Arc::clone(&self.playback),
+            Arc::clone(&self.layer_lease),
         ))
+    }
+
+    fn subtitles(&self) -> Box<dyn SubtitleSink> {
+        Box::new(AppleSubtitleSink::new(
+            self.subtitle_layer.0.clone(),
+            self.subtitle_image_layer.0.clone(),
+            Arc::clone(&self.subtitle_placement),
+        ))
+    }
+
+    fn suspend(&self) {}
+
+    fn resume(&self) {}
+}
+
+impl Backend for AppleBackend {
+    fn player_scope(&self) -> Option<Arc<dyn Backend>> {
+        Some(Arc::new(ApplePlayerScope {
+            playback: Arc::clone(&self.playback),
+            main: main_queue(),
+            video_layer: SendSync(self.video_layer.0.clone()),
+            subtitle_layer: SendSync(self.subtitle_layer.0.clone()),
+            subtitle_image_layer: SendSync(self.subtitle_image_layer.0.clone()),
+            subtitle_placement: Arc::clone(&self.subtitle_placement),
+            muted: Arc::clone(&self.muted),
+            layer_lease: Arc::clone(&self.layer_lease),
+            audio_setup: Arc::new((
+                Mutex::new(AudioSetupSlot {
+                    cancelled: false,
+                    next_req: 0,
+                    ready: None,
+                }),
+                Condvar::new(),
+            )),
+        }))
+    }
+
+    fn audio(&self) -> Box<dyn AudioSink> {
+        let muted = self.muted.load(Ordering::Relaxed);
+        let ptrs = run_on_main(move |_mtm| create_audio_objects_on_main(muted));
+        build_audio_sink(&self.playback, ptrs)
     }
 
     /// The playback's audio output, made first, left its synchronizer here:
@@ -876,5 +1038,47 @@ impl AppleBackend {
             return Err("displayed buffer is entirely black".into());
         }
         Ok((w, h))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// N1: `ApplePlayerScope::cancel` must unblock an off-main `try_audio`
+    /// wait immediately even when `DispatchQueue::main()` is not pumping.
+    #[test]
+    fn apple_player_scope_cancel_unblocks_off_main_audio_setup() {
+        let setup = Arc::new((
+            Mutex::new(AudioSetupSlot {
+                cancelled: false,
+                next_req: 1,
+                ready: None,
+            }),
+            Condvar::new(),
+        ));
+        let setup_waiter = Arc::clone(&setup);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut guard = setup_waiter.0.lock().expect("audio setup lock");
+            let _ = started_tx.send(());
+            while !guard.cancelled && guard.ready.is_none() {
+                guard = setup_waiter.1.wait(guard).expect("audio setup lock");
+            }
+            let _ = done_tx.send(guard.cancelled);
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter started");
+        {
+            let mut guard = setup.0.lock().expect("audio setup lock");
+            guard.cancelled = true;
+            setup.1.notify_all();
+        }
+        let cancelled = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancel must wake audio setup without waiting on main queue");
+        assert!(cancelled);
     }
 }
