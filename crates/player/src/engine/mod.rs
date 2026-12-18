@@ -1440,8 +1440,12 @@ fn make_decoder(ctx: &RuntimeContext, params: &CodecParameters) -> oxideav_core:
         // The budget is set before the first packet, so a decoder that sizes its
         // workers on its first input sees it.
         #[cfg(not(target_arch = "wasm32"))]
-        if matches!(params.codec_id.as_str(), "h264" | "vc1" | "h265" | "hevc" | "vp9" | "av1") {
-            decoder.set_execution_context(&oxideav_core::ExecutionContext::auto());
+        {
+            let available = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+            let threads = decoder_threads(params.codec_id.as_str(), params.width, params.height, params.frame_rate, available);
+            if threads > 1 {
+                decoder.set_execution_context(&oxideav_core::ExecutionContext::with_threads(threads));
+            }
         }
         if annex_b_h264 {
             decoder.send_packet(&Packet {
@@ -1468,6 +1472,155 @@ fn software_decoder(ctx: &RuntimeContext, params: &CodecParameters) -> oxideav_c
         return crate::apple::dav1d::software_decoder(params);
     }
     ctx.codecs.first_decoder(params)
+}
+
+/// The software decoder's thread budget: the one place that decides how many
+/// threads a decoder open (first open, seek reopen, track switch, FEL pair)
+/// may use. Every decoder this applies to produces output identical to its
+/// serial decode, so the budget trades only speed against memory.
+///
+/// Threaded codecs: H.264 (frame threads, wavefront deblocking), VC-1
+/// (B-picture coordinator), HEVC (wavefront, tiles, row-parallel in-loop
+/// filters), VP9 (tile columns, row pipeline, frame threads) and AV1 (frame
+/// lookahead, row-parallel deblocking, CDEF and loop restoration). Every other
+/// codec gets 1.
+///
+/// The budget follows the stream's pixel rate rather than the host's core
+/// count, because threads cost memory: each frame thread holds its own
+/// reference and working frames. Measured on 1080p, H.264 resident memory
+/// grows from 59 MiB on 1 thread to 566 MiB on 16, and HEVC from 63 MiB on 1
+/// to 256 MiB on 8; AV1 keeps up to clamp(4R, R+2, 2N) frames in flight. Real
+/// time needs far fewer threads than a 16-core host offers, so the tiers are:
+///
+/// | pixel rate (luma samples/s) | threads |
+/// |-----------------------------|---------|
+/// | ≤ 1280×720 @ 30             | 2       |
+/// | ≤ 1920×1088 @ 60            | 4       |
+/// | ≤ 3840×2160 @ 30            | 6       |
+/// | ≤ 3840×2160 @ 60            | 8       |
+/// | above                       | 12      |
+///
+/// Dimensions round up to 16-sample macroblocks first, so a 1920×1080 stream
+/// (coded 1920×1088) and odd sizes compare like their coded size. An unknown
+/// or invalid frame rate counts as 60 fps, and an unknown size as 1080p, so a
+/// missing header never starves real-time playback. The result never exceeds
+/// `available` and is at least 1. wasm32 decodes serially and never asks.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn decoder_threads(
+    codec: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+    frame_rate: Option<oxideav_core::Rational>,
+    available: usize,
+) -> usize {
+    if !matches!(codec, "h264" | "vc1" | "h265" | "hevc" | "vp9" | "av1") {
+        return 1;
+    }
+    let align = |v: u32| u128::from(v).div_ceil(16) * 16;
+    let (w, h) = match (width, height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => (align(w), align(h)),
+        _ => (1920, 1088),
+    };
+    let (num, den) = match frame_rate {
+        Some(r) if r.num > 0 && r.den > 0 => (r.num as u128, r.den as u128),
+        _ => (60, 1),
+    };
+    // Pixel rate w·h·num/den against each tier's w·h·fps, compared exactly:
+    // w·h·num ≤ limit·den.
+    let rate = w * h * num;
+    let tier = |limit: u128| rate <= limit * den;
+    let threads = if tier(1280 * 720 * 30) {
+        2
+    } else if tier(1920 * 1088 * 60) {
+        4
+    } else if tier(3840 * 2160 * 30) {
+        6
+    } else if tier(3840 * 2160 * 60) {
+        8
+    } else {
+        12
+    };
+    threads.min(available).max(1)
+}
+
+#[cfg(test)]
+mod decoder_threads_tests {
+    use super::decoder_threads;
+    use oxideav_core::Rational;
+
+    fn fps(num: i64, den: i64) -> Option<Rational> {
+        Some(Rational { num, den })
+    }
+
+    fn threads(w: u32, h: u32, rate: Option<Rational>) -> usize {
+        decoder_threads("h264", Some(w), Some(h), rate, 64)
+    }
+
+    #[test]
+    fn tiers_follow_pixel_rate() {
+        assert_eq!(threads(640, 360, fps(30, 1)), 2);
+        assert_eq!(threads(1280, 720, fps(30, 1)), 2);
+        assert_eq!(threads(1280, 720, fps(30_000, 1_001)), 2);
+        assert_eq!(threads(1280, 720, fps(60, 1)), 4);
+        assert_eq!(threads(1920, 1080, fps(24_000, 1_001)), 4);
+        assert_eq!(threads(1920, 1080, fps(60, 1)), 4);
+        assert_eq!(threads(1920, 1080, fps(60_000, 1_001)), 4);
+        assert_eq!(threads(3840, 2160, fps(24, 1)), 6);
+        assert_eq!(threads(3840, 2160, fps(30, 1)), 6);
+        assert_eq!(threads(3840, 2160, fps(50, 1)), 8);
+        assert_eq!(threads(3840, 2160, fps(60, 1)), 8);
+        assert_eq!(threads(3840, 2160, fps(120, 1)), 12);
+        assert_eq!(threads(7680, 4320, fps(30, 1)), 12);
+    }
+
+    #[test]
+    fn every_threaded_codec_shares_the_tiers() {
+        for codec in ["h264", "vc1", "h265", "hevc", "vp9", "av1"] {
+            assert_eq!(decoder_threads(codec, Some(3840), Some(2160), fps(60, 1), 64), 8, "{codec}");
+        }
+    }
+
+    #[test]
+    fn serial_codecs_get_one_thread() {
+        for codec in ["mpeg2video", "prores", "aac", "flac", ""] {
+            assert_eq!(decoder_threads(codec, Some(3840), Some(2160), fps(60, 1), 64), 1, "{codec}");
+        }
+    }
+
+    #[test]
+    fn never_exceeds_available_and_never_zero() {
+        assert_eq!(decoder_threads("av1", Some(3840), Some(2160), fps(60, 1), 1), 1);
+        assert_eq!(decoder_threads("av1", Some(3840), Some(2160), fps(60, 1), 3), 3);
+        assert_eq!(decoder_threads("av1", Some(1280), Some(720), fps(30, 1), 0), 1);
+        assert_eq!(decoder_threads("av1", Some(1280), Some(720), fps(30, 1), 1), 1);
+    }
+
+    #[test]
+    fn odd_sizes_round_to_coded_macroblocks() {
+        // 1920×1080 and 1920×1088 are the same coded size.
+        assert_eq!(threads(1920, 1088, fps(60, 1)), 4);
+        assert_eq!(threads(1919, 1079, fps(60, 1)), 4);
+        // Past the coded 1080p60 size moves up a tier.
+        assert_eq!(threads(1921, 1081, fps(60, 1)), 6);
+        assert_eq!(threads(1281, 721, fps(30, 1)), 4);
+        assert_eq!(threads(1, 1, fps(30, 1)), 2);
+    }
+
+    #[test]
+    fn unknown_fps_counts_as_sixty() {
+        assert_eq!(threads(1280, 720, None), 4);
+        assert_eq!(threads(1280, 720, fps(0, 1)), 4);
+        assert_eq!(threads(1280, 720, fps(30, 0)), 4);
+        assert_eq!(threads(1280, 720, fps(-30, 1)), 4);
+        assert_eq!(threads(3840, 2160, None), 8);
+    }
+
+    #[test]
+    fn unknown_size_counts_as_1080p() {
+        assert_eq!(decoder_threads("hevc", None, None, fps(60, 1), 64), 4);
+        assert_eq!(decoder_threads("hevc", Some(3840), None, fps(60, 1), 64), 4);
+        assert_eq!(decoder_threads("hevc", Some(0), Some(0), None, 64), 4);
+    }
 }
 
 /// Annex B framing: the bytes start with a start code. (An avcC record
