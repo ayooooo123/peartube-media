@@ -3929,6 +3929,8 @@ struct VideoSession {
     need_present_from_sync: bool,
     sink_running: Option<bool>,
     shown_seek: u64,
+    /// Tells the pictures before a seek's target that need no decoding.
+    non_reference: entry::NonReference,
     last_end: Duration,
     frame_clock: FrameClock,
     /// Packet PTS carried across receive/drain/backpressure for untimed frames.
@@ -4025,6 +4027,7 @@ impl VideoSession {
             need_present_from_sync: false,
             sink_running: None,
             shown_seek: 0,
+            non_reference: entry::NonReference::default(),
             last_end: Duration::ZERO,
             frame_clock: FrameClock::default(),
             packet_pts_seed: None,
@@ -5768,7 +5771,7 @@ fn step_video_phase(
                     }
                 }
             } else if session.sw_decoder.is_some() {
-                if skips_before_target(shared, stream, &packet, session.shown_seek) {
+                if skips_before_target(shared, stream, &packet, session.shown_seek, &mut session.non_reference) {
                     return PhaseStep::Continue(VideoPhase::Feeding(feeding));
                 }
                 // Carry packet PTS for untimed decoded pictures.
@@ -6049,14 +6052,20 @@ fn before_seek_target(shared: &SharedState, pts_secs: f64, seen_seek: u64, shown
 
 /// Whether `packet` holds a picture `before_seek_target` would drop once
 /// decoded and that no other picture predicts from
-/// (`entry::non_reference`): such a picture is not decoded at all, so the
+/// (`entry::NonReference`): such a picture is not decoded at all, so the
 /// pictures a seek decodes before its target cost less.
-fn skips_before_target(shared: &SharedState, stream: &StreamInfo, packet: &Packet, shown_seek: u64) -> bool {
+fn skips_before_target(
+    shared: &SharedState,
+    stream: &StreamInfo,
+    packet: &Packet,
+    shown_seek: u64,
+    non_reference: &mut entry::NonReference,
+) -> bool {
     let Some(pts) = packet.pts else { return false };
     let Some(seek) = *shared.active_seek.lock() else { return false };
     seek.generation > shown_seek
         && stream.time_base.seconds_of(pts) < seek.show_from
-        && entry::non_reference(&stream.params, &packet.data)
+        && non_reference.check(&stream.params, &packet.data)
 }
 
 /// Where the video of seek generation `generation` shows from: the latest
