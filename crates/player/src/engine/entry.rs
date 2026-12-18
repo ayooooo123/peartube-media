@@ -95,15 +95,28 @@ pub(super) fn entry(params: &CodecParameters, data: &[u8]) -> Entry {
 /// - AV1: see [`av1_non_reference`].
 ///
 /// False for anything else, and for anything that does not parse.
-pub(super) fn non_reference(params: &CodecParameters, data: &[u8]) -> bool {
-    match params.codec_id.as_str() {
-        "h264" => {
-            let unit = h264_access_unit(params, data);
-            unit.picture && !unit.reference
+///
+/// One per stream: it keeps what the stream's packets tell, the HEVC top
+/// temporal sub-layer of an in-band SPS where the extradata has none
+/// (MPEG-TS). A seek decodes from a keyframe, which carries the SPS there.
+#[derive(Default)]
+pub(super) struct NonReference {
+    hevc_top: Option<u8>,
+}
+
+impl NonReference {
+    /// Whether `data`, a packet of the stream of `params`, holds such a
+    /// picture.
+    pub(super) fn check(&mut self, params: &CodecParameters, data: &[u8]) -> bool {
+        match params.codec_id.as_str() {
+            "h264" => {
+                let unit = h264_access_unit(params, data);
+                unit.picture && !unit.reference
+            }
+            "hevc" | "h265" => hevc_non_reference(params, data, &mut self.hevc_top),
+            "av1" => av1_non_reference(params, data),
+            _ => false,
         }
-        "hevc" | "h265" => hevc_non_reference(params, data),
-        "av1" => av1_non_reference(params, data),
-        _ => false,
     }
 }
 
@@ -112,11 +125,12 @@ pub(super) fn non_reference(params: &CodecParameters, data: &[u8]) -> bool {
 /// temporal sub-layer. Pictures of a higher sub-layer may predict from a
 /// sub-layer non-reference picture, so one below the top is decoded. The
 /// top sub-layer comes from the hvcC record's `numTemporalLayers` or from an
-/// SPS (`sps_max_sub_layers_minus1`) in the extradata or the packet; with
-/// neither, nothing is skipped. Such a picture is not `prevTid0Pic` either
-/// (H.265 8.3.1), so later picture order counts do not depend on it.
-fn hevc_non_reference(params: &CodecParameters, data: &[u8]) -> bool {
-    let mut top = hevc_top_sub_layer(&params.extradata);
+/// SPS (`sps_max_sub_layers_minus1`) in the extradata or in this or an
+/// earlier packet (`in_band`); with neither, nothing is skipped. Such a
+/// picture is not `prevTid0Pic` either (H.265 8.3.1), so later picture
+/// order counts do not depend on it.
+fn hevc_non_reference(params: &CodecParameters, data: &[u8], in_band: &mut Option<u8>) -> bool {
+    let mut top = in_band.or_else(|| hevc_top_sub_layer(&params.extradata));
     let mut temporal_id = None;
     for nal in nals(data, hevc_framing(&params.extradata)) {
         if nal.len() < 2 {
@@ -124,7 +138,10 @@ fn hevc_non_reference(params: &CodecParameters, data: &[u8]) -> bool {
         }
         match (nal[0] >> 1) & 0x3F {
             // An SPS ahead of the slices.
-            33 if top.is_none() && nal.len() > 2 => top = Some((nal[2] >> 1) & 7),
+            33 if nal.len() > 2 => {
+                *in_band = Some((nal[2] >> 1) & 7);
+                top = *in_band;
+            }
             kind @ 0..=14 if kind % 2 == 0 => {
                 let Some(id) = (nal[1] & 7).checked_sub(1) else { return false };
                 if temporal_id.is_some_and(|t| t != id) {
@@ -511,6 +528,11 @@ mod tests {
     use super::*;
     use oxideav_core::CodecId;
 
+    /// [`NonReference::check`] with nothing learnt from earlier packets.
+    fn non_reference(params: &CodecParameters, data: &[u8]) -> bool {
+        NonReference::default().check(params, data)
+    }
+
     fn params(codec: &str, extradata: &[u8]) -> CodecParameters {
         let mut p = CodecParameters::video(CodecId::new(codec));
         p.extradata = extradata.to_vec();
@@ -667,6 +689,11 @@ mod tests {
         let sps: &[u8] = &[33 << 1, 1, 0x01];
         assert!(non_reference(&params("hevc", &[]), &annex_b(&[sps, &trail_n(0)])));
         assert!(non_reference(&params("hevc", &annex_b(&[sps])), &annex_b(&[&trail_n(0)])));
+        // An SPS in a keyframe tells it for the packets after it.
+        let mut stream = NonReference::default();
+        let ts = params("hevc", &[]);
+        assert!(!stream.check(&ts, &annex_b(&[sps, &[19 << 1, 1, 0xAF]])));
+        assert!(stream.check(&ts, &annex_b(&[&trail_n(0)])));
         // In the hvcC arrays: one array of one SPS.
         let mut arrays = hvcc(0);
         arrays[22] = 1;
@@ -784,7 +811,7 @@ mod tests {
                 let mut demux = ctx.containers.open_demuxer(&format, file, &ctx.codecs).unwrap();
                 let stream = demux.streams().iter().find(|s| s.params.media_type == MediaType::Video).unwrap().clone();
                 let mut decoder = ctx.codecs.first_decoder(&stream.params).unwrap();
-                let (mut pictures, mut skipped) = (Vec::new(), 0);
+                let (mut pictures, mut skipped, mut non_ref) = (Vec::new(), 0, NonReference::default());
                 let drain = |decoder: &mut dyn oxideav_core::Decoder, pictures: &mut Vec<(Option<i64>, String)>| loop {
                     match decoder.receive_frame() {
                         Ok(Frame::Video(f)) => pictures.push((f.pts, refcheck::md5_hex(&refcheck::pack(&f, &[(320, 240), (160, 120), (160, 120)])))),
@@ -796,7 +823,7 @@ mod tests {
                 loop {
                     match demux.next_packet() {
                         Ok(packet) if packet.stream_index == stream.index => {
-                            if skip && non_reference(&stream.params, &packet.data) {
+                            if skip && non_ref.check(&stream.params, &packet.data) {
                                 skipped += 1;
                                 continue;
                             }
