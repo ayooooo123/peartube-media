@@ -226,6 +226,12 @@ mod neon {
     pub(crate) unsafe fn interleave_u8(u: *const u8, v: *const u8, d: *mut u8, n: usize) -> usize {
         let mut i = 0;
         unsafe {
+            while i + 32 <= n {
+                let (a, b) = (vld1q_u8_x2(u.add(i)), vld1q_u8_x2(v.add(i)));
+                vst2q_u8(d.add(2 * i), uint8x16x2_t(a.0, b.0));
+                vst2q_u8(d.add(2 * i + 32), uint8x16x2_t(a.1, b.1));
+                i += 32;
+            }
             while i + 16 <= n {
                 vst2q_u8(d.add(2 * i), uint8x16x2_t(vld1q_u8(u.add(i)), vld1q_u8(v.add(i))));
                 i += 16;

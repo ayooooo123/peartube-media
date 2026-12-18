@@ -491,8 +491,9 @@ fn median(mut v: Vec<u128>) -> u128 {
     v[v.len() / 2]
 }
 
-/// Times `before` and `after` alternately; returns their median ns per frame.
-fn race(iters: usize, mut before: impl FnMut(), mut after: impl FnMut()) -> (u128, u128) {
+/// Times `before` and `after` alternately, then `after` back to back with warm caches (as
+/// swscale reference loops run); returns the three median ns per frame.
+fn race(iters: usize, mut before: impl FnMut(), mut after: impl FnMut()) -> (u128, u128, u128) {
     for _ in 0..3 {
         before();
         after();
@@ -506,12 +507,18 @@ fn race(iters: usize, mut before: impl FnMut(), mut after: impl FnMut()) -> (u12
         after();
         a.push(t.elapsed().as_nanos());
     }
-    (median(b), median(a))
+    let mut warm = Vec::new();
+    for _ in 0..iters {
+        let t = Instant::now();
+        after();
+        warm.push(t.elapsed().as_nanos());
+    }
+    (median(b), median(a), median(warm))
 }
 
-fn report(kernel: &str, w: usize, h: usize, iters: usize, (b, a): (u128, u128)) {
+fn report(kernel: &str, w: usize, h: usize, iters: usize, (b, a, warm): (u128, u128, u128)) {
     println!(
-        "{kernel:<28} {w}x{h}  before {b:>10} ns/frame  after {a:>9} ns/frame  {:>6.2}x  (n={iters})",
+        "{kernel:<28} {w}x{h}  before {b:>10} ns/frame  after {a:>9} ns/frame  {:>6.2}x  warm {warm:>9} ns/frame  (n={iters})",
         b as f64 / a as f64
     );
 }
