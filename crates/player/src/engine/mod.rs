@@ -564,6 +564,9 @@ struct SharedState {
     /// Seek the demux loop has applied (`seek_to` returned): generation and
     /// target. Decoder threads read it to drop pre-target output.
     pub(crate) active_seek: Mutex<Option<Seek>>,
+    /// The video packets before a seek's target its shown pictures do not
+    /// predict from (`plan_seek_skips`).
+    seek_skips: Mutex<SeekSkips>,
     /// Video wake latch for bounded non-blocking waits.
     pub(crate) video_wake: AtomicBool,
     /// When true, the video pipeline drains video packets paced against the
@@ -625,6 +628,20 @@ pub(crate) enum SeekOrigin {
 pub(crate) struct SeekTarget {
     pub(crate) target: Duration,
     pub(crate) origin: SeekOrigin,
+}
+
+/// The video packets of seek generation `generation` its video pipeline
+/// does not decode, by pts, sorted.
+#[derive(Default)]
+struct SeekSkips {
+    generation: u64,
+    pts: Vec<i64>,
+}
+
+impl SeekSkips {
+    fn skips(&self, generation: u64, pts: i64) -> bool {
+        self.generation == generation && self.pts.binary_search(&pts).is_ok()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -757,6 +774,7 @@ impl Player {
             seek_gen: AtomicU64::new(0),
             seek_target: Mutex::new(None),
             active_seek: Mutex::new(None),
+            seek_skips: Mutex::default(),
             video_wake: AtomicBool::new(false),
             background_audio: AtomicBool::new(false),
             background_audio_epoch: AtomicU64::new(0),
@@ -2030,7 +2048,66 @@ fn do_seek(run: &mut Run<'_>, pending: SeekTarget, generation: u64, eof: &mut bo
                 }
             }
         }
+        plan_seek_skips(run, seek_stream, generation);
     }
+}
+
+/// Reads on, into `Run::replay`, from the video's first random-access
+/// packet after a seek's landing until `entry::Closure` settles which of
+/// the packets before the seek's `show_from` the pictures shown from there
+/// predict from, and hands the video pipeline the others to leave
+/// undecoded (`SeekSkips`). Reads at most `ENTRY_READ_LIMIT` packets and
+/// `VIDEO_MAX_BYTES` of video; where it stops early, every picture a later
+/// packet may predict from is decoded. Reading the packets up to the
+/// target first delays no shown picture: the target needs them all read.
+fn plan_seek_skips(run: &mut Run<'_>, video: u32, generation: u64) {
+    let shared = run.shared;
+    let streams = run.streams;
+    let Some(stream) = streams.iter().find(|s| s.index == video) else { return };
+    let Some(mut closure) = entry::Closure::new(&stream.params) else { return };
+    let Some(show_from) = shared.active_seek.lock().filter(|s| s.generation == generation).map(|s| s.show_from) else {
+        return;
+    };
+    let mut window: Vec<Option<i64>> = Vec::new();
+    let (mut at, mut bytes) = (0, 0usize);
+    while !closure.settled() {
+        if at == run.replay.len() {
+            if at >= ENTRY_READ_LIMIT || bytes > VIDEO_MAX_BYTES {
+                break;
+            }
+            let read = read_packet(run.demuxer);
+            let more = matches!(read, Ok(Ok(_)));
+            run.replay.push_back(read);
+            if !more {
+                break;
+            }
+        }
+        let Ok(Ok(q)) = &run.replay[at] else { break };
+        at += 1;
+        let random_access = q.packet.flags.keyframe || q.metadata.container_keyframe;
+        if q.packet.stream_index != video || (window.is_empty() && !random_access) {
+            continue;
+        }
+        bytes += q.packet.data.len();
+        let shown = q.packet.pts.map_or(true, |pts| stream.time_base.seconds_of(pts) >= show_from);
+        if !closure.push(&q.packet.data, shown) {
+            return;
+        }
+        window.push(q.packet.pts);
+    }
+    let needed = closure.needed();
+    let mut kept: Vec<i64> = window.iter().zip(&needed).filter(|&(_, &n)| n).filter_map(|(pts, _)| *pts).collect();
+    kept.sort_unstable();
+    // A pts that a needed packet shares stays decoded.
+    let mut pts: Vec<i64> = window
+        .iter()
+        .zip(&needed)
+        .filter(|&(_, &n)| !n)
+        .filter_map(|(pts, _)| *pts)
+        .filter(|pts| kept.binary_search(pts).is_err())
+        .collect();
+    pts.sort_unstable();
+    *shared.seek_skips.lock() = SeekSkips { generation, pts };
 }
 
 /// `Demuxer::seek_to`; false when it failed. A panic is the playback's
@@ -6195,8 +6272,8 @@ fn preroll_seek(
 }
 
 /// Whether `packet` holds a picture `preroll_seek` would drop once
-/// decoded and that no other picture predicts from
-/// (`entry::NonReference`): such a picture is not decoded at all, so the
+/// decoded and that no picture shown predicts from (`SeekSkips`, else
+/// `entry::NonReference`): such a picture is not decoded at all, so the
 /// pictures a seek decodes before its target cost less.
 fn skips_before_target(
     shared: &SharedState,
@@ -6209,7 +6286,7 @@ fn skips_before_target(
     let Some(seek) = *shared.active_seek.lock() else { return false };
     seek.generation > shown_seek
         && stream.time_base.seconds_of(pts) < seek.show_from
-        && non_reference.check(&stream.params, &packet.data)
+        && (shared.seek_skips.lock().skips(seek.generation, pts) || non_reference.check(&stream.params, &packet.data))
 }
 
 /// Where the video of seek generation `generation` shows from: the latest
@@ -6733,6 +6810,7 @@ mod smoothness_tests {
             seek_gen: AtomicU64::new(0),
             seek_target: Mutex::new(None),
             active_seek: Mutex::new(None),
+            seek_skips: Mutex::default(),
             video_wake: AtomicBool::new(false),
             background_audio: AtomicBool::new(false),
             background_audio_epoch: AtomicU64::new(0),
@@ -7230,6 +7308,7 @@ mod passthrough_fallback_tests {
             seek_gen: AtomicU64::new(0),
             seek_target: Mutex::new(None),
             active_seek: Mutex::new(None),
+            seek_skips: Mutex::default(),
             video_wake: AtomicBool::new(false),
             background_audio: AtomicBool::new(false),
             background_audio_epoch: AtomicU64::new(0),
@@ -7694,6 +7773,7 @@ mod passthrough_fallback_tests {
             seek_gen: AtomicU64::new(0),
             seek_target: Mutex::new(None),
             active_seek: Mutex::new(None),
+            seek_skips: Mutex::default(),
             video_wake: AtomicBool::new(false),
             background_audio: AtomicBool::new(false),
             background_audio_epoch: AtomicU64::new(0),
@@ -7982,6 +8062,7 @@ mod passthrough_fallback_tests {
             seek_gen: AtomicU64::new(0),
             seek_target: Mutex::new(None),
             active_seek: Mutex::new(None),
+            seek_skips: Mutex::default(),
             video_wake: AtomicBool::new(false),
             background_audio: AtomicBool::new(false),
             background_audio_epoch: AtomicU64::new(0),
@@ -8447,6 +8528,7 @@ mod platform_sw_fallback_tests {
             seek_gen: AtomicU64::new(0),
             seek_target: Mutex::new(None),
             active_seek: Mutex::new(None),
+            seek_skips: Mutex::default(),
             video_wake: AtomicBool::new(false),
             background_audio: AtomicBool::new(false),
             background_audio_epoch: AtomicU64::new(0),

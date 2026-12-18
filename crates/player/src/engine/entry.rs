@@ -31,9 +31,17 @@
 //! where it cannot go back further, the pictures before the recovery are
 //! not shown, as FFmpeg shows none.
 
+use std::collections::HashMap;
+
 use oxideav_av1::sequence_header::{SELECT_INTEGER_MV, SELECT_SCREEN_CONTENT_TOOLS};
 use oxideav_av1::{parse_sequence_header, SequenceHeader};
 use oxideav_core::CodecParameters;
+use oxideav_h265::bitreader::BitReader;
+use oxideav_h265::nal::NalHeader;
+use oxideav_h265::poc::{NalKind, PocState};
+use oxideav_h265::pps::PicParameterSet;
+use oxideav_h265::slice::{SliceSegmentHeader, SliceType};
+use oxideav_h265::sps::{MaterializedShortTermRefPicSet, SeqParameterSet};
 
 use crate::headers::codec::{av1_record, obu_units};
 
@@ -228,6 +236,32 @@ fn hevc_top_sub_layer(extradata: &[u8]) -> Option<u8> {
     }
 }
 
+/// The NAL units of HEVC extradata: an hvcC record's arrays (up to where
+/// the record ends early), or Annex B NAL units.
+fn hevc_parameter_sets(extradata: &[u8]) -> Vec<&[u8]> {
+    if hevc_framing(extradata) == Framing::AnnexB {
+        return nals(extradata, Framing::AnnexB);
+    }
+    let mut out = Vec::new();
+    // configurationVersion .. lengthSizeMinusOne, then numOfArrays arrays
+    // of (type byte, u16 count, count u16-length NAL units).
+    let mut walk = || -> Option<()> {
+        let mut at = 23;
+        for _ in 0..*extradata.get(22)? {
+            let count = u16::from_be_bytes([*extradata.get(at + 1)?, *extradata.get(at + 2)?]);
+            at += 3;
+            for _ in 0..count {
+                let len = usize::from(u16::from_be_bytes([*extradata.get(at)?, *extradata.get(at + 1)?]));
+                out.push(extradata.get(at + 2..at + 2 + len)?);
+                at += 2 + len;
+            }
+        }
+        Some(())
+    };
+    walk();
+    out
+}
+
 /// AV1: the temporal unit has a frame header, and every frame header in it
 /// is a non-key, non-switch frame with `refresh_frame_flags` 0 that is not
 /// a `show_existing_frame`. Such a frame writes no reference slot, and AV1
@@ -268,13 +302,12 @@ fn av1_non_reference(params: &CodecParameters, data: &[u8], sequence: &mut Optio
                         .and_then(|record| obu_units(&record[4..]).find(|u| u.kind == 1))
                         .and_then(|u| parse_sequence_header(u.payload).ok())
                 });
-                // obu_extension_header: temporal_id f(3), spatial_id f(2)
-                let (temporal, spatial) = match unit.bytes {
-                    [header, ext, ..] if header & 4 != 0 => (ext >> 5, (ext >> 3) & 3),
-                    _ => (0, 0),
-                };
-                let refresh = seq.as_ref().and_then(|seq| av1_refresh_frame_flags(unit.payload, seq, temporal, spatial));
-                skip = refresh == Some(0);
+                let Some(seq) = seq.as_ref() else { return false };
+                let (temporal, spatial) = obu_layer(unit.bytes);
+                let header = av1_frame_header(unit.payload, seq, temporal, spatial);
+                if !matches!(header, Some(Av1Frame::Coded { frame_type: 1 | 2, refresh: 0, .. })) {
+                    return false;
+                }
                 frames = true;
             }
             // OBU_TEMPORAL_DELIMITER, OBU_TILE_GROUP, OBU_METADATA,
@@ -287,23 +320,57 @@ fn av1_non_reference(params: &CodecParameters, data: &[u8], sequence: &mut Optio
     skip && frames && read == data.len()
 }
 
-/// `refresh_frame_flags` of an AV1 `uncompressed_header()` (AV1 5.9.2) of
-/// an inter or intra-only frame, read up to that field. None for a key
-/// frame, a switch frame, a `show_existing_frame`, a reduced still-picture
-/// header, and a header that ends early.
-fn av1_refresh_frame_flags(header: &[u8], seq: &SequenceHeader, temporal: u8, spatial: u8) -> Option<u32> {
+/// `temporal_id` and `spatial_id` of an OBU's extension header, 0 without
+/// one.
+fn obu_layer(obu: &[u8]) -> (u8, u8) {
+    // obu_extension_header: temporal_id f(3), spatial_id f(2)
+    match obu {
+        [header, ext, ..] if header & 4 != 0 => (ext >> 5, (ext >> 3) & 3),
+        _ => (0, 0),
+    }
+}
+
+/// What an AV1 frame header does with the eight reference slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Av1Frame {
+    /// `show_existing_frame` of the frame in `slot`.
+    Existing { slot: usize },
+    /// A coded frame: KEY_FRAME 0, INTER_FRAME 1, INTRA_ONLY_FRAME 2,
+    /// SWITCH_FRAME 3. It writes the slots set in `refresh` (bit i, slot
+    /// i) and predicts from `refs`.
+    Coded { frame_type: u32, refresh: u8, refs: Av1Refs },
+}
+
+/// The slots a coded AV1 frame predicts from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Av1Refs {
+    /// An intra frame: none.
+    Intra,
+    /// `ref_frame_idx[7]`. `primary_ref_frame` (the CDFs, segmentation,
+    /// loop filter deltas a frame loads) and `film_grain_params_ref_idx`
+    /// name one of them.
+    Slots([u8; 7]),
+    /// `frame_refs_short_signaling`: `set_frame_refs()` picks them from
+    /// the slots' order hints, so any slot.
+    Any,
+}
+
+/// An AV1 `uncompressed_header()` (AV1 5.9.2) read up to `ref_frame_idx`.
+/// None for a header that ends early or uses frame ids longer than 16 bits.
+fn av1_frame_header(header: &[u8], seq: &SequenceHeader, temporal: u8, spatial: u8) -> Option<Av1Frame> {
     if seq.reduced_still_picture_header {
+        return Some(Av1Frame::Coded { frame_type: 0, refresh: 0xFF, refs: Av1Refs::Intra });
+    }
+    let id_len = u32::from(seq.additional_frame_id_length_minus_1) + u32::from(seq.delta_frame_id_length_minus_2) + 3;
+    if seq.frame_id_numbers_present_flag && id_len > 16 {
         return None;
     }
     let mut b = Bits { data: header, at: 0 };
     if b.read(1)? == 1 {
-        return None; // show_existing_frame
+        return Some(Av1Frame::Existing { slot: b.read(3)? as usize });
     }
-    // KEY_FRAME 0, INTER_FRAME 1, INTRA_ONLY_FRAME 2, SWITCH_FRAME 3
     let frame_type = b.read(2)?;
-    if frame_type == 0 || frame_type == 3 {
-        return None;
-    }
+    let intra = frame_type == 0 || frame_type == 2;
     let show_frame = b.read(1)? == 1;
     let model = seq.decoder_model_info.as_ref().filter(|_| seq.decoder_model_info_present_flag);
     let equal_interval = seq.timing_info.as_ref().is_some_and(|t| t.equal_picture_interval);
@@ -313,7 +380,10 @@ fn av1_refresh_frame_flags(header: &[u8], seq: &SequenceHeader, temporal: u8, sp
     if !show_frame {
         b.read(1)?; // showable_frame
     }
-    let error_resilient = b.read(1)? == 1;
+    // A switch frame and a shown key frame refresh every slot and are
+    // error resilient without saying so.
+    let every_slot = frame_type == 3 || (frame_type == 0 && show_frame);
+    let error_resilient = every_slot || b.read(1)? == 1;
     b.read(1)?; // disable_cdf_update
     let screen_content_tools = match seq.seq_force_screen_content_tools {
         SELECT_SCREEN_CONTENT_TOOLS => b.read(1)?,
@@ -323,15 +393,13 @@ fn av1_refresh_frame_flags(header: &[u8], seq: &SequenceHeader, temporal: u8, sp
         b.read(1)?; // force_integer_mv
     }
     if seq.frame_id_numbers_present_flag {
-        let id_len = u32::from(seq.additional_frame_id_length_minus_1) + u32::from(seq.delta_frame_id_length_minus_2) + 3;
-        if id_len > 16 {
-            return None;
-        }
         b.read(id_len)?; // current_frame_id
     }
-    b.read(1)?; // frame_size_override_flag
+    if frame_type != 3 {
+        b.read(1)?; // frame_size_override_flag
+    }
     b.read(u32::from(seq.order_hint_bits))?;
-    if frame_type != 2 && !error_resilient {
+    if !intra && !error_resilient {
         b.read(3)?; // primary_ref_frame
     }
     if let Some(model) = model
@@ -347,7 +415,483 @@ fn av1_refresh_frame_flags(header: &[u8], seq: &SequenceHeader, temporal: u8, sp
             }
         }
     }
-    b.read(8)
+    let refresh = if every_slot { 0xFF } else { b.read(8)? as u8 };
+    if intra {
+        return Some(Av1Frame::Coded { frame_type, refresh, refs: Av1Refs::Intra });
+    }
+    if error_resilient && seq.enable_order_hint {
+        for _ in 0..8 {
+            b.read(u32::from(seq.order_hint_bits))?; // ref_order_hint
+        }
+    }
+    if seq.enable_order_hint && b.read(1)? == 1 {
+        return Some(Av1Frame::Coded { frame_type, refresh, refs: Av1Refs::Any });
+    }
+    let mut refs = [0u8; 7];
+    for slot in &mut refs {
+        *slot = b.read(3)? as u8;
+        if seq.frame_id_numbers_present_flag {
+            b.read(u32::from(seq.delta_frame_id_length_minus_2) + 2)?; // delta_frame_id_minus_1
+        }
+    }
+    Some(Av1Frame::Coded { frame_type, refresh, refs: Av1Refs::Slots(refs) })
+}
+
+/// How many packets past the first one a seek shows [`Closure`] reads at
+/// most to learn which earlier pictures the later ones still predict from
+/// (an AV1 or HEVC hierarchical mini-GOP is at most 32 pictures).
+pub(super) const CLOSURE_PAST_SHOWN: usize = 48;
+
+/// Which of the packets from a seek's start, in decoding order, the
+/// pictures it shows need decoded: the ones shown (from the target on),
+/// and, transitively, every picture one of those predicts from. The rest,
+/// pictures before the target nothing shown predicts from, are not decoded
+/// at all, so a seek decodes the target's prediction chain rather than its
+/// whole GOP (FFmpeg decodes every picture from the keyframe; Deckard
+/// FFmpeg's AV1 seek skips the frames that refresh no slot).
+/// - AV1: a frame predicts from the frames in the reference slots its
+///   `ref_frame_idx` names (`primary_ref_frame` and the film grain it
+///   loads are among them); `show_existing_frame` shows a slot's frame.
+/// - HEVC: a picture predicts from the pictures its reference picture set
+///   marks used by the current picture; the pictures a later one may
+///   predict from are those its set keeps. A skipped picture must not
+///   change the picture order count a decoded one derives either
+///   ([`HevcDpb::recount`]).
+///
+/// H.264's `frame_num` gaps and sliding-window marking make skipping a
+/// reference picture unsafe; it keeps [`NonReference`]'s rule.
+///
+/// Packets after the last one given are taken to predict from any picture
+/// a later one may reference ([`Closure::needed`]), so stopping early is
+/// safe; [`Closure::settled`] tells when reading on changes nothing.
+/// Anything the models do not follow (an entry that is not a random-access
+/// point, long-term references, scalable layers, a header that does not
+/// parse) gives up the whole closure ([`Closure::push`]).
+pub(super) struct Closure {
+    model: Model,
+    /// Per packet, in decoding order: the earlier packets it predicts from.
+    deps: Vec<Vec<usize>>,
+    /// Per packet: decoded whatever else does (shown, or carries headers).
+    roots: Vec<bool>,
+    /// The first packet shown.
+    first_shown: Option<usize>,
+}
+
+enum Model {
+    Av1(Av1Slots),
+    Hevc(HevcDpb),
+}
+
+/// What a model learnt from one packet.
+#[derive(Default)]
+struct Step {
+    deps: Vec<usize>,
+    /// It must be decoded: it carries stream headers or no picture.
+    root: bool,
+}
+
+impl Closure {
+    /// A closure for the stream of `params`; None for a codec without a
+    /// model.
+    pub(super) fn new(params: &CodecParameters) -> Option<Closure> {
+        let model = match params.codec_id.as_str() {
+            "av1" => Model::Av1(Av1Slots::new(params)),
+            "hevc" | "h265" => Model::Hevc(HevcDpb::new(params)),
+            _ => return None,
+        };
+        Some(Closure { model, deps: Vec::new(), roots: Vec::new(), first_shown: None })
+    }
+
+    /// Takes the next packet in decoding order, the first one a
+    /// random-access packet; `shown` when its picture is shown (at or after
+    /// the target, or without a pts). False when the models cannot follow
+    /// the stream: every packet must be decoded.
+    pub(super) fn push(&mut self, data: &[u8], shown: bool) -> bool {
+        let node = self.deps.len();
+        let step = match &mut self.model {
+            Model::Av1(slots) => slots.push(data, node),
+            Model::Hevc(dpb) => dpb.push(data, node),
+        };
+        let Some(step) = step else { return false };
+        self.deps.push(step.deps);
+        self.roots.push(shown || step.root);
+        if shown && self.first_shown.is_none() {
+            self.first_shown = Some(node);
+        }
+        true
+    }
+
+    /// Whether reading on cannot add a packet given so far to
+    /// [`Closure::needed`]: one is shown, and every picture a later packet
+    /// may predict from is needed already, or [`CLOSURE_PAST_SHOWN`]
+    /// packets came after the first shown.
+    pub(super) fn settled(&self) -> bool {
+        let Some(first) = self.first_shown else { return false };
+        if self.deps.len() - first > CLOSURE_PAST_SHOWN {
+            return true;
+        }
+        let need = self.reach(&[]);
+        self.live().iter().all(|&i| need[i])
+    }
+
+    /// Per packet given, whether it must be decoded.
+    pub(super) fn needed(&self) -> Vec<bool> {
+        let mut extra = self.live();
+        loop {
+            let need = self.reach(&extra);
+            let missing = match &self.model {
+                Model::Av1(_) => None,
+                Model::Hevc(dpb) => dpb.recount(&need),
+            };
+            match missing {
+                None => return need,
+                Some(i) if !need[i] => extra.push(i),
+                Some(_) => return vec![true; need.len()],
+            }
+        }
+    }
+
+    /// The packets whose pictures a later packet may predict from.
+    fn live(&self) -> Vec<usize> {
+        match &self.model {
+            Model::Av1(slots) => slots.live(),
+            Model::Hevc(dpb) => dpb.dpb.iter().map(|&(_, node)| node).collect(),
+        }
+    }
+
+    /// The roots, `extra` and every packet they predict from.
+    fn reach(&self, extra: &[usize]) -> Vec<bool> {
+        let mut need = self.roots.clone();
+        for &i in extra {
+            need[i] = true;
+        }
+        // Packets predict only from earlier ones.
+        for i in (0..need.len()).rev() {
+            if need[i] {
+                for &dep in &self.deps[i] {
+                    need[dep] = true;
+                }
+            }
+        }
+        need
+    }
+}
+
+/// The AV1 reference slots: which packet wrote each, and whether that
+/// frame is a key frame (a `show_existing_frame` of one refreshes every
+/// slot).
+struct Av1Slots {
+    seq: Option<SequenceHeader>,
+    slots: [Option<(usize, bool)>; 8],
+}
+
+impl Av1Slots {
+    fn new(params: &CodecParameters) -> Av1Slots {
+        let seq = av1_record(&params.extradata)
+            .and_then(|record| obu_units(&record[4..]).find(|u| u.kind == 1))
+            .and_then(|u| parse_sequence_header(u.payload).ok());
+        Av1Slots { seq, slots: [None; 8] }
+    }
+
+    fn push(&mut self, data: &[u8], node: usize) -> Option<Step> {
+        let mut step = Step::default();
+        let mut frames = false;
+        for unit in obu_units(data) {
+            match unit.kind {
+                1 => {
+                    self.seq = Some(parse_sequence_header(unit.payload).ok()?);
+                    step.root = true;
+                }
+                // OBU_FRAME_HEADER, OBU_FRAME
+                3 | 6 => {
+                    let (temporal, spatial) = obu_layer(unit.bytes);
+                    if spatial != 0 {
+                        return None;
+                    }
+                    frames = true;
+                    let header = av1_frame_header(unit.payload, self.seq.as_ref()?, temporal, spatial)?;
+                    let mut read = |slot: usize| -> Option<bool> {
+                        let (owner, key) = self.slots[slot]?;
+                        if owner != node && !step.deps.contains(&owner) {
+                            step.deps.push(owner);
+                        }
+                        Some(key)
+                    };
+                    match header {
+                        Av1Frame::Existing { slot } => {
+                            if read(slot)? {
+                                self.slots = [Some((node, true)); 8];
+                            }
+                        }
+                        Av1Frame::Coded { frame_type, refresh, refs } => {
+                            match refs {
+                                Av1Refs::Intra => {}
+                                Av1Refs::Slots(slots) => {
+                                    for slot in slots {
+                                        read(usize::from(slot))?;
+                                    }
+                                }
+                                Av1Refs::Any => {
+                                    for slot in 0..8 {
+                                        read(slot)?;
+                                    }
+                                }
+                            }
+                            for (i, slot) in self.slots.iter_mut().enumerate() {
+                                if (refresh >> i) & 1 == 1 {
+                                    *slot = Some((node, frame_type == 0));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        step.root |= !frames;
+        Some(step)
+    }
+
+    fn live(&self) -> Vec<usize> {
+        let mut live: Vec<usize> = self.slots.iter().flatten().map(|&(node, _)| node).collect();
+        live.sort_unstable();
+        live.dedup();
+        live
+    }
+}
+
+/// The HEVC pictures a decoder holds for reference, by picture order count
+/// (H.265 8.3.1, 8.3.2), with the parameter sets that parse their slice
+/// headers.
+struct HevcDpb {
+    framing: Framing,
+    sps: HashMap<u8, (SeqParameterSet, Vec<MaterializedShortTermRefPicSet>)>,
+    pps: HashMap<u8, PicParameterSet>,
+    poc: PocState,
+    /// The next picture starts a coded video sequence: the first one, or
+    /// one after an end of sequence (its NoRaslOutputFlag).
+    restart: bool,
+    /// The RASL pictures of the latest IRAP picture are not decoded.
+    rasl_dropped: bool,
+    /// The pictures a later one may predict from: POC and packet.
+    dpb: Vec<(i32, usize)>,
+    /// Per packet: how its picture's order count is derived, for a picture
+    /// the decoder decodes.
+    counts: Vec<Option<PocStep>>,
+}
+
+#[derive(Clone, Copy)]
+struct PocStep {
+    kind: NalKind,
+    temporal: u8,
+    lsb: u32,
+    max_lsb: u32,
+    restart: bool,
+    poc: i32,
+}
+
+impl PocStep {
+    /// A `prevTid0Pic` for the pictures after it (H.265 8.3.1).
+    fn anchors(&self) -> bool {
+        self.temporal == 0 && !(self.kind.is_rasl() || self.kind.is_radl() || self.kind.is_slnr())
+    }
+}
+
+impl HevcDpb {
+    fn new(params: &CodecParameters) -> HevcDpb {
+        let mut dpb = HevcDpb {
+            framing: hevc_framing(&params.extradata),
+            sps: HashMap::new(),
+            pps: HashMap::new(),
+            poc: PocState::new(),
+            restart: true,
+            rasl_dropped: false,
+            dpb: Vec::new(),
+            counts: Vec::new(),
+        };
+        for nal in hevc_parameter_sets(&params.extradata) {
+            // A parameter set that does not parse here may be replaced in band.
+            let _ = dpb.parameter_set(nal);
+        }
+        dpb
+    }
+
+    /// Keeps an SPS or PPS NAL unit; None when it does not parse.
+    fn parameter_set(&mut self, nal: &[u8]) -> Option<()> {
+        match nal.first().map(|b| (b >> 1) & 0x3F) {
+            Some(33) => {
+                let sps = SeqParameterSet::parse(&rbsp(nal.get(2..)?)).ok()?;
+                let sets = sps.materialize_short_term_ref_pic_sets().ok()?;
+                self.sps.insert(sps.sps_id, (sps, sets));
+            }
+            Some(34) => {
+                let pps = PicParameterSet::parse(&rbsp(nal.get(2..)?)).ok()?;
+                self.pps.insert(pps.pps_id, pps);
+            }
+            _ => {}
+        }
+        Some(())
+    }
+
+    fn push(&mut self, data: &[u8], node: usize) -> Option<Step> {
+        let mut step = Step::default();
+        let mut picture = None;
+        let (mut end_of_sequence, mut slices) = (false, 0);
+        for nal in nals(data, self.framing) {
+            if nal.len() < 2 {
+                continue;
+            }
+            let header = NalHeader::parse(nal).ok()?;
+            if header.nuh_layer_id != 0 {
+                return None;
+            }
+            match header.nal_unit_type {
+                // VPS, SPS, PPS
+                32..=34 => {
+                    self.parameter_set(nal)?;
+                    step.root = true;
+                }
+                36 => end_of_sequence = true,
+                // Reserved VCL types.
+                22..=31 => return None,
+                kind @ 0..=21 => {
+                    // The slice header is well within the payload's start.
+                    let payload = &nal[2..nal.len().min(4096 + 2)];
+                    let rbsp = rbsp(payload);
+                    slices += 1;
+                    if rbsp.first()? & 0x80 == 0 {
+                        continue; // a later slice segment of the picture
+                    }
+                    if picture.is_some() {
+                        return None;
+                    }
+                    let mut bits = BitReader::new(&rbsp);
+                    bits.u1().ok()?;
+                    if (16..=23).contains(&kind) {
+                        bits.u1().ok()?; // no_output_of_prior_pics_flag
+                    }
+                    let pps = self.pps.get(&u8::try_from(bits.ue().ok()?).ok()?)?;
+                    let (sps, _) = self.sps.get(&pps.sps_id)?;
+                    let slice = SliceSegmentHeader::parse(&rbsp, kind, sps, pps).ok()?;
+                    let plain_lists = !pps.lists_modification_present_flag && !pps.extension_flags.as_ref().is_some_and(|e| e.pps_scc_extension_flag);
+                    picture = Some((NalKind::new(kind), header.temporal_id, slice, pps.sps_id, plain_lists));
+                }
+                _ => {}
+            }
+        }
+        let Some((kind, temporal, slice, sps_id, plain_lists)) = picture else {
+            self.counts.push(None);
+            self.restart |= end_of_sequence;
+            step.root = true;
+            return Some(step);
+        };
+        let restart = kind.is_irap() && (kind.is_idr() || kind.is_bla() || self.restart);
+        if kind.is_irap() {
+            self.rasl_dropped = restart;
+        }
+        self.restart = end_of_sequence;
+        // Never decoded: it predicts from pictures before the IRAP picture.
+        if kind.is_rasl() && self.rasl_dropped {
+            self.counts.push(None);
+            return Some(step);
+        }
+        if !slice.long_term_ref_pics.is_empty() {
+            return None;
+        }
+        let (sps, sets) = self.sps.get(&sps_id)?;
+        let lsb = slice.slice_pic_order_cnt_lsb.unwrap_or(0);
+        let max_lsb = sps.max_pic_order_cnt_lsb();
+        let derived = self.poc.derive(kind, restart, lsb, max_lsb);
+        let count = PocStep { kind, temporal, lsb, max_lsb, restart, poc: derived.val };
+        if count.anchors() {
+            self.poc.update_prev_tid0(derived);
+        }
+        self.counts.push(Some(count));
+        if restart {
+            self.dpb.clear();
+        }
+        let inline;
+        let rps = if kind.is_idr() {
+            None
+        } else if slice.short_term_ref_pic_set_sps_flag == Some(true) {
+            Some(sets.get(slice.short_term_ref_pic_set_idx.unwrap_or(0) as usize)?)
+        } else {
+            let set = slice.inline_short_term_ref_pic_set.as_ref()?;
+            let source = if set.inter_ref_pic_set_prediction_flag {
+                let at = sets.len().checked_sub(set.delta_idx_minus1 as usize + 1)?;
+                Some(sets.get(at)?)
+            } else {
+                None
+            };
+            inline = set.materialize(source).ok()?;
+            Some(&inline)
+        };
+        let mut kept = Vec::new();
+        // RefPicSetStCurrBefore, then RefPicSetStCurrAfter.
+        let mut curr = [Vec::new(), Vec::new()];
+        if let Some(rps) = rps {
+            let negative = rps.delta_poc_s0.iter().zip(&rps.used_by_curr_pic_s0).map(|e| (e, 0));
+            let positive = rps.delta_poc_s1.iter().zip(&rps.used_by_curr_pic_s1).map(|e| (e, 1));
+            for ((&delta, &used), set) in negative.chain(positive) {
+                let poc = count.poc.wrapping_add(delta);
+                match self.dpb.iter().find(|&&(p, _)| p == poc) {
+                    Some(&entry) => {
+                        kept.push(entry);
+                        if used {
+                            curr[set].push(entry.1);
+                        }
+                    }
+                    // A reference from before the entry.
+                    None if used => return None,
+                    None => {}
+                }
+            }
+        }
+        let [before, after] = curr;
+        // RefPicList0 is the first num_ref_idx_l0_active of StCurrBefore,
+        // StCurrAfter repeated, RefPicList1 of StCurrAfter, StCurrBefore
+        // (H.265 8.3.4): an encoder (x265) marks every picture it keeps
+        // used, and the lists name the ones it predicts from. With one
+        // slice per picture and no list modification the slice header
+        // says which; otherwise each used picture counts.
+        fn list<'a>(first: &'a [usize], second: &'a [usize], active_minus1: u8) -> impl Iterator<Item = &'a usize> {
+            first.iter().chain(second).take(usize::from(active_minus1) + 1)
+        }
+        let (l0, l1) = (slice.num_ref_idx_l0_active_minus1, slice.num_ref_idx_l1_active_minus1);
+        step.deps = match (slice.slice_type, l0, l1) {
+            _ if slices != 1 => before.into_iter().chain(after).collect(),
+            (Some(SliceType::I), ..) => Vec::new(),
+            (Some(SliceType::P), Some(l0), _) if plain_lists => list(&before, &after, l0).copied().collect(),
+            (Some(SliceType::B), Some(l0), Some(l1)) if plain_lists => {
+                list(&before, &after, l0).chain(list(&after, &before, l1)).copied().collect()
+            }
+            _ => before.into_iter().chain(after).collect(),
+        };
+        kept.push((count.poc, node));
+        self.dpb = kept;
+        Some(step)
+    }
+
+    /// A decoded picture (`need`) whose order count comes out different
+    /// when the pictures not needed are not decoded: its `prevTid0Pic`
+    /// (H.265 8.3.1) was skipped and the count's MSB wraps otherwise. The
+    /// skipped `prevTid0Pic` before the first such picture, which must be
+    /// decoded; the picture itself when there is none.
+    fn recount(&self, need: &[bool]) -> Option<usize> {
+        let mut poc = PocState::new();
+        for (i, count) in self.counts.iter().enumerate() {
+            let Some(count) = count.filter(|_| need[i]) else { continue };
+            let derived = poc.derive(count.kind, count.restart, count.lsb, count.max_lsb);
+            if derived.val != count.poc {
+                let skipped = (0..i).rev().find(|&j| !need[j] && self.counts[j].is_some_and(|c| c.anchors()));
+                return Some(skipped.unwrap_or(i));
+            }
+            if count.anchors() {
+                poc.update_prev_tid0(derived);
+            }
+        }
+        None
+    }
 }
 
 /// Reads bits most significant first.
@@ -1163,6 +1707,212 @@ mod tests {
             }
             eprintln!("{name}: skipped {skipped}/100 packets, {} pictures bit-exact", kept.len());
             std::fs::remove_file(&path).expect("remove the encoded fixture");
+        }
+    }
+
+    /// The video stream of the file at `path` and its packets in decoding
+    /// order.
+    fn video_packets(path: &std::path::Path) -> (oxideav_core::StreamInfo, Vec<oxideav_core::Packet>) {
+        use oxideav_core::{Error, MediaType};
+        let ctx = codecs::context();
+        let format = refcheck::probe_container(&ctx, path).unwrap();
+        let file = Box::new(std::fs::File::open(path).unwrap());
+        let mut demux = ctx.containers.open_demuxer(&format, file, &ctx.codecs).unwrap();
+        let stream = demux.streams().iter().find(|s| s.params.media_type == MediaType::Video).unwrap().clone();
+        let mut packets = Vec::new();
+        loop {
+            match demux.next_packet() {
+                Ok(packet) if packet.stream_index == stream.index => packets.push(packet),
+                Ok(_) => {}
+                Err(Error::Eof) => break,
+                Err(e) => panic!("{}: demux: {e}", path.display()),
+            }
+        }
+        (stream, packets)
+    }
+
+    /// Which packets a seek showing from `show_from` (pts) decodes, as the
+    /// engine picks them: [`Closure`] over the packets it reads before it
+    /// settles, [`NonReference`] for every packet before the target. The
+    /// `Closure` cost is in what the caller times.
+    fn seek_decodes(stream: &oxideav_core::StreamInfo, packets: &[oxideav_core::Packet], show_from: i64, closure: bool) -> Vec<bool> {
+        let shown = |p: &oxideav_core::Packet| p.pts.is_none_or(|pts| pts >= show_from);
+        let mut needed = Vec::new();
+        if closure {
+            let mut plan = Closure::new(&stream.params).unwrap();
+            for packet in packets {
+                if plan.settled() {
+                    break;
+                }
+                // The encodes here use nothing the models give up on.
+                assert!(plan.push(&packet.data, shown(packet)), "the closure gave up");
+            }
+            needed = plan.needed();
+        }
+        let mut non_ref = NonReference::default();
+        packets
+            .iter()
+            .enumerate()
+            .map(|(i, p)| shown(p) || (needed.get(i) != Some(&false) && !non_ref.check(&stream.params, &p.data)))
+            .collect()
+    }
+
+    /// Decodes the packets `decode` picks; the pictures out, pts and MD5.
+    fn decode_md5(stream: &oxideav_core::StreamInfo, packets: &[oxideav_core::Packet], decode: &[bool]) -> Vec<(Option<i64>, String)> {
+        use oxideav_core::{Error, Frame};
+        let ctx = codecs::context();
+        let mut decoder = ctx.codecs.first_decoder(&stream.params).unwrap();
+        let mut pictures = Vec::new();
+        let drain = |decoder: &mut dyn oxideav_core::Decoder, pictures: &mut Vec<(Option<i64>, String)>| loop {
+            match decoder.receive_frame() {
+                Ok(Frame::Video(f)) => pictures.push((f.pts, refcheck::md5_hex(&refcheck::pack(&f, &[(320, 240), (160, 120), (160, 120)])))),
+                Ok(_) => {}
+                Err(Error::NeedMore | Error::Eof) => break,
+                Err(e) => panic!("receive: {e}"),
+            }
+        };
+        for (packet, _) in packets.iter().zip(decode).filter(|&(_, &d)| d) {
+            decoder.send_packet(packet).unwrap();
+            drain(decoder.as_mut(), &mut pictures);
+        }
+        decoder.flush().unwrap();
+        drain(decoder.as_mut(), &mut pictures);
+        pictures
+    }
+
+    /// Real encodes with one 300-picture GOP: a seek to pictures across it
+    /// that decodes only the packets [`Closure`] keeps (and none
+    /// [`NonReference`] skips) shows every picture from its target on
+    /// bit-exact, and decodes fewer packets than the non-reference rule
+    /// alone where the GOP is hierarchical (SVT-AV1).
+    #[test]
+    fn seeking_decodes_only_what_the_target_needs_bit_exact() {
+        let x265: &[&str] = &["-c:v", "libx265", "-preset", "medium", "-x265-params",
+            "log-level=error:keyint=300:min-keyint=300:scenecut=0:bframes=4:b-pyramid=1"];
+        // One reference picture per P picture: the B pyramid of a mini-GOP
+        // before the target's is predicted from by nothing shown.
+        let x265_ref1: &[&str] = &["-c:v", "libx265", "-preset", "medium", "-x265-params",
+            "log-level=error:keyint=300:min-keyint=300:scenecut=0:bframes=4:b-pyramid=1:ref=1"];
+        let encodes: [(&str, &[&str]); 4] = [
+            ("hevc.mkv", x265),
+            ("hevc.ts", x265),
+            ("hevc_ref1.mkv", x265_ref1),
+            ("av1.mkv", &["-c:v", "libsvtav1", "-preset", "10", "-g", "300", "-svtav1-params", "hierarchical-levels=3"]),
+        ];
+        for (name, codec) in encodes {
+            let path = std::env::temp_dir().join(format!("peartube_seek_closure_{}_{name}", std::process::id()));
+            let status = std::process::Command::new(refcheck::system_ffmpeg())
+                .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=12",
+                    "-pix_fmt", "yuv420p"])
+                .args(codec)
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "encode {name}");
+            let (stream, packets) = video_packets(&path);
+            let _ = std::fs::remove_file(&path);
+            let all = decode_md5(&stream, &packets, &vec![true; packets.len()]);
+            assert_eq!(all.len(), 300, "{name}: complete decode");
+            let mut order: Vec<i64> = all.iter().map(|(pts, _)| pts.unwrap()).collect();
+            order.sort_unstable();
+            let reference: std::collections::HashMap<_, _> = all.into_iter().collect();
+            for target in [60, 150, 240, 299] {
+                let show_from = order[target];
+                let decode = seek_decodes(&stream, &packets, show_from, true);
+                let non_ref = seek_decodes(&stream, &packets, show_from, false);
+                let before = |d: &[bool]| packets.iter().zip(d).filter(|&(p, &d)| d && p.pts < Some(show_from)).count();
+                let (kept, kept_non_ref) = (before(&decode), before(&non_ref));
+                let mut shown: Vec<_> = decode_md5(&stream, &packets, &decode)
+                    .into_iter()
+                    .filter(|(pts, _)| pts.is_some_and(|pts| pts >= show_from))
+                    .collect();
+                shown.sort_unstable();
+                assert_eq!(shown.len(), 300 - target, "{name} target {target}: pictures shown");
+                for (pts, md5) in &shown {
+                    assert_eq!(reference.get(pts), Some(md5), "{name} target {target}: picture at pts {pts:?}");
+                }
+                assert!(kept <= kept_non_ref, "{name} target {target}: {kept} packets before it, non-reference rule {kept_non_ref}");
+                if (name.starts_with("av1") || name.contains("ref1")) && target >= 150 {
+                    assert!(kept < kept_non_ref, "{name} target {target}: closure {kept} vs non-reference rule {kept_non_ref}");
+                }
+                eprintln!("{name} target {target}: decoded {kept} packets before it (non-reference rule {kept_non_ref}), {} shown bit-exact", shown.len());
+            }
+        }
+    }
+
+    /// Frames decoded and decode time per seek into a GOP, from its
+    /// keyframe to the target picture out of the decoder: every packet, the
+    /// non-reference rule, the closure. Fixtures `av1.mkv`, `hevc.mkv` and
+    /// `hevc_ref1.mkv`, those present, in `$SEEK_CLOSURE_FIXTURES`; run
+    /// with `--release --ignored`.
+    #[test]
+    #[ignore]
+    fn seek_closure_bench() {
+        use oxideav_core::{Error, Frame};
+        let dir = std::path::PathBuf::from(std::env::var("SEEK_CLOSURE_FIXTURES").unwrap());
+        let gop: usize = std::env::var("SEEK_CLOSURE_GOP").map_or(240, |g| g.parse().unwrap());
+        // One mode alone (0 full, 1 non-reference, 2 closure), to measure
+        // its peak memory and CPU time from outside.
+        let only: Option<usize> = std::env::var("SEEK_CLOSURE_MODE").ok().map(|m| m.parse().unwrap());
+        for name in ["av1.mkv", "hevc.mkv", "hevc_ref1.mkv"] {
+            if !dir.join(name).exists() {
+                continue;
+            }
+            let (stream, packets) = video_packets(&dir.join(name));
+            let mut order: Vec<i64> = packets.iter().filter_map(|p| p.pts).collect();
+            order.sort_unstable();
+            // Coded frames in a packet: AV1 frame headers that are not
+            // show_existing_frame, else one.
+            let frames = |p: &oxideav_core::Packet| match name {
+                "av1.mkv" => obu_units(&p.data).filter(|u| matches!(u.kind, 3 | 6) && u.payload.first().is_some_and(|b| b & 0x80 == 0)).count(),
+                _ => 1,
+            };
+            for percent in [25, 50, 100] {
+                let target = order[gop * percent / 100 - 1];
+                let mut results: [Vec<(f64, usize, usize)>; 3] = Default::default();
+                for _ in 0..3 {
+                    for (mode, result) in results.iter_mut().enumerate().filter(|(m, _)| only.is_none_or(|o| o == *m)) {
+                        let ctx = codecs::context();
+                        let mut decoder = ctx.codecs.first_decoder(&stream.params).unwrap();
+                        let start = std::time::Instant::now();
+                        let decode = match mode {
+                            0 => vec![true; packets.len()],
+                            _ => seek_decodes(&stream, &packets, target, mode == 2),
+                        };
+                        let (mut sent, mut coded, mut out) = (0, 0, false);
+                        for (packet, _) in packets.iter().zip(&decode).filter(|&(_, &d)| d) {
+                            decoder.send_packet(packet).unwrap();
+                            sent += 1;
+                            coded += frames(packet);
+                            loop {
+                                match decoder.receive_frame() {
+                                    Ok(Frame::Video(f)) => out |= f.pts == Some(target),
+                                    Ok(_) => {}
+                                    Err(Error::NeedMore | Error::Eof) => break,
+                                    Err(e) => panic!("receive: {e}"),
+                                }
+                            }
+                            if out {
+                                break;
+                            }
+                        }
+                        if !out {
+                            decoder.flush().unwrap();
+                            while let Ok(frame) = decoder.receive_frame() {
+                                out |= matches!(frame, Frame::Video(f) if f.pts == Some(target));
+                            }
+                        }
+                        assert!(out, "{name} {percent}%: target not decoded");
+                        result.push((start.elapsed().as_secs_f64() * 1000.0, sent, coded));
+                    }
+                }
+                for (mode, result) in ["full", "non-reference", "closure"].iter().zip(&mut results).filter(|(_, r)| !r.is_empty()) {
+                    result.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let runs: Vec<String> = result.iter().map(|r| format!("{:.1}", r.0)).collect();
+                    println!("{name} target {percent}% of GOP: {mode}: {} packets, {} frames, median {:.1} ms (runs {})",
+                        result[1].1, result[1].2, result[1].0, runs.join(", "));
+                }
+            }
         }
     }
 }
