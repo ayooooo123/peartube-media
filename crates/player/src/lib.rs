@@ -28,6 +28,8 @@ pub mod subtitle_compose;
 pub mod cue;
 #[forbid(unsafe_code)]
 mod declick;
+#[cfg(any(target_os = "android", target_os = "macos", target_os = "ios", test))]
+mod pixpack;
 
 pub mod clock;
 #[forbid(unsafe_code)]
