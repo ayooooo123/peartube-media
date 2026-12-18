@@ -31,6 +31,10 @@ jobs:
         run: cargo test -p player --lib -- passthrough_fallback
       - name: Run engine platform software fallback tests
         run: cargo test -p player --lib -- platform_sw_fallback
+      - name: Run seek entry and non-reference skip tests (FFmpeg encodes HEVC and AV1 fixtures)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          cargo test -p player --lib -- engine::entry
       - name: Run Android audio clock tracker tests
         run: cargo test -p player --test android_clock
       - name: Check Android slim codecs and codec-apple-audio compile
