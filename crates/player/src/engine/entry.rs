@@ -31,7 +31,11 @@
 //! where it cannot go back further, the pictures before the recovery are
 //! not shown, as FFmpeg shows none.
 
+use oxideav_av1::sequence_header::{SELECT_INTEGER_MV, SELECT_SCREEN_CONTENT_TOOLS};
+use oxideav_av1::{parse_sequence_header, SequenceHeader};
 use oxideav_core::CodecParameters;
+
+use crate::headers::codec::{av1_record, obu_units};
 
 /// How far before its target a seek goes back for a picture to start from:
 /// the longest IDR distance of common encodes (x264's default 250 frames at
@@ -82,16 +86,211 @@ pub(super) fn entry(params: &CodecParameters, data: &[u8]) -> Entry {
     }
 }
 
-/// Whether no picture predicts from the picture `data` holds: an H.264
-/// access unit whose slices all have `nal_ref_idc` 0. Such a picture before
-/// a seek's target is not decoded at all (FFmpeg's `skip_frame=nonref`,
-/// mpv's `hr-seek-framedrop`). False for anything else.
+/// Whether no picture predicts from the picture `data` holds, and decoding
+/// it changes no state a later picture reads. Such a picture before a
+/// seek's target is not decoded at all (FFmpeg's `skip_frame=nonref`, mpv's
+/// `hr-seek-framedrop`).
+/// - H.264: an access unit whose slices all have `nal_ref_idc` 0.
+/// - HEVC: see [`hevc_non_reference`].
+/// - AV1: see [`av1_non_reference`].
+///
+/// False for anything else, and for anything that does not parse.
 pub(super) fn non_reference(params: &CodecParameters, data: &[u8]) -> bool {
-    if params.codec_id.as_str() != "h264" {
-        return false;
+    match params.codec_id.as_str() {
+        "h264" => {
+            let unit = h264_access_unit(params, data);
+            unit.picture && !unit.reference
+        }
+        "hevc" | "h265" => hevc_non_reference(params, data),
+        "av1" => av1_non_reference(params, data),
+        _ => false,
     }
-    let unit = h264_access_unit(params, data);
-    unit.picture && !unit.reference
+}
+
+/// HEVC: every slice is a sub-layer non-reference picture (TRAIL_N, TSA_N,
+/// STSA_N, RADL_N, RASL_N, RSV_VCL_N10/12/14) in the stream's highest
+/// temporal sub-layer. Pictures of a higher sub-layer may predict from a
+/// sub-layer non-reference picture, so one below the top is decoded. The
+/// top sub-layer comes from the hvcC record's `numTemporalLayers` or from an
+/// SPS (`sps_max_sub_layers_minus1`) in the extradata or the packet; with
+/// neither, nothing is skipped. Such a picture is not `prevTid0Pic` either
+/// (H.265 8.3.1), so later picture order counts do not depend on it.
+fn hevc_non_reference(params: &CodecParameters, data: &[u8]) -> bool {
+    let mut top = hevc_top_sub_layer(&params.extradata);
+    let mut temporal_id = None;
+    for nal in nals(data, hevc_framing(&params.extradata)) {
+        if nal.len() < 2 {
+            continue;
+        }
+        match (nal[0] >> 1) & 0x3F {
+            // An SPS ahead of the slices.
+            33 if top.is_none() && nal.len() > 2 => top = Some((nal[2] >> 1) & 7),
+            kind @ 0..=14 if kind % 2 == 0 => {
+                let Some(id) = (nal[1] & 7).checked_sub(1) else { return false };
+                if temporal_id.is_some_and(|t| t != id) {
+                    return false;
+                }
+                temporal_id = Some(id);
+            }
+            // Any other slice: a reference picture or an IRAP picture.
+            0..=31 => return false,
+            _ => {}
+        }
+    }
+    temporal_id.is_some() && temporal_id == top
+}
+
+/// The highest `TemporalId` of an HEVC stream, from its extradata: an hvcC
+/// record's `numTemporalLayers` when it is known (not 0), else
+/// `sps_max_sub_layers_minus1` of an SPS in the record's arrays or in Annex
+/// B extradata.
+fn hevc_top_sub_layer(extradata: &[u8]) -> Option<u8> {
+    let sps_top = |nal: &[u8]| (nal.len() > 2 && (nal[0] >> 1) & 0x3F == 33).then(|| (nal[2] >> 1) & 7);
+    match hevc_framing(extradata) {
+        Framing::AnnexB => nals(extradata, Framing::AnnexB).into_iter().find_map(sps_top),
+        Framing::Length(_) => {
+            let layers = (extradata[21] >> 3) & 7;
+            if layers > 0 {
+                return Some(layers - 1);
+            }
+            // configurationVersion .. lengthSizeMinusOne, then numOfArrays
+            // arrays of (type byte, u16 count, count u16-length NAL units).
+            let mut at = 23;
+            for _ in 0..*extradata.get(22)? {
+                let count = u16::from_be_bytes([*extradata.get(at + 1)?, *extradata.get(at + 2)?]);
+                at += 3;
+                for _ in 0..count {
+                    let len = usize::from(u16::from_be_bytes([*extradata.get(at)?, *extradata.get(at + 1)?]));
+                    let nal = extradata.get(at + 2..at + 2 + len)?;
+                    if let Some(top) = sps_top(nal) {
+                        return Some(top);
+                    }
+                    at += 2 + len;
+                }
+            }
+            None
+        }
+    }
+}
+
+/// AV1: the temporal unit has a frame header, and every frame header in it
+/// is a non-key, non-switch frame with `refresh_frame_flags` 0 that is not
+/// a `show_existing_frame`. Such a frame writes no reference slot, and AV1
+/// keeps every state a later frame loads (CDFs, segmentation, loop filter
+/// deltas, film grain, global motion) in the slots (H.264's and HEVC's
+/// rule, as FFmpeg's libdav1d skip filter applies it). VP9 is not
+/// skipped: a frame there can save probability contexts without refreshing a
+/// reference. The sequence header comes from the packet or the av1C record.
+fn av1_non_reference(params: &CodecParameters, data: &[u8]) -> bool {
+    let mut seq: Option<SequenceHeader> = None;
+    let mut frames = false;
+    for unit in obu_units(data) {
+        match unit.kind {
+            1 => seq = parse_sequence_header(unit.payload).ok(),
+            // OBU_FRAME_HEADER, OBU_FRAME
+            3 | 6 => {
+                if seq.is_none() {
+                    seq = av1_record(&params.extradata)
+                        .and_then(|record| obu_units(&record[4..]).find(|u| u.kind == 1))
+                        .and_then(|u| parse_sequence_header(u.payload).ok());
+                }
+                let Some(seq) = seq.as_ref() else { return false };
+                // obu_extension_header: temporal_id f(3), spatial_id f(2)
+                let (temporal, spatial) = match unit.bytes {
+                    [header, ext, ..] if header & 4 != 0 => (ext >> 5, (ext >> 3) & 3),
+                    _ => (0, 0),
+                };
+                if av1_refresh_frame_flags(unit.payload, seq, temporal, spatial) != Some(0) {
+                    return false;
+                }
+                frames = true;
+            }
+            _ => {}
+        }
+    }
+    frames
+}
+
+/// `refresh_frame_flags` of an AV1 `uncompressed_header()` (AV1 5.9.2) of
+/// an inter or intra-only frame, read up to that field. None for a key
+/// frame, a switch frame, a `show_existing_frame`, a reduced still-picture
+/// header, and a header that ends early.
+fn av1_refresh_frame_flags(header: &[u8], seq: &SequenceHeader, temporal: u8, spatial: u8) -> Option<u32> {
+    if seq.reduced_still_picture_header {
+        return None;
+    }
+    let mut b = Bits { data: header, at: 0 };
+    if b.read(1)? == 1 {
+        return None; // show_existing_frame
+    }
+    // KEY_FRAME 0, INTER_FRAME 1, INTRA_ONLY_FRAME 2, SWITCH_FRAME 3
+    let frame_type = b.read(2)?;
+    if frame_type == 0 || frame_type == 3 {
+        return None;
+    }
+    let show_frame = b.read(1)? == 1;
+    let model = seq.decoder_model_info.as_ref().filter(|_| seq.decoder_model_info_present_flag);
+    let equal_interval = seq.timing_info.as_ref().is_some_and(|t| t.equal_picture_interval);
+    if let Some(model) = model.filter(|_| show_frame && !equal_interval) {
+        b.read(u32::from(model.frame_presentation_time_length_minus_1) + 1)?;
+    }
+    if !show_frame {
+        b.read(1)?; // showable_frame
+    }
+    let error_resilient = b.read(1)? == 1;
+    b.read(1)?; // disable_cdf_update
+    let screen_content_tools = match seq.seq_force_screen_content_tools {
+        SELECT_SCREEN_CONTENT_TOOLS => b.read(1)?,
+        forced => u32::from(forced),
+    };
+    if screen_content_tools != 0 && seq.seq_force_integer_mv == SELECT_INTEGER_MV {
+        b.read(1)?; // force_integer_mv
+    }
+    if seq.frame_id_numbers_present_flag {
+        let id_len = u32::from(seq.additional_frame_id_length_minus_1) + u32::from(seq.delta_frame_id_length_minus_2) + 3;
+        if id_len > 16 {
+            return None;
+        }
+        b.read(id_len)?; // current_frame_id
+    }
+    b.read(1)?; // frame_size_override_flag
+    b.read(u32::from(seq.order_hint_bits))?;
+    if frame_type != 2 && !error_resilient {
+        b.read(3)?; // primary_ref_frame
+    }
+    if let Some(model) = model
+        && b.read(1)? == 1
+    {
+        // buffer_removal_time_present_flag
+        for op in seq.operating_points.iter().filter(|op| op.decoder_model_present_for_this_op) {
+            let idc = u32::from(op.operating_point_idc);
+            let in_temporal = (idc >> temporal) & 1 == 1;
+            let in_spatial = (idc >> (u32::from(spatial) + 8)) & 1 == 1;
+            if idc == 0 || (in_temporal && in_spatial) {
+                b.read(u32::from(model.buffer_removal_time_length_minus_1) + 1)?;
+            }
+        }
+    }
+    b.read(8)
+}
+
+/// Reads bits most significant first.
+struct Bits<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl Bits<'_> {
+    /// The next `n` bits, `n` at most 32. None past the end.
+    fn read(&mut self, n: u32) -> Option<u32> {
+        let mut value = 0u32;
+        for _ in 0..n {
+            let byte = *self.data.get(self.at / 8)?;
+            value = (value << 1) | u32::from((byte >> (7 - self.at % 8)) & 1);
+            self.at += 1;
+        }
+        Some(value)
+    }
 }
 
 /// Follows an H.264 stream in decoding order from a recovery point
@@ -435,5 +634,195 @@ mod tests {
         let mut recovery = Recovery::new();
         assert!(!recovery.recovered(&p, &length_prefixed(&[recovery_9, p_ref])));
         assert!(recovery.recovered(&p, &length_prefixed(&[AUD, IDR])));
+    }
+
+    /// An hvcC record with `numTemporalLayers` `layers` and no arrays.
+    fn hvcc(layers: u8) -> Vec<u8> {
+        let mut e = vec![1u8; 23];
+        e[21] = (layers << 3) | 3;
+        e[22] = 0;
+        e
+    }
+
+    /// A sub-layer non-reference slice is skipped only in the top temporal
+    /// sub-layer: a picture of a higher sub-layer may predict from it.
+    #[test]
+    fn hevc_non_reference_pictures_are_top_sub_layer_n_slices() {
+        let trail_n = |tid: u8| vec![0, tid + 1, 0xD0]; // TRAIL_N
+        let trail_r: &[u8] = &[1 << 1, 1, 0xD0];
+        let cra: &[u8] = &[21 << 1, 1, 0xAF];
+        let p = params("hevc", &hvcc(1));
+        assert!(non_reference(&p, &length_prefixed(&[&trail_n(0)])));
+        assert!(non_reference(&p, &length_prefixed(&[&[8 << 1, 1, 0xD0]]))); // RASL_N
+        assert!(!non_reference(&p, &length_prefixed(&[trail_r])));
+        assert!(!non_reference(&p, &length_prefixed(&[&trail_n(0), trail_r])));
+        assert!(!non_reference(&p, &length_prefixed(&[cra])));
+        let two_layers = params("hevc", &hvcc(2));
+        assert!(!non_reference(&two_layers, &length_prefixed(&[&trail_n(0)])));
+        assert!(non_reference(&two_layers, &length_prefixed(&[&trail_n(1)])));
+        // Top sub-layer unknown: nothing is skipped.
+        assert!(!non_reference(&params("hevc", &hvcc(0)), &length_prefixed(&[&trail_n(0)])));
+        assert!(!non_reference(&params("hevc", &[]), &annex_b(&[&trail_n(0)])));
+        // An SPS (sps_max_sub_layers_minus1 0) in the packet or the extradata tells it.
+        let sps: &[u8] = &[33 << 1, 1, 0x01];
+        assert!(non_reference(&params("hevc", &[]), &annex_b(&[sps, &trail_n(0)])));
+        assert!(non_reference(&params("hevc", &annex_b(&[sps])), &annex_b(&[&trail_n(0)])));
+        // In the hvcC arrays: one array of one SPS.
+        let mut arrays = hvcc(0);
+        arrays[22] = 1;
+        arrays.extend_from_slice(&[0x80 | 33, 0, 1, 0, 3]);
+        arrays.extend_from_slice(sps);
+        assert!(non_reference(&params("hevc", &arrays), &length_prefixed(&[&trail_n(0)])));
+    }
+
+    /// Writes bits most significant first.
+    #[derive(Default)]
+    struct BitWriter {
+        bytes: Vec<u8>,
+        bits: usize,
+    }
+
+    impl BitWriter {
+        fn put(&mut self, n: u32, value: u32) -> &mut Self {
+            for i in (0..n).rev() {
+                if self.bits.is_multiple_of(8) {
+                    self.bytes.push(0);
+                }
+                *self.bytes.last_mut().unwrap() |= (((value >> i) & 1) as u8) << (7 - self.bits % 8);
+                self.bits += 1;
+            }
+            self
+        }
+    }
+
+    fn obu(kind: u8, payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() < 128);
+        let mut out = vec![(kind << 3) | 2, payload.len() as u8];
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// A 320x240 profile-0 sequence header: 7 order-hint bits, screen
+    /// content tools and integer MV chosen per frame, no frame ids, no
+    /// decoder model.
+    fn av1_sequence_header() -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.put(3, 0).put(1, 0).put(1, 0).put(1, 0).put(1, 0); // profile, still, reduced, timing, display delay
+        w.put(5, 0).put(12, 0).put(5, 0); // one operating point, idc 0, level 0
+        w.put(4, 8).put(4, 8).put(9, 319).put(9, 239); // frame size bits and maxima
+        w.put(1, 0); // frame_id_numbers_present_flag
+        w.put(7, 0); // 128x128 SB, filter intra, intra edge, interintra, masked, warped, dual filter
+        w.put(1, 1).put(1, 0).put(1, 0); // enable_order_hint, jnt_comp, ref_frame_mvs
+        w.put(1, 1).put(1, 1).put(3, 6); // choose screen content tools, choose integer mv, order hint bits 7
+        w.put(3, 0); // superres, cdef, restoration
+        w.put(1, 0).put(1, 0).put(1, 0).put(1, 0).put(2, 0).put(1, 0); // color config
+        w.put(1, 0).put(1, 1); // film grain, trailing bit
+        let seq = parse_sequence_header(&w.bytes).unwrap();
+        assert_eq!((seq.order_hint_bits, seq.seq_force_screen_content_tools, seq.seq_force_integer_mv), (7, 2, 2));
+        obu(1, &w.bytes)
+    }
+
+    /// An OBU_FRAME whose header has `frame_type`, shows itself, picks
+    /// screen content tools (so `force_integer_mv` is read),
+    /// `primary_ref_frame` 7 and `refresh_frame_flags` `refresh`, then
+    /// set bits: a misread by one bit either way reads a set bit.
+    fn av1_frame(frame_type: u32, refresh: u32) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.put(1, 0).put(2, frame_type).put(1, 1); // show_existing_frame, frame_type, show_frame
+        w.put(1, 0).put(1, 0).put(1, 1).put(1, 0); // error resilient, cdf update, screen content, integer mv
+        w.put(1, 0).put(7, 5).put(3, 7).put(8, refresh); // size override, order hint, primary ref, refresh
+        w.put(16, 0xFFFF);
+        obu(6, &w.bytes)
+    }
+
+    #[test]
+    fn av1_non_reference_frames_refresh_no_slot() {
+        let record: Vec<u8> = [0x81, 0x00, 0x0C, 0x00].into_iter().chain(av1_sequence_header()).collect();
+        let p = params("av1", &record);
+        let td = obu(2, &[]);
+        let unit = |frames: &[Vec<u8>]| -> Vec<u8> { td.iter().chain(frames.iter().flatten()).copied().collect() };
+        assert!(non_reference(&p, &unit(&[av1_frame(1, 0)])));
+        assert!(!non_reference(&p, &unit(&[av1_frame(1, 0x01)])));
+        assert!(!non_reference(&p, &unit(&[av1_frame(1, 0x80)])));
+        // INTRA_ONLY: no primary_ref_frame, so the refresh field moves up.
+        assert!(!non_reference(&p, &unit(&[av1_frame(2, 0)])));
+        assert!(!non_reference(&p, &unit(&[av1_frame(0, 0)]))); // key frame
+        assert!(!non_reference(&p, &unit(&[obu(3, &[0x80])]))); // show_existing_frame
+        assert!(!non_reference(&p, &unit(&[av1_frame(1, 0), av1_frame(1, 0x04)])));
+        assert!(!non_reference(&p, &td)); // no frame at all
+        // The sequence header from the packet when the extradata has none.
+        let bare = params("av1", &[]);
+        assert!(!non_reference(&bare, &unit(&[av1_frame(1, 0)])));
+        assert!(non_reference(&bare, &unit(&[av1_sequence_header(), av1_frame(1, 0)])));
+    }
+
+    /// Real encodes: decoding a stream without the packets
+    /// [`non_reference`] picks gives every other picture bit-exact, and the
+    /// encoder's hierarchical GOP has such packets to skip.
+    #[test]
+    fn skipping_non_reference_packets_leaves_every_other_picture_bit_exact() {
+        use oxideav_core::{Error, Frame, MediaType};
+        let encodes: [(&str, &[&str]); 3] = [
+            ("hevc.mkv", &["-c:v", "libx265", "-preset", "medium", "-x265-params", "log-level=error:bframes=4:b-pyramid=1"]),
+            ("hevc.ts", &["-c:v", "libx265", "-preset", "medium", "-x265-params", "log-level=error:bframes=4:b-pyramid=1"]),
+            ("av1.mkv", &["-c:v", "libsvtav1", "-preset", "10", "-svtav1-params", "hierarchical-levels=3"]),
+        ];
+        for (name, codec) in encodes {
+            let path = std::env::temp_dir().join(format!("peartube_nonref_skip_{}_{name}", std::process::id()));
+            let status = std::process::Command::new(refcheck::system_ffmpeg())
+                .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=4",
+                    "-pix_fmt", "yuv420p"])
+                .args(codec)
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "encode {name}");
+            let ctx = codecs::context();
+            let format = refcheck::probe_container(&ctx, &path).unwrap();
+            let decode = |skip: bool| {
+                let file = Box::new(std::fs::File::open(&path).unwrap());
+                let mut demux = ctx.containers.open_demuxer(&format, file, &ctx.codecs).unwrap();
+                let stream = demux.streams().iter().find(|s| s.params.media_type == MediaType::Video).unwrap().clone();
+                let mut decoder = ctx.codecs.first_decoder(&stream.params).unwrap();
+                let (mut pictures, mut skipped) = (Vec::new(), 0);
+                let drain = |decoder: &mut dyn oxideav_core::Decoder, pictures: &mut Vec<(Option<i64>, String)>| loop {
+                    match decoder.receive_frame() {
+                        Ok(Frame::Video(f)) => pictures.push((f.pts, refcheck::md5_hex(&refcheck::pack(&f, &[(320, 240), (160, 120), (160, 120)])))),
+                        Ok(_) => {}
+                        Err(Error::NeedMore | Error::Eof) => break,
+                        Err(e) => panic!("{name}: receive: {e}"),
+                    }
+                };
+                loop {
+                    match demux.next_packet() {
+                        Ok(packet) if packet.stream_index == stream.index => {
+                            if skip && non_reference(&stream.params, &packet.data) {
+                                skipped += 1;
+                                continue;
+                            }
+                            decoder.send_packet(&packet).unwrap();
+                            drain(decoder.as_mut(), &mut pictures);
+                        }
+                        Ok(_) => {}
+                        Err(Error::Eof) => break,
+                        Err(e) => panic!("{name}: demux: {e}"),
+                    }
+                }
+                decoder.flush().unwrap();
+                drain(decoder.as_mut(), &mut pictures);
+                (pictures, skipped)
+            };
+            let (all, none_skipped) = decode(false);
+            let (kept, skipped) = decode(true);
+            assert_eq!((all.len(), none_skipped), (100, 0), "{name}: complete decode");
+            assert!(skipped >= 20, "{name}: {skipped} non-reference packets of 100");
+            assert_eq!(kept.len() + skipped, all.len(), "{name}: one picture per kept packet");
+            let reference: std::collections::HashMap<_, _> = all.into_iter().collect();
+            for (pts, md5) in &kept {
+                assert_eq!(reference.get(pts), Some(md5), "{name}: picture at pts {pts:?}");
+            }
+            eprintln!("{name}: skipped {skipped}/100 packets, {} pictures bit-exact", kept.len());
+            std::fs::remove_file(&path).expect("remove the encoded fixture");
+        }
     }
 }
