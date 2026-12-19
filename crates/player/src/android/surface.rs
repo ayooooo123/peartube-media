@@ -1598,12 +1598,8 @@ pub(crate) fn write_yv12_locked_guard(
     let black_y = if full_range { 0u8 } else { 16u8 };
     if !exact_geom {
         if (buf_h & 1) == 0 && y_stride >= buf_w {
-            for out in &mut dst[..y_bytes] {
-                out.write(black_y);
-            }
-            for out in &mut dst[y_bytes..total_bytes] {
-                out.write(128);
-            }
+            crate::pixpack::fill(&mut dst[..y_bytes], black_y);
+            crate::pixpack::fill(&mut dst[y_bytes..total_bytes], 128);
         }
         return false;
     }
@@ -1613,12 +1609,8 @@ pub(crate) fn write_yv12_locked_guard(
     for row in 0..h_usz {
         let s = row * y_src_stride;
         let d = row * y_stride;
-        for (out, &b) in dst[d..d + w_usz].iter_mut().zip(&y_src[s..s + w_usz]) {
-            out.write(b);
-        }
-        for out in &mut dst[d + w_usz..d + y_stride] {
-            out.write(black_y);
-        }
+        crate::pixpack::copy(&y_src[s..s + w_usz], &mut dst[d..d + w_usz]);
+        crate::pixpack::fill(&mut dst[d + w_usz..d + y_stride], black_y);
     }
     let v_base = y_bytes;
     let u_base = y_bytes + c_bytes;
@@ -1626,12 +1618,8 @@ pub(crate) fn write_yv12_locked_guard(
         for row in 0..ch {
             let s = row * c_src_stride;
             let d = base + row * c_stride;
-            for (out, &b) in dst[d..d + cw].iter_mut().zip(&c_src[s..s + cw]) {
-                out.write(b);
-            }
-            for out in &mut dst[d + cw..d + c_stride] {
-                out.write(128);
-            }
+            crate::pixpack::copy(&c_src[s..s + cw], &mut dst[d..d + cw]);
+            crate::pixpack::fill(&mut dst[d + cw..d + c_stride], 128);
         }
     }
     true
@@ -1717,10 +1705,8 @@ pub(crate) fn write_p010_locked_guard(
     let dst = unsafe {
         std::slice::from_raw_parts_mut(bits.cast::<std::mem::MaybeUninit<u8>>(), total_bytes)
     };
+    // MSB-align, keeping the top 10 bits.
     let shift = 16u32.saturating_sub(src_bits.clamp(10, 16));
-    let map_u16 = |b0: u8, b1: u8| -> [u8; 2] {
-        ((u16::from_le_bytes([b0, b1]) << shift) & 0xFFC0).to_le_bytes()
-    };
     let (y_src, ys) = y_plane;
     for r in 0..buf_h {
         let s = r * ys;
@@ -1728,11 +1714,7 @@ pub(crate) fn write_p010_locked_guard(
         if s + buf_w * 2 > y_src.len() {
             return false;
         }
-        for x in 0..buf_w {
-            let px = map_u16(y_src[s + x * 2], y_src[s + x * 2 + 1]);
-            dst[d + x * 2].write(px[0]);
-            dst[d + x * 2 + 1].write(px[1]);
-        }
+        crate::pixpack::shift_u16(&y_src[s..s + buf_w * 2], &mut dst[d..d + buf_w * 2], shift, 0xFFC0);
     }
     let (u_src, us) = u_plane;
     let (v_src, vs) = v_plane;
@@ -1745,14 +1727,13 @@ pub(crate) fn write_p010_locked_guard(
         if su + cw * 2 > u_src.len() || sv + cw * 2 > v_src.len() {
             return false;
         }
-        for x in 0..cw {
-            let cb = map_u16(u_src[su + x * 2], u_src[su + x * 2 + 1]);
-            let cr = map_u16(v_src[sv + x * 2], v_src[sv + x * 2 + 1]);
-            dst[d + x * 4].write(cb[0]);
-            dst[d + x * 4 + 1].write(cb[1]);
-            dst[d + x * 4 + 2].write(cr[0]);
-            dst[d + x * 4 + 3].write(cr[1]);
-        }
+        crate::pixpack::interleave_shift_u16(
+            &u_src[su..su + cw * 2],
+            &v_src[sv..sv + cw * 2],
+            &mut dst[d..d + cw * 4],
+            shift,
+            0xFFC0,
+        );
     }
     true
 }

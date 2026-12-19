@@ -4960,13 +4960,11 @@ pub(crate) fn pack_yuv420p_to_nv12(
         {
             continue;
         }
-        let u_row = &u_src[u_start..u_start + chroma_w];
-        let v_row = &v_src[v_start..v_start + chroma_w];
-        let uv_row = &mut uv_dst[uv_start..uv_start + chroma_w * 2];
-        for c in 0..chroma_w {
-            uv_row[c * 2] = u_row[c];
-            uv_row[c * 2 + 1] = v_row[c];
-        }
+        crate::pixpack::interleave_u8(
+            &u_src[u_start..u_start + chroma_w],
+            &v_src[v_start..v_start + chroma_w],
+            &mut uv_dst[uv_start..uv_start + chroma_w * 2],
+        );
     }
 }
 
@@ -5375,13 +5373,12 @@ pub(crate) fn pack_yuv420p10le_to_p010(
         if src_start + width * 2 > y_src.len() || dst_start + width * 2 > y_dst.len() {
             continue;
         }
-        let src_row = &y_src[src_start..src_start + width * 2];
-        let dst_row = &mut y_dst[dst_start..dst_start + width * 2];
-        for c in 0..width {
-            let sample = u16::from_le_bytes([src_row[c * 2], src_row[c * 2 + 1]]);
-            let shifted = sample << 6;
-            dst_row[c * 2..c * 2 + 2].copy_from_slice(&shifted.to_ne_bytes());
-        }
+        crate::pixpack::shift_u16(
+            &y_src[src_start..src_start + width * 2],
+            &mut y_dst[dst_start..dst_start + width * 2],
+            6,
+            0xFFFF,
+        );
     }
 
     let chroma_h = height.div_ceil(2);
@@ -5396,17 +5393,13 @@ pub(crate) fn pack_yuv420p10le_to_p010(
         {
             continue;
         }
-        let u_row = &u_src[u_start..u_start + chroma_w * 2];
-        let v_row = &v_src[v_start..v_start + chroma_w * 2];
-        let uv_row = &mut uv_dst[uv_start..uv_start + chroma_w * 4];
-        for c in 0..chroma_w {
-            let u_sample = u16::from_le_bytes([u_row[c * 2], u_row[c * 2 + 1]]);
-            let v_sample = u16::from_le_bytes([v_row[c * 2], v_row[c * 2 + 1]]);
-            let u_shifted = u_sample << 6;
-            let v_shifted = v_sample << 6;
-            uv_row[c * 4..c * 4 + 2].copy_from_slice(&u_shifted.to_ne_bytes());
-            uv_row[c * 4 + 2..c * 4 + 4].copy_from_slice(&v_shifted.to_ne_bytes());
-        }
+        crate::pixpack::interleave_shift_u16(
+            &u_src[u_start..u_start + chroma_w * 2],
+            &v_src[v_start..v_start + chroma_w * 2],
+            &mut uv_dst[uv_start..uv_start + chroma_w * 4],
+            6,
+            0xFFFF,
+        );
     }
 }
 
@@ -5639,55 +5632,48 @@ unsafe fn try_pack_direct_planar_into_pixel_buffer(
                 }
             }
             for r in 0..ch {
-                let su = r * up.stride;
-                let sv = r * vp.stride;
+                let u = up.data.get(r * up.stride..).unwrap_or_default();
+                let v = vp.data.get(r * vp.stride..).unwrap_or_default();
                 let d = r * uv_stride;
-                let pairs = cw.min(up.stride).min(vp.stride).min(uv_stride / 2);
-                for x in 0..pairs {
-                    if su + x < up.data.len() && sv + x < vp.data.len() {
-                        uv_dst[d + x * 2] = up.data[su + x];
-                        uv_dst[d + x * 2 + 1] = vp.data[sv + x];
-                    }
-                }
+                let pairs = cw
+                    .min(up.stride)
+                    .min(vp.stride)
+                    .min(uv_stride / 2)
+                    .min(u.len())
+                    .min(v.len());
+                crate::pixpack::interleave_u8(u, v, &mut uv_dst[d..d + pairs * 2]);
             }
-        } else if dst_bits == 16 {
-            // CoreVideo `ptv0` / `ptf0` preserves all 12/16 active bits in MSB-aligned `u16` without truncation.
-            let map_16 = |raw: u16| -> u16 { if src_bits == 12 { raw << 4 } else { raw } };
+        } else if dst_bits == 16 || src_bits == 10 {
+            // CoreVideo `ptv0` / `ptf0` preserves all 12/16 active bits in MSB-aligned `u16` without
+            // truncation; `x420` / `x422` / `x444` place 10 active bits in bits 15..6.
+            let shift = match (dst_bits, src_bits) {
+                (16, 12) => 4,
+                (16, _) => 0,
+                _ => 6,
+            };
             for r in 0..y_h {
-                let s = r * yp.stride;
+                let src = yp.data.get(r * yp.stride..).unwrap_or_default();
                 let d = r * y_stride;
-                let cols = width.min(yp.stride / 2).min(y_stride / 2);
-                for x in 0..cols {
-                    let so = s + x * 2;
-                    if so + 2 <= yp.data.len() {
-                        let v = map_16(u16::from_le_bytes([yp.data[so], yp.data[so + 1]]));
-                        y_dst[d + x * 2..d + x * 2 + 2].copy_from_slice(&v.to_le_bytes());
-                    }
-                }
+                let cols = width.min(yp.stride / 2).min(y_stride / 2).min(src.len() / 2);
+                crate::pixpack::shift_u16(src, &mut y_dst[d..d + cols * 2], shift, 0xFFFF);
             }
             for r in 0..ch {
-                let su = r * up.stride;
-                let sv = r * vp.stride;
+                let u = up.data.get(r * up.stride..).unwrap_or_default();
+                let v = vp.data.get(r * vp.stride..).unwrap_or_default();
                 let d = r * uv_stride;
-                let cols = cw.min(up.stride / 2).min(vp.stride / 2).min(uv_stride / 4);
-                for x in 0..cols {
-                    let uo = su + x * 2;
-                    let vo = sv + x * 2;
-                    if uo + 2 <= up.data.len() && vo + 2 <= vp.data.len() {
-                        let u = map_16(u16::from_le_bytes([up.data[uo], up.data[uo + 1]]));
-                        let v = map_16(u16::from_le_bytes([vp.data[vo], vp.data[vo + 1]]));
-                        uv_dst[d + x * 4..d + x * 4 + 2].copy_from_slice(&u.to_le_bytes());
-                        uv_dst[d + x * 4 + 2..d + x * 4 + 4].copy_from_slice(&v.to_le_bytes());
-                    }
-                }
+                let cols = cw
+                    .min(up.stride / 2)
+                    .min(vp.stride / 2)
+                    .min(uv_stride / 4)
+                    .min(u.len() / 2)
+                    .min(v.len() / 2);
+                crate::pixpack::interleave_shift_u16(u, v, &mut uv_dst[d..d + cols * 4], shift, 0xFFFF);
             }
         } else {
-            // CoreVideo `x420` / `x422` / `x444` places 10 active bits in bits 15..6 (`<< 6` from 10-bit).
-            // When narrowing 12-bit FEL or 16-bit sources onto a 10-bit pool, apply deterministic
+            // Narrowing 12-bit FEL or 16-bit sources onto a 10-bit pool: apply deterministic
             // spatial TPDF dithering over the discarded 6 LSBs (`[0..63]`) so PQ gradients never band.
             let map_u16 = |raw: u16, x: usize, r: usize| -> u16 {
                 match src_bits {
-                    10 => raw << 6,
                     12 => {
                         let msb16 = raw << 4;
                         let h = ((x as u32).wrapping_mul(0x9E37_79B9) ^ (r as u32).wrapping_mul(0x85EB_CA6B)).rotate_right(11);
