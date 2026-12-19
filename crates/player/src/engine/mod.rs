@@ -31,7 +31,9 @@ use crate::backend::{
 };
 use crate::clock::MasterClock;
 use crate::headless::find_headless;
-use crate::source::{open_source, open_source_with, ByteSource, FirstByteTimeouts, ReadAheadSource, SourceMonitor};
+use crate::source::{
+    open_source, open_source_for_player, ByteSource, FirstByteTimeouts, ReadAheadSource, SourceMonitor,
+};
 use crate::subs::{run_subtitle_loop, SubtitlePipeline};
 
 mod transport;
@@ -1049,8 +1051,10 @@ fn run_player_pipeline(
                 };
 
                 let vobsub = crate::source::vobsub_stream_url(&effective_url);
-                let source = match open_source_with(
-                    vobsub.as_deref().unwrap_or(&effective_url), options.first_byte_timeouts,
+                let source = match open_source_for_player(
+                    vobsub.as_deref().unwrap_or(&effective_url),
+                    options.first_byte_timeouts,
+                    Some(&shared.stopped),
                 ) {
                     Ok(s) => s,
                     Err(e) => {
