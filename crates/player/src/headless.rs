@@ -98,6 +98,9 @@ struct HeadlessInner {
     /// rate.
     audio_speed: f64,
     passthrough_capture: bool,
+    /// Frames hashed after each video start or flush; later ones record an
+    /// empty `frame_md5`. `None` hashes every frame.
+    md5_limit: Option<usize>,
     video: Vec<VideoCapture>,
     audio: Vec<AudioCapture>,
     subtitles: Vec<SubtitleCapture>,
@@ -312,6 +315,7 @@ impl Headless {
                 realtime: true,
                 audio_speed: 1.0,
                 passthrough_capture: false,
+                md5_limit: None,
                 video: Vec::new(),
                 audio: Vec::new(),
                 subtitles: Vec::new(),
@@ -373,6 +377,22 @@ impl Headless {
     /// audio sink when `PlayerOptions.audio_mode == AudioOutputMode::Passthrough`.
     pub fn set_passthrough_capture(&self, enabled: bool) {
         self.inner.lock().passthrough_capture = enabled;
+    }
+
+    /// Hashes only the first `limit` frames after each video start or flush
+    /// (`None`: every frame), so a throughput measurement does not time MD5.
+    pub fn set_frame_md5_limit(&self, limit: Option<usize>) {
+        self.inner.lock().md5_limit = limit;
+    }
+
+    /// The first video capture's frames shown, flushes, and frames shown
+    /// before the last flush, without copying the capture: cheap enough to
+    /// poll while the playback runs.
+    pub fn video_progress(&self) -> (usize, usize, usize) {
+        let inner = self.inner.lock();
+        inner.video.first().map_or((0, 0, 0), |v| {
+            (v.pts.len(), v.flushes.len(), v.flushes.last().copied().unwrap_or(0))
+        })
     }
 
     pub fn capture(&self) -> Capture {
@@ -808,11 +828,16 @@ impl VideoSink for HeadlessVideoSink {
         let Some(mut inner) = self.inner.try_video(&current.control) else {
             return Err(SinkError::WouldBlock.into());
         };
+        let md5_limit = inner.md5_limit;
         let vc = inner.video.iter_mut().find(|v| v.stream == self.stream_index)
             .ok_or_else(|| SinkError::Fatal("video capture not configured".into()))?;
         let shown_at = current_monotonic_ns();
-        let packed = pack_frame(frame, self.pixel_format, self.width, self.height);
-        vc.frame_md5.push(format!("{:x}", md5::compute(&packed)));
+        let since_flush = vc.frame_md5.len() - vc.flushes.last().copied().unwrap_or(0);
+        vc.frame_md5.push(if md5_limit.is_none_or(|limit| since_flush < limit) {
+            format!("{:x}", md5::compute(&pack_frame(frame, self.pixel_format, self.width, self.height)))
+        } else {
+            String::new()
+        });
         vc.pts.push(pts);
         vc.shown_at.push(shown_at);
         drop(inner);
