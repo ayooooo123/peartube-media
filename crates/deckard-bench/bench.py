@@ -240,8 +240,12 @@ def check(entry, n):
         for i, run in enumerate(runs[side]):
             if "error" in run or run.get("exit") != 0:
                 return f"ERR ({side} #{i}: {run.get('error', 'process failed')})"
-            if decode and run.get("frames") != case["arg"]:
+            if decode and (run.get("frames") != case["arg"] or run.get("decoded") != case["arg"]):
                 return f"VOID ({side} #{i}: incomplete decode)"
+            for field in (("ms", "fps", "cpu_ms", "peak_rss_kb", "peak_pss_kb") if decode else ("ms", "decoded")):
+                value = run.get(field)
+                if not isinstance(value, (float, int)) or not math.isfinite(value) or value <= 0:
+                    return f"ERR ({side} #{i}: invalid {field})"
             expected = 16 if decode else 1
             hashes = run.get("md5", "").split(",")
             if len(hashes) != expected or not all(re.fullmatch("[0-9a-f]{32}", h) for h in hashes):
@@ -261,12 +265,17 @@ def report(work):
     meta = db["meta"]
     files = meta["files"]
     rows = []
+    native = meta.get("backend") == "stock libavcodec"
+    decode_total = decode_valid = decode_matches = 0
 
     def add(metric, label, codec, unit, lower_better, pt, dk, st, bad, note=""):
-        adv = None if not pt or not dk else (dk / pt if lower_better else pt / dk)
+        adv = None if bad or not pt or not dk else (dk / pt if lower_better else pt / dk)
         v = bad or verdict(adv)
+        hint = lever(metric, codec)
+        if native and metric in ("decode", "CPU-s / min"):
+            hint = "compare with stock to separate the cost of the player from the cost of the codec"
         rows.append({"metric": metric, "case": label, "unit": unit, "pt": pt, "dk": dk, "st": st, "adv": adv,
-                     "verdict": v, "lever": "" if "PASS" in v else lever(metric, codec), "note": note})
+                     "verdict": v, "lever": "" if bad or v == "**PASS**" else hint, "note": note})
 
     for cid, entry in sorted(db["runs"].items()):
         case, runs = entry["case"], entry["runs"]
@@ -284,14 +293,20 @@ def report(work):
                     med(runs["pt"], "decoded"), med(runs["deckard"], "decoded"), med(runs["stock"], "decoded"), bad)
         else:
             label = f"{case['file']} ({m['width']}x{m['height']} {m['depth']}-bit, {case['arg']} frames)"
-            add("decode", label, codec, "fps", False,
-                med(runs["pt"], "fps"), med(runs["deckard"], "fps"), med(runs["stock"], "fps"), bad)
+            fps = {s: med(runs[s], "fps") for s in SIDES}
+            add("decode", label, codec, "fps", False, fps["pt"], fps["deckard"], fps["stock"], bad)
 
             def cpu_per_min(side):
                 c, f = med(runs[side], "cpu_ms"), med(runs[side], "frames")
                 return c / 1e3 / (f / m["fps"]) * 60 if c and f else None
 
-            add("CPU-s / min", label, codec, "s", True, cpu_per_min("pt"), cpu_per_min("deckard"), cpu_per_min("stock"), bad)
+            cpu = {s: cpu_per_min(s) for s in SIDES}
+            add("CPU-s / min", label, codec, "s", True, cpu["pt"], cpu["deckard"], cpu["stock"], bad)
+            decode_total += 1
+            if not bad:
+                decode_valid += 1
+                if fps["pt"] >= fps["deckard"] and cpu["pt"] <= cpu["deckard"]:
+                    decode_matches += 1
 
             def mib(side, k):
                 v = med(runs[side], k)
@@ -314,6 +329,9 @@ def report(work):
     if "warmup" in meta:
         out.append(f"PearTube: {meta['backend']}. Decode timing starts after {meta['warmup']} frames "
                    "(16 checked by MD5, then one unmeasured frame on each side).")
+    if decode_total:
+        out.append(f"CPU parity: {decode_matches}/{decode_total} cases met or beat Deckard on both fps and CPU time "
+                   f"({decode_valid} valid). PASS below requires 2× on the individual metric.")
     out.append(f"Load: start `{meta.get('uptime_start')}`; end `{meta.get('uptime_end')}`.")
     loads = [r["load1"] for e in db["runs"].values() for s in SIDES for r in e["runs"][s] if "load1" in r]
     if loads:
@@ -335,7 +353,7 @@ def report(work):
     for k, rs in families.items():
         advs = [r["adv"] for r in rs if r["adv"] and not r["verdict"].startswith(("VOID", "ERR"))]
         gm = math.exp(sum(math.log(a) for a in advs) / len(advs)) if advs else None
-        out.append(f"| {k} | {len(rs)} | {sum(1 for r in rs if 'PASS' in r['verdict'])} | {f'{gm:.2f}x' if gm else '–'} |")
+        out.append(f"| {k} | {len(rs)} | {sum(1 for r in rs if r['verdict'] == '**PASS**')} | {f'{gm:.2f}x' if gm else '–'} |")
     text = "\n".join(out) + "\n"
     open(os.path.join(work, "scoreboard.md"), "w").write(text)
     print(text)
