@@ -1,152 +1,147 @@
-# PearTube player vs Deckard (FFmpeg fork) — scoreboard
+# PearTube vs Deckard’s FFmpeg fork — CPU playback
 
-**Verdict: 0 of 109 rows pass the 2x bar. On every speed, CPU, memory and size row PearTube is behind Deckard, not 2x ahead.** Every speed row passed the correctness gate: frame MD5s and landed timestamps match Deckard's and stock FFmpeg's wherever PearTube produced a frame (1 frame per open/seek, 16 per decode run).
+**0 of 119 metrics reached 2×** (119 valid). Compare the unpaced headless player with a software decode loop, not the Windows app or a renderer. See `crates/deckard-bench/run.sh` for the pinned libraries, fixtures and build flags.
 
-## Setup
-- **Sides**, all built from source on one host with one decode-only configure (Deckard's shipping "Core" decoder/demuxer/parser set, Linux):
-  - Deckard: FFmpeg `deckard/9.1` @ `b4e16f13e` + dav1d 1.5.5 (`12da134`) with Deckard's dav1d patches.
-  - Stock: FFmpeg `release/9.1` @ `7b1464373` + stock dav1d 1.5.5.
-  - PearTube: `origin/main` @ `7f45efd` (this branch's base), release profile, headless backend, unpaced.
-- **Deckard Player itself** is a paid Windows-only app with no scripting, so its FFmpeg build stands in for it. `ffdrive.c` is a minimal player loop (open, `find_stream_info`, decode; seek = `av_seek_frame` backward + flush + `skip_frame=NONREF` before the target, as Deckard seeks). This is a lower bound on Deckard's cost, so it is conservative for PearTube on open, seek and memory.
-- **Host:** Intel Atom C3758 (8 cores, SSE4.2, **no AVX/AVX2**), 62 GB RAM, Debian. The FFmpeg/dav1d AVX2 paths are off here, so FFmpeg runs on its SSSE3/SSE4 asm. On an AVX2 machine, FFmpeg's side gets faster. [INFERENCE] The gaps below are likely smaller than on a desktop CPU.
-- **Runs:** n = 3 per side per case, side order rotated each repetition, medians. Load figures are in the table header. The bench itself is most of that load; the host was otherwise idle.
-- **Network rows:** `rtt_server.py` adds 80 ms before every response and shares one 5 MB/s link across all bodies (the same model as `crates/player/tests/open_seek_rtt.rs`). Both sides read the same server over plain HTTP.
-- **Fixtures:** 10 s cut from Jellyfin's 4K test masters (HEVC 8-bit SDR, HEVC HDR10), re-encoded at 1080p/4K × 8/10-bit with x264, x265 and SVT-AV1, keyint 240, no scene-cut keyframes, 60 fps, MKV. Plus MP4 remuxes with the index at the end, Deckard CI's own `Test Jellyfin 4K AV1 HDR10 40M.mp4` @ 13.7 s, and two small corpus files.
-- **Rerun:** `crates/deckard-bench/run.sh` (or `run.sh ffmpeg pt fixtures bench size report`).
-
-## Where each gap comes from, and what would close it
-- **Decode, 0.09–0.30x (geomean 0.18x fps, 0.14x CPU).** dav1d and libavcodec are hand-written SIMD asm; the pure-Rust decoders are 5–12x slower per frame here. **Being 2x faster than dav1d or libavcodec in software is not reachable in pure Rust.** dav1d is the fastest AV1 software decoder there is, and even matching it needs asm-class SIMD in every DSP kernel (MC, inverse transforms, loop filter, CDEF, loop restoration, film grain). Outrunning Deckard on decode needs hardware decode (MediaCodec, VideoToolbox, VAAPI), and Deckard also decodes in hardware on Windows (D3D11VA). So the realistic target is parity in hardware, with any win coming from the pipeline (zero-copy, fewer frames in flight).
-- **Seek, 0.21–0.42x where PearTube lands; in 11 of 21 cases it lands nowhere.** PearTube gives up after the engine's 5 s seek deadline (`READY_TIMEOUT`) on every 4K case, on AV1 past 25% of the GOP, and on Deckard's own 4K AV1 13.7 s case (Deckard 1.8 s, stock 3.2 s). Two causes, multiplied: PearTube outputs every frame from the keyframe (61/121/217 frames at 25/50/90%, against 25/49/88 for HEVC with non-reference skip), and each frame costs 5–10x more. Deckard's dav1d patch gets AV1 seeks down to 2 frames output (from stock's 61–217), 2.3–2.5x faster than stock. On H.264 and HEVC, Deckard equals stock. Closure decode plus non-reference skip (SeekDependencyClosure) closes the frame-count part (about 2.4x on HEVC and much more on AV1), but per-frame speed still caps seek at the decode ratio. To beat Deckard by 2x on seek, PearTube would have to decode fewer frames than Deckard's ref-only closure: for example, reuse the decoded GOP (`ActiveGopCache`) for back-scrubs, or add a seek-time intra index.
-- **Open, 0.05–0.45x locally and 0.12–0.56x over RTT.** A 320x240 file takes 46 ms to its first frame against 6.7 ms, so about 40 ms is fixed engine start-up (threads, pipeline, probe). The rest is first-frame decode speed. Over 80 ms RTT the gap is smallest on MP4 (0.52–0.56x). Levers: lazy pipeline start, decode before the probe finishes, and fewer round trips before the first frame (P2POpenSeekIO).
-- **Memory, 0.21–0.46x (peak PSS).** PearTube holds 2–5x more: decode lanes, pooled frames and the headless sink's copies. Even beating a bare libavcodec loop by 2x means holding under half a decoder's own working set. Lever: frames in flight (lane depth, pool size), and no per-frame copies (pixfmt).
-- **Size, 0.69–1.17x (stripped).** Engine with every software decoder: 16.7 MiB on linux-x86_64 against 14.9 MiB, and 12.8 MiB on android-arm64 against 8.9 MiB. With the app's Android set (no software AV1/HEVC), PearTube is 7.6 MiB against 8.9 MiB. The FFmpeg set still carries dav1d and HEVC, plus about 70 decoders PearTube lacks, so 1.17x is generous to PearTube. Reaching 2x means 4.5 MiB or less on Android. Lever: drop every container/decoder the app never routes to software, and audit the largest crates (`cargo bloat`).
-- **Hardware-only claims are not measured here:** Deckard's D3D11VA zero-copy 4K and idle GPU. The phat host's UHD 630 has VAAPI H.264/HEVC but no AV1. A hardware A/B needs Windows for Deckard Player.
-
-## Table
-"PT advantage" = Deckard's cost / PearTube's cost (or PearTube's fps / Deckard's): 2.0x means twice as good. "seek frames out" counts frames the decoder output. dav1d still decodes reference frames it does not output, so for Deckard AV1 it understates work; seek ms is the honest number. Seek geomean excludes the deadline rows, which would pull it lower.
+PT advantage is PearTube fps divided by Deckard fps, or Deckard cost divided by PearTube cost. CPU time includes all process threads. Seek timings measure cold landings, not cached previews. Count output pictures separately: a decoder can process reference pictures without outputting them.
 
 Machine: Intel(R) Atom(TM) CPU C3758 @ 2.20GHz (8 threads), software decode on both sides. n = 3 per side per case, alternating order, medians.
-Load: start `00:19:34 up  2:06,  1 user,  load average: 2.30, 3.02, 2.77`; end `00:37:53 up  2:25,  1 user,  load average: 8.19, 6.43, 4.83`.
-1-min load at each run start: min 2.0, median 4.0, max 8.0.
+PearTube: Rust. Decode timing starts after 17 frames (16 checked by MD5, then one unmeasured frame on each side).
+
+Relative to Deckard, PearTube delivered 15.96% of the throughput and used 696.07% of the CPU time for the same video duration (geometric means of valid case medians).
+CPU parity: 0/12 cases met or beat Deckard on both fps and CPU time (12 valid). Compare the unrounded medians. PASS below requires 2× on the individual metric.
+
+Last batch: start `13:08:48 up 14:56,  2 users,  load average: 2.78, 3.76, 3.39`; end `13:12:11 up 14:59,  2 users,  load average: 4.75, 4.38, 3.73`.
+1-min load at each run start: min 1.3, median 4.2, max 6.5.
 
 | metric | case | PearTube | Deckard | stock 9.1 | PT advantage | verdict | lever |
 |---|---|---:|---:|---:|---:|---|---|
-| decode (fps) | av1_1080p10.mkv (1920x1080 10-bit, 180 frames) | 20.3 | 125.3 | 126.9 | 0.16x | FAIL (needs 12.36x more) | dav1d is hand-written AVX2/NEON asm; pure-Rust av1 needs intrinsics across every DSP kernel (Av1DecodeProfile) and still lands near parity at best; 2x over dav1d only via hardware decode |
-| CPU-s / min (s) | av1_1080p10.mkv (1920x1080 10-bit, 180 frames) | 827.41 | 95.66 | 95.25 | 0.12x | FAIL (needs 17.30x more) | dav1d is hand-written AVX2/NEON asm; pure-Rust av1 needs intrinsics across every DSP kernel (Av1DecodeProfile) and still lands near parity at best; 2x over dav1d only via hardware decode |
-| peak RSS (MiB) | av1_1080p10.mkv (1920x1080 10-bit, 180 frames) | 514.1 | 138.1 | 138.6 | 0.27x | FAIL (needs 7.44x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| peak PSS (MiB) | av1_1080p10.mkv (1920x1080 10-bit, 180 frames) | 512.1 | 136.1 | 136.7 | 0.27x | FAIL (needs 7.53x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| decode (fps) | av1_1080p8.mkv (1920x1080 8-bit, 180 frames) | 21.2 | 160.0 | 162.2 | 0.13x | FAIL (needs 15.09x more) | dav1d is hand-written AVX2/NEON asm; pure-Rust av1 needs intrinsics across every DSP kernel (Av1DecodeProfile) and still lands near parity at best; 2x over dav1d only via hardware decode |
-| CPU-s / min (s) | av1_1080p8.mkv (1920x1080 8-bit, 180 frames) | 825.06 | 74.19 | 74.10 | 0.09x | FAIL (needs 22.24x more) | dav1d is hand-written AVX2/NEON asm; pure-Rust av1 needs intrinsics across every DSP kernel (Av1DecodeProfile) and still lands near parity at best; 2x over dav1d only via hardware decode |
-| peak RSS (MiB) | av1_1080p8.mkv (1920x1080 8-bit, 180 frames) | 364.1 | 79.6 | 79.3 | 0.22x | FAIL (needs 9.15x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| peak PSS (MiB) | av1_1080p8.mkv (1920x1080 8-bit, 180 frames) | 362.1 | 77.6 | 77.4 | 0.21x | FAIL (needs 9.33x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| decode (fps) | av1_4k10.mkv (3840x2160 10-bit, 90 frames) | 4.5 | 37.4 | 37.3 | 0.12x | FAIL (needs 16.79x more) | dav1d is hand-written AVX2/NEON asm; pure-Rust av1 needs intrinsics across every DSP kernel (Av1DecodeProfile) and still lands near parity at best; 2x over dav1d only via hardware decode |
-| CPU-s / min (s) | av1_4k10.mkv (3840x2160 10-bit, 90 frames) | 2524.20 | 283.58 | 287.06 | 0.11x | FAIL (needs 17.80x more) | dav1d is hand-written AVX2/NEON asm; pure-Rust av1 needs intrinsics across every DSP kernel (Av1DecodeProfile) and still lands near parity at best; 2x over dav1d only via hardware decode |
-| peak RSS (MiB) | av1_4k10.mkv (3840x2160 10-bit, 90 frames) | 1361.3 | 507.4 | 507.3 | 0.37x | FAIL (needs 5.37x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| peak PSS (MiB) | av1_4k10.mkv (3840x2160 10-bit, 90 frames) | 1359.4 | 505.4 | 505.3 | 0.37x | FAIL (needs 5.38x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| decode (fps) | av1_4k8.mkv (3840x2160 8-bit, 90 frames) | 5.4 | 57.6 | 57.5 | 0.09x | FAIL (needs 21.37x more) | dav1d is hand-written AVX2/NEON asm; pure-Rust av1 needs intrinsics across every DSP kernel (Av1DecodeProfile) and still lands near parity at best; 2x over dav1d only via hardware decode |
-| CPU-s / min (s) | av1_4k8.mkv (3840x2160 8-bit, 90 frames) | 2319.09 | 211.69 | 209.76 | 0.09x | FAIL (needs 21.91x more) | dav1d is hand-written AVX2/NEON asm; pure-Rust av1 needs intrinsics across every DSP kernel (Av1DecodeProfile) and still lands near parity at best; 2x over dav1d only via hardware decode |
-| peak RSS (MiB) | av1_4k8.mkv (3840x2160 8-bit, 90 frames) | 1157.3 | 285.9 | 285.6 | 0.25x | FAIL (needs 8.10x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| peak PSS (MiB) | av1_4k8.mkv (3840x2160 8-bit, 90 frames) | 1155.5 | 283.8 | 283.7 | 0.25x | FAIL (needs 8.14x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| decode (fps) | h264_1080p10.mkv (1920x1080 10-bit, 180 frames) | 55.3 | 266.0 | 260.0 | 0.21x | FAIL (needs 9.61x more) | SIMD MC/IDCT/deblock + CABAC fast path; 2x over libavcodec's asm needs hardware decode |
-| CPU-s / min (s) | h264_1080p10.mkv (1920x1080 10-bit, 180 frames) | 403.20 | 58.03 | 58.99 | 0.14x | FAIL (needs 13.90x more) | SIMD MC/IDCT/deblock + CABAC fast path; 2x over libavcodec's asm needs hardware decode |
-| peak RSS (MiB) | h264_1080p10.mkv (1920x1080 10-bit, 180 frames) | 467.3 | 124.1 | 123.7 | 0.27x | FAIL (needs 7.53x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| peak PSS (MiB) | h264_1080p10.mkv (1920x1080 10-bit, 180 frames) | 465.5 | 122.1 | 121.8 | 0.26x | FAIL (needs 7.63x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| decode (fps) | h264_1080p8.mkv (1920x1080 8-bit, 180 frames) | 65.2 | 336.9 | 342.2 | 0.19x | FAIL (needs 10.33x more) | SIMD MC/IDCT/deblock + CABAC fast path; 2x over libavcodec's asm needs hardware decode |
-| CPU-s / min (s) | h264_1080p8.mkv (1920x1080 8-bit, 180 frames) | 374.41 | 52.98 | 52.17 | 0.14x | FAIL (needs 14.13x more) | SIMD MC/IDCT/deblock + CABAC fast path; 2x over libavcodec's asm needs hardware decode |
-| peak RSS (MiB) | h264_1080p8.mkv (1920x1080 8-bit, 180 frames) | 381.7 | 81.6 | 81.2 | 0.21x | FAIL (needs 9.35x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| peak PSS (MiB) | h264_1080p8.mkv (1920x1080 8-bit, 180 frames) | 379.9 | 79.6 | 79.3 | 0.21x | FAIL (needs 9.55x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| decode (fps) | h264_4k10.mkv (3840x2160 10-bit, 90 frames) | 13.0 | 55.3 | 53.9 | 0.23x | FAIL (needs 8.53x more) | SIMD MC/IDCT/deblock + CABAC fast path; 2x over libavcodec's asm needs hardware decode |
-| CPU-s / min (s) | h264_4k10.mkv (3840x2160 10-bit, 90 frames) | 1528.27 | 217.06 | 230.35 | 0.14x | FAIL (needs 14.08x more) | SIMD MC/IDCT/deblock + CABAC fast path; 2x over libavcodec's asm needs hardware decode |
-| peak RSS (MiB) | h264_4k10.mkv (3840x2160 10-bit, 90 frames) | 1674.3 | 451.2 | 451.0 | 0.27x | FAIL (needs 7.42x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| peak PSS (MiB) | h264_4k10.mkv (3840x2160 10-bit, 90 frames) | 1672.4 | 449.2 | 449.0 | 0.27x | FAIL (needs 7.45x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| decode (fps) | h264_4k8.mkv (3840x2160 8-bit, 90 frames) | 17.3 | 84.7 | 84.5 | 0.20x | FAIL (needs 9.80x more) | SIMD MC/IDCT/deblock + CABAC fast path; 2x over libavcodec's asm needs hardware decode |
-| CPU-s / min (s) | h264_4k8.mkv (3840x2160 8-bit, 90 frames) | 1370.06 | 191.95 | 188.08 | 0.14x | FAIL (needs 14.28x more) | SIMD MC/IDCT/deblock + CABAC fast path; 2x over libavcodec's asm needs hardware decode |
-| peak RSS (MiB) | h264_4k8.mkv (3840x2160 8-bit, 90 frames) | 1281.1 | 283.9 | 283.6 | 0.22x | FAIL (needs 9.03x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| peak PSS (MiB) | h264_4k8.mkv (3840x2160 8-bit, 90 frames) | 1279.3 | 281.8 | 281.7 | 0.22x | FAIL (needs 9.08x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| decode (fps) | hevc_1080p10.mkv (1920x1080 10-bit, 180 frames) | 49.6 | 165.7 | 167.2 | 0.30x | FAIL (needs 6.68x more) | SIMD for HEVC MC/IDCT/deblock/SAO (FFmpeg has x86 asm for each); 2x over libavcodec needs hardware decode |
-| CPU-s / min (s) | hevc_1080p10.mkv (1920x1080 10-bit, 180 frames) | 391.23 | 95.54 | 95.11 | 0.24x | FAIL (needs 8.19x more) | SIMD for HEVC MC/IDCT/deblock/SAO (FFmpeg has x86 asm for each); 2x over libavcodec needs hardware decode |
-| peak RSS (MiB) | hevc_1080p10.mkv (1920x1080 10-bit, 180 frames) | 355.4 | 158.4 | 158.2 | 0.45x | FAIL (needs 4.49x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| peak PSS (MiB) | hevc_1080p10.mkv (1920x1080 10-bit, 180 frames) | 353.6 | 156.4 | 156.3 | 0.44x | FAIL (needs 4.52x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| decode (fps) | hevc_1080p8.mkv (1920x1080 8-bit, 180 frames) | 44.3 | 222.6 | 221.9 | 0.20x | FAIL (needs 10.06x more) | SIMD for HEVC MC/IDCT/deblock/SAO (FFmpeg has x86 asm for each); 2x over libavcodec needs hardware decode |
-| CPU-s / min (s) | hevc_1080p8.mkv (1920x1080 8-bit, 180 frames) | 509.59 | 72.40 | 72.47 | 0.14x | FAIL (needs 14.08x more) | SIMD for HEVC MC/IDCT/deblock/SAO (FFmpeg has x86 asm for each); 2x over libavcodec needs hardware decode |
-| peak RSS (MiB) | hevc_1080p8.mkv (1920x1080 8-bit, 180 frames) | 329.1 | 111.4 | 111.2 | 0.34x | FAIL (needs 5.91x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| peak PSS (MiB) | hevc_1080p8.mkv (1920x1080 8-bit, 180 frames) | 327.2 | 109.5 | 109.3 | 0.33x | FAIL (needs 5.98x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| decode (fps) | hevc_4k10.mkv (3840x2160 10-bit, 90 frames) | 12.6 | 43.4 | 43.2 | 0.29x | FAIL (needs 6.88x more) | SIMD for HEVC MC/IDCT/deblock/SAO (FFmpeg has x86 asm for each); 2x over libavcodec needs hardware decode |
-| CPU-s / min (s) | hevc_4k10.mkv (3840x2160 10-bit, 90 frames) | 1343.39 | 334.41 | 335.53 | 0.25x | FAIL (needs 8.03x more) | SIMD for HEVC MC/IDCT/deblock/SAO (FFmpeg has x86 asm for each); 2x over libavcodec needs hardware decode |
-| peak RSS (MiB) | hevc_4k10.mkv (3840x2160 10-bit, 90 frames) | 1313.2 | 606.4 | 606.3 | 0.46x | FAIL (needs 4.33x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| peak PSS (MiB) | hevc_4k10.mkv (3840x2160 10-bit, 90 frames) | 1311.4 | 604.5 | 604.4 | 0.46x | FAIL (needs 4.34x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| decode (fps) | hevc_4k8.mkv (3840x2160 8-bit, 90 frames) | 11.7 | 66.2 | 65.3 | 0.18x | FAIL (needs 11.28x more) | SIMD for HEVC MC/IDCT/deblock/SAO (FFmpeg has x86 asm for each); 2x over libavcodec needs hardware decode |
-| CPU-s / min (s) | hevc_4k8.mkv (3840x2160 8-bit, 90 frames) | 1795.36 | 241.79 | 242.86 | 0.13x | FAIL (needs 14.85x more) | SIMD for HEVC MC/IDCT/deblock/SAO (FFmpeg has x86 asm for each); 2x over libavcodec needs hardware decode |
-| peak RSS (MiB) | hevc_4k8.mkv (3840x2160 8-bit, 90 frames) | 1254.5 | 418.4 | 418.3 | 0.33x | FAIL (needs 6.00x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| peak PSS (MiB) | hevc_4k8.mkv (3840x2160 8-bit, 90 frames) | 1252.6 | 416.4 | 416.4 | 0.33x | FAIL (needs 6.02x more) | fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt) |
-| open (ms) | av1_1080p10.mkv | 404.4 | 36.3 | 31.8 | 0.09x | FAIL (needs 22.31x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | av1_1080p8.mkv | 374.0 | 29.7 | 26.6 | 0.08x | FAIL (needs 25.21x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | av1_4k10.mkv | 1082 | 79.6 | 74.9 | 0.07x | FAIL (needs 27.18x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | av1_4k10.mp4 | 1088 | 78.7 | 83.9 | 0.07x | FAIL (needs 27.64x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | av1_4k8.mkv | 1192 | 62.0 | 60.4 | 0.05x | FAIL (needs 38.46x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | av1_opus.mkv | 46.2 | 6.7 | 6.7 | 0.15x | FAIL (needs 13.78x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | h264_1080p10.mkv | 245.3 | 80.0 | 109.7 | 0.33x | FAIL (needs 6.13x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | h264_1080p8.mkv | 262.7 | 50.9 | 74.5 | 0.19x | FAIL (needs 10.32x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | h264_1080p8.mp4 | 258.5 | 55.5 | 79.5 | 0.21x | FAIL (needs 9.31x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | h264_4k10.mkv | 689.3 | 237.6 | 301.1 | 0.34x | FAIL (needs 5.80x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | h264_4k8.mkv | 677.0 | 172.2 | 234.8 | 0.25x | FAIL (needs 7.86x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | hevc10_eac3.mkv | 46.5 | 7.5 | 7.7 | 0.16x | FAIL (needs 12.39x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | hevc_1080p10.mkv | 222.5 | 82.5 | 90.4 | 0.37x | FAIL (needs 5.40x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | hevc_1080p8.mkv | 261.1 | 57.1 | 56.3 | 0.22x | FAIL (needs 9.15x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | hevc_4k10.mkv | 590.1 | 255.2 | 275.3 | 0.43x | FAIL (needs 4.62x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | hevc_4k10.mp4 | 585.6 | 264.7 | 266.6 | 0.45x | FAIL (needs 4.42x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | hevc_4k8.mkv | 726.6 | 175.2 | 190.4 | 0.24x | FAIL (needs 8.30x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | jf_4k_av1_hdr10_40m.mp4 | 1287 | 78.8 | 85.5 | 0.06x | FAIL (needs 32.65x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | av1_4k10.mkv (80 ms RTT, 5 MB/s) | 1587 | 186.6 | 184.3 | 0.12x | FAIL (needs 17.02x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | av1_4k10.mp4 (80 ms RTT, 5 MB/s) | 1495 | 376.7 | 378.3 | 0.25x | FAIL (needs 7.94x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | av1_opus.mkv (80 ms RTT, 5 MB/s) | 364.0 | 102.0 | 104.2 | 0.28x | FAIL (needs 7.14x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | h264_1080p8.mkv (80 ms RTT, 5 MB/s) | 783.5 | 166.5 | 177.4 | 0.21x | FAIL (needs 9.41x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | h264_1080p8.mp4 (80 ms RTT, 5 MB/s) | 674.9 | 350.3 | 369.1 | 0.52x | FAIL (needs 3.85x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | hevc10_eac3.mkv (80 ms RTT, 5 MB/s) | 372.3 | 104.4 | 105.8 | 0.28x | FAIL (needs 7.13x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | hevc_4k10.mkv (80 ms RTT, 5 MB/s) | 1112 | 368.7 | 371.6 | 0.33x | FAIL (needs 6.03x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| open (ms) | hevc_4k10.mp4 (80 ms RTT, 5 MB/s) | 1004 | 560.0 | 555.4 | 0.56x | FAIL (needs 3.59x more) | fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO) |
-| seek (ms) | av1_1080p8.mkv → 25% | 4806 | 253.3 | 459.5 | 0.05x | FAIL (needs 37.94x more) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek frames out (frames) | av1_1080p8.mkv → 25% | 61.00 | 2.00 | 61.00 | 0.03x | FAIL (needs 61.00x more) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek (ms) | av1_1080p8.mkv → 50% | > 5000 | 448.2 | 838.0 | – | FAIL (PT hit the engine's 5 s seek deadline; advantage ≤ 0.09x) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek (ms) | av1_1080p8.mkv → 90% | > 5000 | 701.5 | 2432 | – | FAIL (PT hit the engine's 5 s seek deadline; advantage ≤ 0.14x) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek (ms) | av1_4k10.mkv → 25% | > 5000 | 591.6 | 1374 | – | FAIL (PT hit the engine's 5 s seek deadline; advantage ≤ 0.12x) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek (ms) | av1_4k10.mkv → 50% | > 5000 | 1018 | 2416 | – | FAIL (PT hit the engine's 5 s seek deadline; advantage ≤ 0.20x) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek (ms) | av1_4k10.mkv → 90% | > 5000 | 1680 | 4192 | – | FAIL (PT hit the engine's 5 s seek deadline; advantage ≤ 0.34x) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek (ms) | av1_4k10.mp4 → 50% | > 5000 | 1022 | 2493 | – | FAIL (PT hit the engine's 5 s seek deadline; advantage ≤ 0.20x) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek (ms) | h264_1080p8.mkv → 25% | 735.2 | 159.1 | 163.9 | 0.22x | FAIL (needs 9.24x more) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek frames out (frames) | h264_1080p8.mkv → 25% | 32.00 | 32.00 | 32.00 | 1.00x | FAIL (needs 2.00x more) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek (ms) | h264_1080p8.mkv → 50% | 1253 | 271.4 | 277.1 | 0.22x | FAIL (needs 9.23x more) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek frames out (frames) | h264_1080p8.mkv → 50% | 62.00 | 62.00 | 62.00 | 1.00x | FAIL (needs 2.00x more) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek (ms) | h264_1080p8.mkv → 90% | 2086 | 437.7 | 435.5 | 0.21x | FAIL (needs 9.53x more) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek frames out (frames) | h264_1080p8.mkv → 90% | 110.00 | 110.00 | 110.00 | 1.00x | FAIL (needs 2.00x more) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek (ms) | h264_1080p8.mp4 → 50% | 1245 | 271.9 | 272.7 | 0.22x | FAIL (needs 9.16x more) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek frames out (frames) | h264_1080p8.mp4 → 50% | 62.00 | 62.00 | 62.00 | 1.00x | FAIL (needs 2.00x more) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek (ms) | hevc_1080p8.mkv → 25% | 1591 | 373.6 | 371.1 | 0.23x | FAIL (needs 8.52x more) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek frames out (frames) | hevc_1080p8.mkv → 25% | 61.00 | 25.00 | 25.00 | 0.41x | FAIL (needs 4.88x more) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek (ms) | hevc_1080p8.mkv → 50% | 2849 | 615.6 | 650.0 | 0.22x | FAIL (needs 9.26x more) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek frames out (frames) | hevc_1080p8.mkv → 50% | 121.00 | 49.00 | 49.00 | 0.40x | FAIL (needs 4.94x more) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek (ms) | hevc_1080p8.mkv → 90% | 4851 | 1017 | 1028 | 0.21x | FAIL (needs 9.54x more) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek frames out (frames) | hevc_1080p8.mkv → 90% | 217.00 | 88.00 | 88.00 | 0.41x | FAIL (needs 4.93x more) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek (ms) | hevc_4k10.mkv → 25% | 3714 | 1162 | 1158 | 0.31x | FAIL (needs 6.39x more) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek frames out (frames) | hevc_4k10.mkv → 25% | 61.00 | 25.00 | 25.00 | 0.41x | FAIL (needs 4.88x more) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek (ms) | hevc_4k10.mkv → 50% | > 5000 | 1986 | 1998 | – | FAIL (PT hit the engine's 5 s seek deadline; advantage ≤ 0.40x) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek (ms) | hevc_4k10.mkv → 90% | > 5000 | 3249 | 3259 | – | FAIL (PT hit the engine's 5 s seek deadline; advantage ≤ 0.65x) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek (ms) | jf_4k_av1_hdr10_40m.mp4 → 13.7s | > 5000 | 1810 | 3225 | – | FAIL (PT hit the engine's 5 s seek deadline; advantage ≤ 0.36x) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek (ms) | av1_4k10.mkv → 50% (80 ms RTT, 5 MB/s) | > 5000 | 1283 | 2563 | – | FAIL (PT hit the engine's 5 s seek deadline; advantage ≤ 0.26x) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek (ms) | h264_1080p8.mp4 → 50% (80 ms RTT, 5 MB/s) | 1266 | 536.2 | 543.7 | 0.42x | FAIL (needs 4.72x more) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek frames out (frames) | h264_1080p8.mp4 → 50% (80 ms RTT, 5 MB/s) | 62.00 | 62.00 | 62.00 | 1.00x | FAIL (needs 2.00x more) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| seek (ms) | hevc_4k10.mkv → 50% (80 ms RTT, 5 MB/s) | > 5000 | 2175 | 2195 | – | FAIL (PT hit the engine's 5 s seek deadline; advantage ≤ 0.44x) | decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart |
-| size (stripped) (MiB) | android-arm64 | 12.8 | 8.9 | – | 0.69x | FAIL (needs 2.88x more) | drop decoders/containers the app never routes to software; opt-level z on cold crates already applied |
-| size (stripped) (MiB) | android-arm64, app's Android set — PearTube without software AV1/HEVC (MediaCodec); FFmpeg keeps dav1d + hevc | 7.6 | 8.9 | – | 1.17x | FAIL (needs 1.71x more) | drop decoders/containers the app never routes to software; opt-level z on cold crates already applied |
-| size (stripped) (MiB) | linux-x86_64 | 16.7 | 14.9 | 14.9 | 0.89x | FAIL (needs 2.24x more) | drop decoders/containers the app never routes to software; opt-level z on cold crates already applied |
+| decode (fps) | av1_1080p10.mkv (1920x1080 10-bit, 180 frames) | 26.1 | 143.6 | 141.4 | 0.18x | FAIL (needs 11.02x more) | profile motion compensation, inverse transforms and loop filters |
+| CPU-s / min (s) | av1_1080p10.mkv (1920x1080 10-bit, 180 frames) | 601.48 | 92.23 | 95.42 | 0.15x | FAIL (needs 13.04x more) | profile motion compensation, inverse transforms and loop filters |
+| peak RSS (MiB) | av1_1080p10.mkv (1920x1080 10-bit, 180 frames) | 396.6 | 138.2 | 138.7 | 0.35x | FAIL (needs 5.74x more) | measure retained packets, decoder buffers and pictures in flight |
+| peak PSS (MiB) | av1_1080p10.mkv (1920x1080 10-bit, 180 frames) | 394.7 | 136.2 | 136.7 | 0.34x | FAIL (needs 5.80x more) | measure retained packets, decoder buffers and pictures in flight |
+| decode (fps) | av1_1080p8.mkv (1920x1080 8-bit, 180 frames) | 24.2 | 164.1 | 172.0 | 0.15x | FAIL (needs 13.59x more) | profile motion compensation, inverse transforms and loop filters |
+| CPU-s / min (s) | av1_1080p8.mkv (1920x1080 8-bit, 180 frames) | 647.89 | 79.44 | 73.36 | 0.12x | FAIL (needs 16.31x more) | profile motion compensation, inverse transforms and loop filters |
+| peak RSS (MiB) | av1_1080p8.mkv (1920x1080 8-bit, 180 frames) | 288.0 | 79.5 | 80.2 | 0.28x | FAIL (needs 7.25x more) | measure retained packets, decoder buffers and pictures in flight |
+| peak PSS (MiB) | av1_1080p8.mkv (1920x1080 8-bit, 180 frames) | 286.1 | 77.5 | 78.2 | 0.27x | FAIL (needs 7.38x more) | measure retained packets, decoder buffers and pictures in flight |
+| decode (fps) | av1_4k10.mkv (3840x2160 10-bit, 90 frames) | 6.9 | 57.8 | 59.5 | 0.12x | FAIL (needs 16.77x more) | profile motion compensation, inverse transforms and loop filters |
+| CPU-s / min (s) | av1_4k10.mkv (3840x2160 10-bit, 90 frames) | 1836.36 | 256.59 | 248.36 | 0.14x | FAIL (needs 14.31x more) | profile motion compensation, inverse transforms and loop filters |
+| peak RSS (MiB) | av1_4k10.mkv (3840x2160 10-bit, 90 frames) | 1367.6 | 507.5 | 507.2 | 0.37x | FAIL (needs 5.39x more) | measure retained packets, decoder buffers and pictures in flight |
+| peak PSS (MiB) | av1_4k10.mkv (3840x2160 10-bit, 90 frames) | 1365.6 | 505.4 | 505.3 | 0.37x | FAIL (needs 5.40x more) | measure retained packets, decoder buffers and pictures in flight |
+| decode (fps) | av1_4k8.mkv (3840x2160 8-bit, 90 frames) | 7.4 | 77.3 | 77.2 | 0.10x | FAIL (needs 20.82x more) | profile motion compensation, inverse transforms and loop filters |
+| CPU-s / min (s) | av1_4k8.mkv (3840x2160 8-bit, 90 frames) | 1674.52 | 187.55 | 187.18 | 0.11x | FAIL (needs 17.86x more) | profile motion compensation, inverse transforms and loop filters |
+| peak RSS (MiB) | av1_4k8.mkv (3840x2160 8-bit, 90 frames) | 1188.6 | 285.9 | 285.7 | 0.24x | FAIL (needs 8.32x more) | measure retained packets, decoder buffers and pictures in flight |
+| peak PSS (MiB) | av1_4k8.mkv (3840x2160 8-bit, 90 frames) | 1186.7 | 283.8 | 283.7 | 0.24x | FAIL (needs 8.36x more) | measure retained packets, decoder buffers and pictures in flight |
+| decode (fps) | h264_1080p10.mkv (1920x1080 10-bit, 180 frames) | 61.4 | 396.5 | 386.2 | 0.15x | FAIL (needs 12.91x more) | profile motion compensation, transforms, deblocking and CABAC |
+| CPU-s / min (s) | h264_1080p10.mkv (1920x1080 10-bit, 180 frames) | 398.56 | 53.39 | 54.23 | 0.13x | FAIL (needs 14.93x more) | profile motion compensation, transforms, deblocking and CABAC |
+| peak RSS (MiB) | h264_1080p10.mkv (1920x1080 10-bit, 180 frames) | 376.6 | 124.1 | 123.9 | 0.33x | FAIL (needs 6.07x more) | measure retained packets, decoder buffers and pictures in flight |
+| peak PSS (MiB) | h264_1080p10.mkv (1920x1080 10-bit, 180 frames) | 374.8 | 122.1 | 121.9 | 0.33x | FAIL (needs 6.14x more) | measure retained packets, decoder buffers and pictures in flight |
+| decode (fps) | h264_1080p8.mkv (1920x1080 8-bit, 180 frames) | 65.2 | 408.0 | 415.7 | 0.16x | FAIL (needs 12.52x more) | profile motion compensation, transforms, deblocking and CABAC |
+| CPU-s / min (s) | h264_1080p8.mkv (1920x1080 8-bit, 180 frames) | 373.42 | 50.43 | 49.01 | 0.14x | FAIL (needs 14.81x more) | profile motion compensation, transforms, deblocking and CABAC |
+| peak RSS (MiB) | h264_1080p8.mkv (1920x1080 8-bit, 180 frames) | 288.1 | 81.6 | 81.2 | 0.28x | FAIL (needs 7.06x more) | measure retained packets, decoder buffers and pictures in flight |
+| peak PSS (MiB) | h264_1080p8.mkv (1920x1080 8-bit, 180 frames) | 286.3 | 79.6 | 79.3 | 0.28x | FAIL (needs 7.20x more) | measure retained packets, decoder buffers and pictures in flight |
+| decode (fps) | h264_4k10.mkv (3840x2160 10-bit, 90 frames) | 17.3 | 134.3 | 121.9 | 0.13x | FAIL (needs 15.55x more) | profile motion compensation, transforms, deblocking and CABAC |
+| CPU-s / min (s) | h264_4k10.mkv (3840x2160 10-bit, 90 frames) | 1527.58 | 178.76 | 189.18 | 0.12x | FAIL (needs 17.09x more) | profile motion compensation, transforms, deblocking and CABAC |
+| peak RSS (MiB) | h264_4k10.mkv (3840x2160 10-bit, 90 frames) | 1671.5 | 451.3 | 451.0 | 0.27x | FAIL (needs 7.41x more) | measure retained packets, decoder buffers and pictures in flight |
+| peak PSS (MiB) | h264_4k10.mkv (3840x2160 10-bit, 90 frames) | 1669.7 | 449.3 | 449.0 | 0.27x | FAIL (needs 7.43x more) | measure retained packets, decoder buffers and pictures in flight |
+| decode (fps) | h264_4k8.mkv (3840x2160 8-bit, 90 frames) | 20.0 | 132.0 | 135.1 | 0.15x | FAIL (needs 13.19x more) | profile motion compensation, transforms, deblocking and CABAC |
+| CPU-s / min (s) | h264_4k8.mkv (3840x2160 8-bit, 90 frames) | 1343.10 | 173.58 | 168.95 | 0.13x | FAIL (needs 15.48x more) | profile motion compensation, transforms, deblocking and CABAC |
+| peak RSS (MiB) | h264_4k8.mkv (3840x2160 8-bit, 90 frames) | 1317.6 | 284.2 | 283.8 | 0.22x | FAIL (needs 9.27x more) | measure retained packets, decoder buffers and pictures in flight |
+| peak PSS (MiB) | h264_4k8.mkv (3840x2160 8-bit, 90 frames) | 1315.9 | 282.2 | 281.9 | 0.21x | FAIL (needs 9.33x more) | measure retained packets, decoder buffers and pictures in flight |
+| decode (fps) | hevc_1080p10.mkv (1920x1080 10-bit, 180 frames) | 52.9 | 201.0 | 201.6 | 0.26x | FAIL (needs 7.60x more) | profile motion compensation, transforms, deblocking and SAO |
+| CPU-s / min (s) | hevc_1080p10.mkv (1920x1080 10-bit, 180 frames) | 385.67 | 90.57 | 90.07 | 0.23x | FAIL (needs 8.52x more) | profile motion compensation, transforms, deblocking and SAO |
+| peak RSS (MiB) | hevc_1080p10.mkv (1920x1080 10-bit, 180 frames) | 285.0 | 158.4 | 158.3 | 0.56x | FAIL (needs 3.60x more) | measure retained packets, decoder buffers and pictures in flight |
+| peak PSS (MiB) | hevc_1080p10.mkv (1920x1080 10-bit, 180 frames) | 283.2 | 156.4 | 156.3 | 0.55x | FAIL (needs 3.62x more) | measure retained packets, decoder buffers and pictures in flight |
+| decode (fps) | hevc_1080p8.mkv (1920x1080 8-bit, 180 frames) | 41.8 | 247.2 | 247.0 | 0.17x | FAIL (needs 11.84x more) | profile motion compensation, transforms, deblocking and SAO |
+| CPU-s / min (s) | hevc_1080p8.mkv (1920x1080 8-bit, 180 frames) | 505.96 | 69.72 | 69.30 | 0.14x | FAIL (needs 14.51x more) | profile motion compensation, transforms, deblocking and SAO |
+| peak RSS (MiB) | hevc_1080p8.mkv (1920x1080 8-bit, 180 frames) | 259.5 | 111.3 | 111.3 | 0.43x | FAIL (needs 4.66x more) | measure retained packets, decoder buffers and pictures in flight |
+| peak PSS (MiB) | hevc_1080p8.mkv (1920x1080 8-bit, 180 frames) | 257.6 | 109.3 | 109.4 | 0.42x | FAIL (needs 4.71x more) | measure retained packets, decoder buffers and pictures in flight |
+| decode (fps) | hevc_4k10.mkv (3840x2160 10-bit, 90 frames) | 19.0 | 73.0 | 71.8 | 0.26x | FAIL (needs 7.69x more) | profile motion compensation, transforms, deblocking and SAO |
+| CPU-s / min (s) | hevc_4k10.mkv (3840x2160 10-bit, 90 frames) | 1262.32 | 291.77 | 290.18 | 0.23x | FAIL (needs 8.65x more) | profile motion compensation, transforms, deblocking and SAO |
+| peak RSS (MiB) | hevc_4k10.mkv (3840x2160 10-bit, 90 frames) | 1368.8 | 606.5 | 606.4 | 0.44x | FAIL (needs 4.51x more) | measure retained packets, decoder buffers and pictures in flight |
+| peak PSS (MiB) | hevc_4k10.mkv (3840x2160 10-bit, 90 frames) | 1366.8 | 604.5 | 604.4 | 0.44x | FAIL (needs 4.52x more) | measure retained packets, decoder buffers and pictures in flight |
+| decode (fps) | hevc_4k8.mkv (3840x2160 8-bit, 90 frames) | 14.8 | 92.5 | 91.5 | 0.16x | FAIL (needs 12.47x more) | profile motion compensation, transforms, deblocking and SAO |
+| CPU-s / min (s) | hevc_4k8.mkv (3840x2160 8-bit, 90 frames) | 1708.69 | 219.37 | 218.37 | 0.13x | FAIL (needs 15.58x more) | profile motion compensation, transforms, deblocking and SAO |
+| peak RSS (MiB) | hevc_4k8.mkv (3840x2160 8-bit, 90 frames) | 1297.6 | 418.4 | 418.3 | 0.32x | FAIL (needs 6.20x more) | measure retained packets, decoder buffers and pictures in flight |
+| peak PSS (MiB) | hevc_4k8.mkv (3840x2160 8-bit, 90 frames) | 1295.6 | 416.5 | 416.4 | 0.32x | FAIL (needs 6.22x more) | measure retained packets, decoder buffers and pictures in flight |
+| open (ms) | av1_1080p10.mkv | 313.2 | 29.5 | 33.3 | 0.09x | FAIL (needs 21.21x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | av1_1080p8.mkv | 290.9 | 27.5 | 25.6 | 0.09x | FAIL (needs 21.14x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | av1_4k10.mkv | 892.5 | 77.1 | 79.0 | 0.09x | FAIL (needs 23.16x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | av1_4k10.mp4 | 887.1 | 82.5 | 89.0 | 0.09x | FAIL (needs 21.51x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | av1_4k8.mkv | 838.4 | 57.9 | 63.6 | 0.07x | FAIL (needs 28.97x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | av1_opus.mkv | 61.6 | 6.7 | 6.7 | 0.11x | FAIL (needs 18.32x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | h264_1080p10.mkv | 226.1 | 77.0 | 109.2 | 0.34x | FAIL (needs 5.87x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | h264_1080p8.mkv | 248.8 | 52.1 | 80.2 | 0.21x | FAIL (needs 9.54x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | h264_1080p8.mp4 | 251.3 | 57.6 | 81.6 | 0.23x | FAIL (needs 8.73x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | h264_4k10.mkv | 732.2 | 235.3 | 304.3 | 0.32x | FAIL (needs 6.22x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | h264_4k8.mkv | 684.8 | 174.5 | 235.9 | 0.25x | FAIL (needs 7.85x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | hevc10_eac3.mkv | 49.3 | 8.5 | 8.5 | 0.17x | FAIL (needs 11.62x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | hevc_1080p10.mkv | 214.8 | 82.6 | 82.1 | 0.38x | FAIL (needs 5.20x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | hevc_1080p8.mkv | 251.1 | 56.4 | 59.2 | 0.22x | FAIL (needs 8.91x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | hevc_4k10.mkv | 586.4 | 253.4 | 265.3 | 0.43x | FAIL (needs 4.63x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | hevc_4k10.mp4 | 598.5 | 254.6 | 259.9 | 0.43x | FAIL (needs 4.70x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | hevc_4k8.mkv | 720.4 | 181.8 | 186.3 | 0.25x | FAIL (needs 7.93x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | jf_4k_av1_hdr10_40m.mp4 | 916.4 | 75.4 | 80.3 | 0.08x | FAIL (needs 24.32x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | av1_4k10.mkv (80 ms RTT, 5 MB/s) | 1390 | 184.6 | 187.5 | 0.13x | FAIL (needs 15.06x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | av1_4k10.mp4 (80 ms RTT, 5 MB/s) | 1296 | 375.6 | 377.5 | 0.29x | FAIL (needs 6.90x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | av1_opus.mkv (80 ms RTT, 5 MB/s) | 383.3 | 102.6 | 102.5 | 0.27x | FAIL (needs 7.47x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | h264_1080p8.mkv (80 ms RTT, 5 MB/s) | 759.9 | 162.1 | 174.0 | 0.21x | FAIL (needs 9.37x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | h264_1080p8.mp4 (80 ms RTT, 5 MB/s) | 665.6 | 349.2 | 359.3 | 0.52x | FAIL (needs 3.81x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | hevc10_eac3.mkv (80 ms RTT, 5 MB/s) | 375.0 | 105.1 | 105.5 | 0.28x | FAIL (needs 7.13x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | hevc_4k10.mkv (80 ms RTT, 5 MB/s) | 1119 | 381.5 | 370.9 | 0.34x | FAIL (needs 5.87x more) | measure time to first packet and time to first decoded picture separately |
+| open (ms) | hevc_4k10.mp4 (80 ms RTT, 5 MB/s) | 1014 | 539.2 | 554.2 | 0.53x | FAIL (needs 3.76x more) | measure time to first packet and time to first decoded picture separately |
+| seek (ms) | av1_1080p8.mkv → 25% | 2957 | 268.8 | 464.6 | 0.09x | FAIL (needs 22.00x more) | compare preroll and decoder restart costs separately |
+| seek frames out (frames) | av1_1080p8.mkv → 25% | 17.00 | 2.00 | 61.00 | 0.12x | FAIL (needs 17.00x more) | compare preroll and decoder restart costs separately |
+| seek (ms) | av1_1080p8.mkv → 50% | 4898 | 447.5 | 1329 | 0.09x | FAIL (needs 21.89x more) | compare preroll and decoder restart costs separately |
+| seek frames out (frames) | av1_1080p8.mkv → 50% | 32.00 | 2.00 | 121.00 | 0.06x | FAIL (needs 32.00x more) | compare preroll and decoder restart costs separately |
+| seek (ms) | av1_1080p8.mkv → 90% | 7352 | 680.4 | 1462 | 0.09x | FAIL (needs 21.61x more) | compare preroll and decoder restart costs separately |
+| seek frames out (frames) | av1_1080p8.mkv → 90% | 56.00 | 2.00 | 217.00 | 0.04x | FAIL (needs 56.00x more) | compare preroll and decoder restart costs separately |
+| seek (ms) | av1_4k10.mkv → 25% | 9042 | 615.8 | 1251 | 0.07x | FAIL (needs 29.37x more) | compare preroll and decoder restart costs separately |
+| seek frames out (frames) | av1_4k10.mkv → 25% | 17.00 | 2.00 | 61.00 | 0.12x | FAIL (needs 17.00x more) | compare preroll and decoder restart costs separately |
+| seek (ms) | av1_4k10.mkv → 50% | 15175 | 1012 | 2465 | 0.07x | FAIL (needs 29.98x more) | compare preroll and decoder restart costs separately |
+| seek frames out (frames) | av1_4k10.mkv → 50% | 32.00 | 2.00 | 121.00 | 0.06x | FAIL (needs 32.00x more) | compare preroll and decoder restart costs separately |
+| seek (ms) | av1_4k10.mkv → 90% | 24216 | 1636 | 4261 | 0.07x | FAIL (needs 29.60x more) | compare preroll and decoder restart costs separately |
+| seek frames out (frames) | av1_4k10.mkv → 90% | 56.00 | 2.00 | 217.00 | 0.04x | FAIL (needs 56.00x more) | compare preroll and decoder restart costs separately |
+| seek (ms) | av1_4k10.mp4 → 50% | 15853 | 1021 | 2486 | 0.06x | FAIL (needs 31.05x more) | compare preroll and decoder restart costs separately |
+| seek frames out (frames) | av1_4k10.mp4 → 50% | 33.00 | 2.00 | 121.00 | 0.06x | FAIL (needs 33.00x more) | compare preroll and decoder restart costs separately |
+| seek (ms) | h264_1080p8.mkv → 25% | 765.5 | 169.4 | 160.8 | 0.22x | FAIL (needs 9.04x more) | compare preroll and decoder restart costs separately |
+| seek frames out (frames) | h264_1080p8.mkv → 25% | 32.00 | 32.00 | 32.00 | 1.00x | FAIL (needs 2.00x more) | compare preroll and decoder restart costs separately |
+| seek (ms) | h264_1080p8.mkv → 50% | 1279 | 270.9 | 262.2 | 0.21x | FAIL (needs 9.44x more) | compare preroll and decoder restart costs separately |
+| seek frames out (frames) | h264_1080p8.mkv → 50% | 62.00 | 62.00 | 62.00 | 1.00x | FAIL (needs 2.00x more) | compare preroll and decoder restart costs separately |
+| seek (ms) | h264_1080p8.mkv → 90% | 2037 | 437.6 | 443.1 | 0.21x | FAIL (needs 9.31x more) | compare preroll and decoder restart costs separately |
+| seek frames out (frames) | h264_1080p8.mkv → 90% | 110.00 | 110.00 | 110.00 | 1.00x | FAIL (needs 2.00x more) | compare preroll and decoder restart costs separately |
+| seek (ms) | h264_1080p8.mp4 → 50% | 1688 | 283.0 | 274.5 | 0.17x | FAIL (needs 11.93x more) | compare preroll and decoder restart costs separately |
+| seek frames out (frames) | h264_1080p8.mp4 → 50% | 62.00 | 62.00 | 62.00 | 1.00x | FAIL (needs 2.00x more) | compare preroll and decoder restart costs separately |
+| seek (ms) | hevc_1080p8.mkv → 25% | 1012 | 373.5 | 399.6 | 0.37x | FAIL (needs 5.42x more) | compare preroll and decoder restart costs separately |
+| seek frames out (frames) | hevc_1080p8.mkv → 25% | 25.00 | 25.00 | 25.00 | 1.00x | FAIL (needs 2.00x more) | compare preroll and decoder restart costs separately |
+| seek (ms) | hevc_1080p8.mkv → 50% | 1731 | 643.9 | 628.3 | 0.37x | FAIL (needs 5.38x more) | compare preroll and decoder restart costs separately |
+| seek frames out (frames) | hevc_1080p8.mkv → 50% | 49.00 | 49.00 | 49.00 | 1.00x | FAIL (needs 2.00x more) | compare preroll and decoder restart costs separately |
+| seek (ms) | hevc_1080p8.mkv → 90% | 2892 | 1016 | 1010 | 0.35x | FAIL (needs 5.70x more) | compare preroll and decoder restart costs separately |
+| seek frames out (frames) | hevc_1080p8.mkv → 90% | 88.00 | 88.00 | 88.00 | 1.00x | FAIL (needs 2.00x more) | compare preroll and decoder restart costs separately |
+| seek (ms) | hevc_4k10.mkv → 25% | 2113 | 1164 | 1165 | 0.55x | FAIL (needs 3.63x more) | compare preroll and decoder restart costs separately |
+| seek frames out (frames) | hevc_4k10.mkv → 25% | 25.00 | 25.00 | 25.00 | 1.00x | FAIL (needs 2.00x more) | compare preroll and decoder restart costs separately |
+| seek (ms) | hevc_4k10.mkv → 50% | 3758 | 1998 | 2041 | 0.53x | FAIL (needs 3.76x more) | compare preroll and decoder restart costs separately |
+| seek frames out (frames) | hevc_4k10.mkv → 50% | 49.00 | 49.00 | 49.00 | 1.00x | FAIL (needs 2.00x more) | compare preroll and decoder restart costs separately |
+| seek (ms) | hevc_4k10.mkv → 90% | 5862 | 3260 | 3272 | 0.56x | FAIL (needs 3.60x more) | compare preroll and decoder restart costs separately |
+| seek frames out (frames) | hevc_4k10.mkv → 90% | 88.00 | 88.00 | 88.00 | 1.00x | FAIL (needs 2.00x more) | compare preroll and decoder restart costs separately |
+| seek (ms) | jf_4k_av1_hdr10_40m.mp4 → 13.7s | 13855 | 1812 | 3209 | 0.13x | FAIL (needs 15.29x more) | compare preroll and decoder restart costs separately |
+| seek frames out (frames) | jf_4k_av1_hdr10_40m.mp4 → 13.7s | 91.00 | 91.00 | 181.00 | 1.00x | FAIL (needs 2.00x more) | compare preroll and decoder restart costs separately |
+| seek (ms) | av1_4k10.mkv → 50% (80 ms RTT, 5 MB/s) | 15163 | 1301 | 2738 | 0.09x | FAIL (needs 23.32x more) | compare preroll and decoder restart costs separately |
+| seek frames out (frames) | av1_4k10.mkv → 50% (80 ms RTT, 5 MB/s) | 32.00 | 2.00 | 121.00 | 0.06x | FAIL (needs 32.00x more) | compare preroll and decoder restart costs separately |
+| seek (ms) | h264_1080p8.mp4 → 50% (80 ms RTT, 5 MB/s) | 1700 | 866.5 | 545.4 | 0.51x | FAIL (needs 3.92x more) | compare preroll and decoder restart costs separately |
+| seek frames out (frames) | h264_1080p8.mp4 → 50% (80 ms RTT, 5 MB/s) | 62.00 | 62.00 | 62.00 | 1.00x | FAIL (needs 2.00x more) | compare preroll and decoder restart costs separately |
+| seek (ms) | hevc_4k10.mkv → 50% (80 ms RTT, 5 MB/s) | 3724 | 2206 | 2232 | 0.59x | FAIL (needs 3.38x more) | compare preroll and decoder restart costs separately |
+| seek frames out (frames) | hevc_4k10.mkv → 50% (80 ms RTT, 5 MB/s) | 49.00 | 49.00 | 49.00 | 1.00x | FAIL (needs 2.00x more) | compare preroll and decoder restart costs separately |
+| size (stripped) (MiB) | android-arm64 | 16.1 | 8.9 | – | 0.55x | FAIL (needs 3.61x more) | compare linked decoder sets and shared libraries |
+| size (stripped) (MiB) | android-arm64, app's Android set — PearTube without software AV1/HEVC (MediaCodec); FFmpeg keeps dav1d + hevc | 9.8 | 8.9 | – | 0.91x | FAIL (needs 2.21x more) | compare linked decoder sets and shared libraries |
+| size (stripped) (MiB) | linux-x86_64 | 20.0 | 14.9 | 14.9 | 0.75x | FAIL (needs 2.68x more) | compare linked decoder sets and shared libraries |
 
 | metric | rows | PASS | geomean advantage |
 |---|---:|---:|---:|
-| decode | 12 | 0 | 0.18x |
+| decode | 12 | 0 | 0.16x |
 | CPU-s / min | 12 | 0 | 0.14x |
-| peak RSS | 12 | 0 | 0.29x |
-| peak PSS | 12 | 0 | 0.29x |
-| open | 26 | 0 | 0.20x |
-| seek | 21 | 0 | 0.21x |
-| seek frames out | 10 | 0 | 0.50x |
-| size (stripped) | 3 | 0 | 0.90x |
+| peak RSS | 12 | 0 | 0.33x |
+| peak PSS | 12 | 0 | 0.33x |
+| open | 26 | 0 | 0.21x |
+| seek | 21 | 0 | 0.19x |
+| seek frames out | 21 | 0 | 0.35x |
+| size (stripped) | 3 | 0 | 0.72x |

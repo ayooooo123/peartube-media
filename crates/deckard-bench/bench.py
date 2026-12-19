@@ -25,13 +25,13 @@ SEEK_FRACTIONS = (0.25, 0.50, 0.90)
 
 # What could close each kind of gap, keyed by (metric, codec or "*").
 LEVERS = {
-    ("decode", "av1"): "dav1d is hand-written AVX2/NEON asm; pure-Rust av1 needs intrinsics across every DSP kernel (Av1DecodeProfile) and still lands near parity at best; 2x over dav1d only via hardware decode",
-    ("decode", "hevc"): "SIMD for HEVC MC/IDCT/deblock/SAO (FFmpeg has x86 asm for each); 2x over libavcodec needs hardware decode",
-    ("decode", "h264"): "SIMD MC/IDCT/deblock + CABAC fast path; 2x over libavcodec's asm needs hardware decode",
-    ("seek", "*"): "decode only the reference closure of the target (SeekDependencyClosure), skip non-reference frames before it, no pipeline restart",
-    ("open", "*"): "fewer round trips before the first frame: coalesced header/index reads, start decoding before the index (P2POpenSeekIO)",
-    ("memory", "*"): "fewer frames in flight (decoder pool + lane depth), no per-frame copies (pixfmt)",
-    ("size", "*"): "drop decoders/containers the app never routes to software; opt-level z on cold crates already applied",
+    ("decode", "av1"): "profile motion compensation, inverse transforms and loop filters",
+    ("decode", "hevc"): "profile motion compensation, transforms, deblocking and SAO",
+    ("decode", "h264"): "profile motion compensation, transforms, deblocking and CABAC",
+    ("seek", "*"): "compare preroll and decoder restart costs separately",
+    ("open", "*"): "measure time to first packet and time to first decoded picture separately",
+    ("memory", "*"): "measure retained packets, decoder buffers and pictures in flight",
+    ("size", "*"): "compare linked decoder sets and shared libraries",
 }
 
 
@@ -266,7 +266,8 @@ def report(work):
     files = meta["files"]
     rows = []
     native = meta.get("backend") == "stock libavcodec"
-    decode_total = decode_valid = decode_matches = 0
+    decode_total = decode_matches = 0
+    throughput_ratios, cpu_ratios = [], []
 
     def add(metric, label, codec, unit, lower_better, pt, dk, st, bad, note=""):
         adv = None if bad or not pt or not dk else (dk / pt if lower_better else pt / dk)
@@ -304,7 +305,8 @@ def report(work):
             add("CPU-s / min", label, codec, "s", True, cpu["pt"], cpu["deckard"], cpu["stock"], bad)
             decode_total += 1
             if not bad:
-                decode_valid += 1
+                throughput_ratios.append(fps["pt"] / fps["deckard"])
+                cpu_ratios.append(cpu["pt"] / cpu["deckard"])
                 if fps["pt"] >= fps["deckard"] and cpu["pt"] <= cpu["deckard"]:
                     decode_matches += 1
 
@@ -323,16 +325,39 @@ def report(work):
             mb = lambda v: v / 2**20 if v else None
             add("size (stripped)", target, "*", "MiB", True, mb(pt), mb(dk), mb(st), "", s.get("note", ""))
 
-    out = []
+    valid = [r for r in rows if r["adv"] is not None]
+    passed = sum(r["adv"] >= 2.0 for r in valid)
+    out = [
+        "# PearTube vs Deckard’s FFmpeg fork — CPU playback",
+        "",
+        f"**{passed} of {len(rows)} metrics reached 2×** ({len(valid)} valid). "
+        "Compare the unpaced headless player with a software decode loop, not the Windows app or a renderer. "
+        "See `crates/deckard-bench/run.sh` for the pinned libraries, fixtures and build flags.",
+        "",
+        "PT advantage is PearTube fps divided by Deckard fps, or Deckard cost divided by PearTube cost. "
+        "CPU time includes all process threads. Seek timings measure cold landings, not cached previews. "
+        "Count output pictures separately: a decoder can process reference pictures without outputting them.",
+        "",
+    ]
+    if native:
+        out.append("Opt-in build: the engine uses stock libavcodec for H.264 and HEVC, and libdav1d for AV1. "
+                   "Linux size includes the engine and its linked FFmpeg libraries.")
+        out.append("")
     out.append(f"Machine: {meta.get('cpu')} ({meta.get('nproc')} threads), software decode on both sides. "
                f"n = {meta.get('n')} per side per case, alternating order, medians.")
     if "warmup" in meta:
         out.append(f"PearTube: {meta['backend']}. Decode timing starts after {meta['warmup']} frames "
                    "(16 checked by MD5, then one unmeasured frame on each side).")
     if decode_total:
+        out.append("")
+        if throughput_ratios:
+            out.append(f"Relative to Deckard, PearTube delivered {statistics.geometric_mean(throughput_ratios):.2%} "
+                       f"of the throughput and used {statistics.geometric_mean(cpu_ratios):.2%} of the CPU time "
+                       "for the same video duration (geometric means of valid case medians).")
         out.append(f"CPU parity: {decode_matches}/{decode_total} cases met or beat Deckard on both fps and CPU time "
-                   f"({decode_valid} valid). PASS below requires 2× on the individual metric.")
-    out.append(f"Load: start `{meta.get('uptime_start')}`; end `{meta.get('uptime_end')}`.")
+                   f"({len(throughput_ratios)} valid). Compare the unrounded medians. PASS below requires 2× on the individual metric.")
+        out.append("")
+    out.append(f"Last batch: start `{meta.get('uptime_start')}`; end `{meta.get('uptime_end')}`.")
     loads = [r["load1"] for e in db["runs"].values() for s in SIDES for r in e["runs"][s] if "load1" in r]
     if loads:
         out.append(f"1-min load at each run start: min {min(loads):.1f}, median {statistics.median(loads):.1f}, max {max(loads):.1f}.")

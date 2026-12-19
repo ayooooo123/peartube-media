@@ -130,6 +130,10 @@ cargo test -p player
 # Fetch pinned archive samples first with: sh corpus/fetch-samples.sh
 cargo run --release -p e2e -- [--filter <name>] [--fuzz]
 
+# Rebuild the CPU comparison from the saved runs. No video files or compilation required.
+python3 crates/deckard-bench/bench.py crates/deckard-bench/results --report-only
+python3 crates/deckard-bench/bench.py crates/deckard-bench/results/native --report-only
+
 # Software decoder speed audit (×real-time + frame/PCM verification)
 cargo run --release -p perf -- --out target/perf/perf.json [--threads auto] [--filter <name>]
 
