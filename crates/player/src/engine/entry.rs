@@ -1810,7 +1810,7 @@ mod tests {
                 .unwrap();
             assert!(status.success(), "encode {name}");
             let (stream, packets) = video_packets(&path);
-            let _ = std::fs::remove_file(&path);
+            std::fs::remove_file(&path).expect("remove temp fixture");
             let all = decode_md5(&stream, &packets, &vec![true; packets.len()]);
             assert_eq!(all.len(), 300, "{name}: complete decode");
             let mut order: Vec<i64> = all.iter().map(|(pts, _)| pts.unwrap()).collect();
