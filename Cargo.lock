@@ -603,6 +603,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "deckard-bench"
+version = "0.4.1"
+dependencies = [
+ "codecs",
+ "libc",
+ "oxideav-core",
+ "player",
+]
+
+[[package]]
 name = "demux-asf"
 version = "0.4.1"
 dependencies = [
