@@ -118,7 +118,10 @@ impl Run {
         let opened_at = current_monotonic_ns();
         let player = Player::open(url, backend.clone(), ctx,
             PlayerOptions { realtime: false, ..PlayerOptions::default() },
-            move |event| { let _ = tx.send(event); });
+            move |event| {
+                // The receiver is gone only once the run is over; later events are moot.
+                if tx.send(event).is_err() {}
+            });
         Run { player, backend, events, opened_at }
     }
 
