@@ -11,8 +11,9 @@ use audio_trim::{Pcm, Trimmer};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
 use oxideav_core::{
-    ChannelLayout, CodecParameters, Decoder, Demuxer, Frame, MediaType, Packet, PacketMetadata, ProbeData, RuntimeContext,
-    OutputParamsWatch, SampleFormat, StreamInfo, TimeBase, VideoFrame, PROBE_SCORE_EXTENSION,
+    ChannelLayout, CodecParameters, DecodedFrame, Decoder, Demuxer, Frame, MediaType, Packet, PacketMetadata,
+    ProbeData, RuntimeContext, OutputParamsWatch, SampleFormat, StreamInfo, TimeBase, VideoFrame, VideoPicture,
+    PROBE_SCORE_EXTENSION,
 };
 
 mod aspect;
@@ -3876,8 +3877,52 @@ fn next_producer_id() -> ProducerId {
     ProducerId(NEXT_PRODUCER_ID.fetch_add(1, Ordering::Relaxed))
 }
 
+enum SoftwareFrame {
+    Owned(VideoFrame),
+    Picture(Box<dyn VideoPicture>),
+}
+
+impl SoftwareFrame {
+    fn from_decoded(output: DecodedFrame) -> Option<Self> {
+        match output {
+            DecodedFrame::Owned(Frame::Video(frame)) => Some(Self::Owned(frame)),
+            DecodedFrame::Picture(picture) => Some(Self::Picture(picture)),
+            _ => None,
+        }
+    }
+
+    fn pts(&self) -> Option<i64> {
+        match self {
+            Self::Owned(frame) => frame.pts,
+            Self::Picture(picture) => picture.pts(),
+        }
+    }
+
+    fn into_owned(self) -> VideoFrame {
+        match self {
+            Self::Owned(frame) => frame,
+            Self::Picture(picture) => picture.to_video_frame(),
+        }
+    }
+
+    fn push(self, sink: &mut dyn VideoSink, producer: ProducerId, pts: Duration)
+        -> (Result<(), VideoError>, Option<Self>)
+    {
+        match self {
+            Self::Owned(frame) => {
+                let mut input = Some(frame);
+                (sink.push_frame(producer, &mut input, pts), input.map(Self::Owned))
+            }
+            Self::Picture(picture) => {
+                let mut input = Some(picture);
+                (sink.push_picture(producer, &mut input, pts), input.map(Self::Picture))
+            }
+        }
+    }
+}
+
 enum RetainedFramePayload {
-    Frame(VideoFrame),
+    Frame(SoftwareFrame),
     Prepared {
         token: PreparedFrameId,
         latched_discard: bool,
@@ -4761,10 +4806,16 @@ impl VideoSession {
         };
         let pts = retained.pts;
 
-        if matches!(retained.payload, RetainedFramePayload::Frame(_)) {
+        let prepare = match &retained.payload {
+            RetainedFramePayload::Frame(SoftwareFrame::Owned(_)) => true,
+            RetainedFramePayload::Frame(SoftwareFrame::Picture(_)) => !sink.accepts_pictures(),
+            RetainedFramePayload::Prepared { .. } => false,
+        };
+        if prepare {
             let mut retained_val = self.retained_frame.take().unwrap();
             let RetainedFramePayload::Frame(frame) = retained_val.payload else { unreachable!() };
-            let mut frame_opt = Some(frame);
+            // Materialize once for legacy sinks, including across retries.
+            let mut frame_opt = Some(frame.into_owned());
             match sink.prepare_frame(self.producer, &mut frame_opt, pts) {
                 Ok(token) => {
                     retained_val.payload = RetainedFramePayload::Prepared {
@@ -4774,13 +4825,13 @@ impl VideoSession {
                     self.retained_frame = Some(retained_val);
                 }
                 Err(VideoError::Unsupported) => {
-                    retained_val.payload = RetainedFramePayload::Frame(frame_opt.unwrap());
+                    retained_val.payload = RetainedFramePayload::Frame(SoftwareFrame::Owned(frame_opt.unwrap()));
                     self.retained_frame = Some(retained_val);
                 }
                 Err(VideoError::Sink(SinkError::WouldBlock))
                 | Err(VideoError::Superseded)
                 | Err(VideoError::Sink(SinkError::Unavailable)) => {
-                    retained_val.payload = RetainedFramePayload::Frame(frame_opt.unwrap());
+                    retained_val.payload = RetainedFramePayload::Frame(SoftwareFrame::Owned(frame_opt.unwrap()));
                     self.retained_frame = Some(retained_val);
                     shared.video_wait_retry();
                     return PresentOutcome::NeedsPump;
@@ -4914,8 +4965,7 @@ impl VideoSession {
                 }
             }
             RetainedFramePayload::Frame(frame) => {
-                let mut frame_opt = Some(frame);
-                let result = sink.push_frame(self.producer, &mut frame_opt, pts);
+                let (result, frame_opt) = frame.push(sink, self.producer, pts);
                 #[cfg(target_os = "macos")]
                 drop(timing);
                 match result {
@@ -4951,9 +5001,9 @@ impl VideoSession {
             return Ok(true);
         }
         let Some(decoder) = self.sw_decoder.as_mut() else { return Ok(false) };
-        let recv = std::panic::catch_unwind(AssertUnwindSafe(|| decoder.receive_frame()));
+        let recv = std::panic::catch_unwind(AssertUnwindSafe(|| decoder.receive_decoded()));
         match recv {
-            Ok(Ok(Frame::StreamParams(params))) => {
+            Ok(Ok(DecodedFrame::Owned(Frame::StreamParams(params)))) => {
                 let mut changed = self.output_watch.observe(decoder.as_ref(), &mut self.decoded_params);
                 changed |= self.decoded_params.merge_output_params(&params);
                 if changed {
@@ -4963,7 +5013,8 @@ impl VideoSession {
                 // No picture: preserve packet PTS, seek credit and frame counts.
                 Ok(true)
             }
-            Ok(Ok(Frame::Video(vf))) => {
+            Ok(Ok(output)) => {
+                let Some(mut vf) = SoftwareFrame::from_decoded(output) else { return Ok(true) };
                 let mut format_changed = self.output_watch.observe(decoder.as_ref(), &mut self.decoded_params);
                 // Older fork decoders still override only the narrow hooks and
                 // leave generation at zero. Their emitted-frame reports remain
@@ -4978,14 +5029,13 @@ impl VideoSession {
                     format_changed |= self.decoded_params.pixel_format != Some(format);
                     self.decoded_params.pixel_format = Some(format);
                 }
-                let mut vf = vf;
                 if let Some(fel) = self.fel_composer.as_mut() {
                     let (bw, bh) = (
                         self.decoded_params.width.unwrap_or(0),
                         self.decoded_params.height.unwrap_or(0),
                     );
-                    if let Some(composed) = fel.compose_if_ready(&vf, bw, bh) {
-                        vf = composed;
+                    if let Some(composed) = fel.compose_if_ready(&mut vf, bw, bh) {
+                        vf = SoftwareFrame::Owned(composed);
                         format_changed |=
                             self.decoded_params.pixel_format != Some(oxideav_core::PixelFormat::Yuv420P16Le);
                         self.decoded_params.pixel_format = Some(oxideav_core::PixelFormat::Yuv420P16Le);
@@ -4994,7 +5044,7 @@ impl VideoSession {
                 format_changed |= self.frame_format.is_none();
 
                 let seed = self.packet_pts_seed.take();
-                let ticks = self.frame_clock.time(vf.pts, seed);
+                let ticks = self.frame_clock.time(vf.pts(), seed);
                 let frame_pts_secs = stream.time_base.seconds_of(ticks).max(0.0);
                 let pts = Duration::from_secs_f64(frame_pts_secs);
                 if format_changed {
@@ -5007,7 +5057,7 @@ impl VideoSession {
                 {
                     // Neither inferred timestamps nor internal recovery can buy more time.
                     if origin == SeekOrigin::User {
-                        if vf.pts.is_some() {
+                        if vf.pts().is_some() {
                             self.note_preroll_progress(ticks, shared.active_now());
                         }
                         if !format_changed && shared.seek_gen.load(Ordering::SeqCst) == self.seek_generation {
@@ -5063,7 +5113,6 @@ impl VideoSession {
                 });
                 Ok(true)
             }
-            Ok(Ok(_)) => Ok(true),
             Ok(Err(oxideav_core::Error::NeedMore)) => Ok(false),
             Ok(Err(oxideav_core::Error::Eof)) => Ok(false),
             Ok(Err(e)) => Err(format!("video decoder error: {e}")),
@@ -6487,7 +6536,7 @@ mod vc1_fps_tests {
 struct FelSoftwareComposer {
     el_decoder: Box<dyn Decoder>,
     framing: crate::headers::codec::Framing,
-    pending_el: VecDeque<VideoFrame>,
+    pending_el: VecDeque<SoftwareFrame>,
     pending_rpu: VecDeque<(Option<i64>, crate::headers::dovi_rpu::ParsedRpu)>,
     el_dims: Option<(u32, u32)>,
 }
@@ -6525,14 +6574,15 @@ impl FelSoftwareComposer {
 
     fn drain_el(&mut self) {
         loop {
-            match std::panic::catch_unwind(AssertUnwindSafe(|| self.el_decoder.receive_frame())) {
-                Ok(Ok(Frame::Video(evf))) => {
+            match std::panic::catch_unwind(AssertUnwindSafe(|| self.el_decoder.receive_decoded())) {
+                Ok(Ok(DecodedFrame::Owned(Frame::StreamParams(_)))) => continue,
+                Ok(Ok(output)) => {
+                    let Some(evf) = SoftwareFrame::from_decoded(output) else { break };
                     if let Some((w, h)) = self.el_decoder.output_video_dimensions() {
                         self.el_dims = Some((w, h));
                     }
                     self.pending_el.push_back(evf);
                 }
-                Ok(Ok(Frame::StreamParams(_))) => continue,
                 _ => break,
             }
         }
@@ -6543,24 +6593,28 @@ impl FelSoftwareComposer {
         self.drain_el();
     }
 
-    fn compose_if_ready(&mut self, bl_vf: &VideoFrame, bl_w: u32, bl_h: u32) -> Option<VideoFrame> {
+    fn compose_if_ready(&mut self, bl_vf: &mut SoftwareFrame, bl_w: u32, bl_h: u32) -> Option<VideoFrame> {
         if bl_w == 0 || bl_h == 0 {
             return None;
         }
-        let el_pos = if let Some(bpts) = bl_vf.pts {
-            self.pending_el.iter().position(|e| e.pts == Some(bpts)).or(Some(0))
+        let el_pos = if let Some(bpts) = bl_vf.pts() {
+            self.pending_el.iter().position(|e| e.pts() == Some(bpts)).or(Some(0))
         } else {
             Some(0)
         }?;
         let el_vf = self.pending_el.remove(el_pos)?;
-        let rpu_pos = if let Some(bpts) = bl_vf.pts {
+        let rpu_pos = if let Some(bpts) = bl_vf.pts() {
             self.pending_rpu.iter().position(|(p, _)| *p == Some(bpts)).or(Some(0))
         } else {
             Some(0)
         }?;
         let (_, rpu) = self.pending_rpu.remove(rpu_pos)?;
         let (ew, eh) = self.el_dims.unwrap_or(((bl_w / 2).max(1), (bl_h / 2).max(1)));
-        crate::headers::dovi_rpu::reconstruct_fel_frame(bl_vf, &el_vf, &rpu, bl_w, bl_h, ew, eh)
+        if let SoftwareFrame::Picture(picture) = bl_vf {
+            *bl_vf = SoftwareFrame::Owned(picture.to_video_frame());
+        }
+        let SoftwareFrame::Owned(bl) = bl_vf else { unreachable!() };
+        crate::headers::dovi_rpu::reconstruct_fel_frame(bl, &el_vf.into_owned(), &rpu, bl_w, bl_h, ew, eh)
     }
 }
 

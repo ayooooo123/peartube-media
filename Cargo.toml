@@ -199,7 +199,7 @@ oxideav-av1 = { git = "https://github.com/ayooooo123/oxideav-av1", rev = "687a4c
 oxideav-avi = { git = "https://github.com/ayooooo123/oxideav-avi", rev = "9037cab908b256f8d9015c718f4fdbca3451fee3" }
 oxideav-basic = { git = "https://github.com/ayooooo123/oxideav-basic", rev = "7d583cae7b851487863551a397026ad4a0005d00" }
 oxideav-cinepak = { git = "https://github.com/ayooooo123/oxideav-cinepak", rev = "976fac21a94261f8e726cf71fbe223f5dc007c0c" }
-oxideav-core = { git = "https://github.com/ayooooo123/oxideav-core", rev = "de3aa65036ce1392582f9151760471e3150454fb" }
+oxideav-core = { git = "https://github.com/ayooooo123/oxideav-core", rev = "d6a7bbe05e08f05888d395995da9ec724e08d1dc" }
 oxideav-dirac = { git = "https://github.com/ayooooo123/oxideav-dirac", rev = "d113888dde629bd4411bdd9540d5d80ffe5116c4" }
 oxideav-dvd = { git = "https://github.com/OxideAV/oxideav-dvd", rev = "d54cea5381c72bbfb36be58167c60acf8ce87e18" }
 oxideav-flac = { git = "https://github.com/OxideAV/oxideav-flac", rev = "e85946caedf129ad7db7ed055772f167e84df6af" }

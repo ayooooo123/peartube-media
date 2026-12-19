@@ -21,6 +21,9 @@ impl Decoder for Counted {
         self.0.send_packet(packet)
     }
     fn receive_frame(&mut self) -> oxideav_core::Result<Frame> { self.0.receive_frame() }
+    fn receive_decoded(&mut self) -> oxideav_core::Result<oxideav_core::DecodedFrame> {
+        self.0.receive_decoded()
+    }
     fn flush(&mut self) -> oxideav_core::Result<()> { self.0.flush() }
     fn reset(&mut self) -> oxideav_core::Result<()> { self.0.reset() }
     fn output_video_dimensions(&self) -> Option<(u32, u32)> { self.0.output_video_dimensions() }
@@ -30,6 +33,14 @@ impl Decoder for Counted {
 fn counted(params: &CodecParameters) -> oxideav_core::Result<Box<dyn Decoder>> {
     SENT.store(0, Ordering::SeqCst);
     Ok(Box::new(Counted(codecs::context().codecs.first_decoder(params)?)))
+}
+
+#[cfg(feature = "ffmpeg")]
+fn native(params: &CodecParameters) -> oxideav_core::Result<Box<dyn Decoder>> {
+    let mut ctx = RuntimeContext::new();
+    player::ffmpeg::register(&mut ctx);
+    SENT.store(0, Ordering::SeqCst);
+    Ok(Box::new(Counted(ctx.codecs.first_decoder(params)?)))
 }
 
 fn wait(player: &Player, done: impl Fn() -> bool) {
@@ -43,28 +54,36 @@ fn wait(player: &Player, done: impl Fn() -> bool) {
 
 #[test]
 fn backwards_scrub_reuses_preroll_then_resumes_once_at_the_right_picture() {
-    scrub("scrub", "bframes=0");
-    scrub("scrub_sparse", "bframes=2:b-adapt=0:b-pyramid=none");
+    for (name, bframes) in [("scrub", "bframes=0"), ("scrub_sparse", "bframes=2:b-adapt=0:b-pyramid=none")] {
+        scrub(name, bframes, counted, false);
+        #[cfg(feature = "ffmpeg")]
+        scrub(name, bframes, native, false);
+    }
+    #[cfg(feature = "ffmpeg")]
+    scrub("scrub_eviction", "bframes=0", native, true);
 }
 
-fn scrub(name: &str, bframes: &str) {
+fn scrub(name: &str, bframes: &str, decoder: oxideav_core::DecoderFactory, eviction: bool) {
+    let size = if eviction { "1920x1080" } else { "128x80" };
     let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.mkv"));
     assert!(Command::new(refcheck::system_ffmpeg())
-        .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=128x80:rate=10:duration=3.2",
+        .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", &format!("testsrc2=size={size}:rate=10:duration=3.2"),
             "-c:v", "libx264", "-x264-params", &format!("keyint=20:scenecut=0:{bframes}")])
         .arg(&path).status().unwrap().success());
     let url = path.to_str().unwrap();
+    let mut ctx = RuntimeContext::new();
+    ctx.codecs.register(CodecInfo::new(CodecId::new("h264")).decoder(decoder));
+    codecs::register_all(&mut ctx);
+    let ctx = Arc::new(ctx);
     let reference = Headless::new();
-    let uninterrupted = Player::open(url, reference.clone(), Arc::new(codecs::context()),
+    let reference_ctx = if eviction { ctx.clone() } else { Arc::new(codecs::context()) };
+    let uninterrupted = Player::open(url, reference.clone(), reference_ctx,
         PlayerOptions { realtime: false, ..PlayerOptions::default() }, |_| {});
     wait(&uninterrupted, || uninterrupted.state().ended);
+    drop(uninterrupted);
     let reference = &reference.capture().video[0];
     assert_eq!(reference.pts.len(), 32);
 
-    let mut ctx = RuntimeContext::new();
-    ctx.codecs.register(CodecInfo::new(CodecId::new("h264")).decoder(counted));
-    codecs::register_all(&mut ctx);
-    let ctx = Arc::new(ctx);
     let open = || {
         let backend = Headless::new();
         let player = Player::open(url, backend.clone(), ctx.clone(), PlayerOptions::default(), |_| {});
@@ -97,6 +116,13 @@ fn scrub(name: &str, bframes: &str) {
         seek(&player, &backend, 900, true); // reference P
         // B pictures 4 and 5 were skipped: don't substitute P picture 6.
         seek(&player, &backend, 410, false);
+        return;
+    }
+    if eviction {
+        // Seventeen native 1080p pictures exceed 32 MiB but not the 64-picture
+        // count cap. Recent pictures hit; the oldest must be decoded again.
+        seek(&player, &backend, 1410, true);
+        seek(&player, &backend, 100, false);
         return;
     }
     seek(&player, &backend, 1010, true); // between frame timestamps

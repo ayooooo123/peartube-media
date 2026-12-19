@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use parking_lot::{Mutex, MutexGuard};
 
-use oxideav_core::{Packet, PixelFormat, VideoFrame};
+use oxideav_core::{Packet, PixelFormat, VideoFrame, VideoPicture};
 
 use crate::backend::{
     AudioOutputMode, AudioSink, Backend, Clock, PcmFormat, PcmSlice, ProducerId, SinkError,
@@ -737,6 +737,37 @@ struct HeadlessVideoSink {
 }
 
 impl HeadlessVideoSink {
+    fn capture_frame<T>(&self, producer: ProducerId, input: &mut Option<T>, pts: Duration,
+        hash: impl FnOnce(&T) -> md5::Digest) -> Result<(), VideoError>
+    {
+        let current = self.active(producer)?;
+        if self.sealed {
+            return Err(SinkError::Fatal("video input already sealed".into()).into());
+        }
+        if self.mode != Some(VideoMode::Frames) { return Err(SinkError::WouldBlock.into()); }
+        let VideoTarget::Frames { ready, .. } = &current.target else { return Err(VideoError::Unsupported) };
+        let frame = input.as_ref().ok_or_else(|| SinkError::Fatal("missing video frame".into()))?;
+        let Some(mut inner) = self.inner.try_video(&current.control) else {
+            return Err(SinkError::WouldBlock.into());
+        };
+        let md5_limit = inner.md5_limit;
+        let vc = inner.video.iter_mut().find(|v| v.stream == self.stream_index)
+            .ok_or_else(|| SinkError::Fatal("video capture not configured".into()))?;
+        let shown_at = current_monotonic_ns();
+        let since_flush = vc.frame_md5.len() - vc.flushes.last().copied().unwrap_or(0);
+        vc.frame_md5.push(if md5_limit.is_none_or(|limit| since_flush < limit) {
+            format!("{:x}", hash(frame))
+        } else {
+            String::new()
+        });
+        vc.pts.push(pts);
+        vc.shown_at.push(shown_at);
+        drop(inner);
+        drop(input.take());
+        ready.ready(pts);
+        Ok(())
+    }
+
     fn active(&self, producer: ProducerId) -> Result<&VideoRequest, VideoError> {
         self.request.as_ref().filter(|request| request.producer == producer
             && !request.control.cancelled(producer, request.seek_generation)
@@ -814,32 +845,25 @@ impl VideoSink for HeadlessVideoSink {
     fn push_frame(&mut self, producer: ProducerId, input: &mut Option<VideoFrame>,
         pts: Duration) -> Result<(), VideoError>
     {
-        let current = self.active(producer)?;
-        if self.sealed {
-            return Err(SinkError::Fatal("video input already sealed".into()).into());
-        }
-        if self.mode != Some(VideoMode::Frames) { return Err(SinkError::WouldBlock.into()); }
-        let VideoTarget::Frames { ready, .. } = &current.target else { return Err(VideoError::Unsupported) };
-        let frame = input.as_ref().ok_or_else(|| SinkError::Fatal("missing video frame".into()))?;
-        let Some(mut inner) = self.inner.try_video(&current.control) else {
-            return Err(SinkError::WouldBlock.into());
-        };
-        let md5_limit = inner.md5_limit;
-        let vc = inner.video.iter_mut().find(|v| v.stream == self.stream_index)
-            .ok_or_else(|| SinkError::Fatal("video capture not configured".into()))?;
-        let shown_at = current_monotonic_ns();
-        let since_flush = vc.frame_md5.len() - vc.flushes.last().copied().unwrap_or(0);
-        vc.frame_md5.push(if md5_limit.is_none_or(|limit| since_flush < limit) {
-            format!("{:x}", md5::compute(&pack_frame(frame, self.pixel_format, self.width, self.height)))
-        } else {
-            String::new()
-        });
-        vc.pts.push(pts);
-        vc.shown_at.push(shown_at);
-        drop(inner);
-        drop(input.take());
-        ready.ready(pts);
-        Ok(())
+        self.capture_frame(producer, input, pts, |frame| {
+            md5::compute(pack_frame(frame, self.pixel_format, self.width, self.height))
+        })
+    }
+
+    fn accepts_pictures(&self) -> bool { true }
+
+    fn push_picture(&mut self, producer: ProducerId, input: &mut Option<Box<dyn VideoPicture>>,
+        pts: Duration) -> Result<(), VideoError>
+    {
+        self.capture_frame(producer, input, pts, |picture| {
+            let mut md5 = md5::Context::new();
+            for plane in 0..picture.plane_count() {
+                for y in 0..picture.rows(plane) {
+                    md5.consume(picture.row(plane, y).expect("missing image row"));
+                }
+            }
+            md5.compute()
+        })
     }
 
     fn present_from(&mut self, producer: ProducerId, _: Duration) -> Result<(), VideoError> {

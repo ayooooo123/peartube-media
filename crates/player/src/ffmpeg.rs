@@ -8,8 +8,8 @@ use std::ptr::{self, NonNull};
 
 use oxideav_core::{
     CodecCapabilities, CodecId, CodecInfo, CodecParameters, ColorPrimaries, ColorRange,
-    ColorSignal, Decoder, Error, Frame, MatrixCoefficients, Packet, PixelFormat, Result,
-    RuntimeContext, TransferCharacteristics, VideoFrame, VideoPlane,
+    ColorSignal, DecodedFrame, Decoder, Error, Frame, MatrixCoefficients, Packet, PixelFormat,
+    Result, RuntimeContext, TransferCharacteristics, VideoPicture,
 };
 
 /// Prefer the native CPU implementation for these codec IDs. Other codecs
@@ -36,7 +36,12 @@ struct Picture {
     width: c_int,
     height: c_int,
     lines: [c_int; 4],
-    sizes: [usize; 4],
+    strides: [c_int; 4],
+    data: [*const u8; 4],
+    buffers: [*mut c_void; 4],
+    rows: [usize; 4],
+    planes: usize,
+    retained: usize,
     range: u8,
     primaries: u8,
     transfer: u8,
@@ -66,9 +71,51 @@ unsafe extern "C" {
         discard: c_int,
     ) -> c_int;
     fn pt_av_receive(d: *mut c_void, out: *mut Picture) -> c_int;
-    fn pt_av_copy(d: *mut c_void, plane: c_int, dst: *mut u8, stride: c_int, len: usize) -> c_int;
+    fn pt_av_release(picture: *mut Picture);
     fn pt_av_reset(d: *mut c_void);
     fn av_strerror(err: c_int, buf: *mut c_char, len: usize) -> c_int;
+}
+
+// SAFETY: the moved AVBufferRefs keep the immutable, decoded pixels alive
+// independently of the decoder. FFmpeg permits unref on another thread.
+unsafe impl Send for Picture {}
+
+impl Drop for Picture {
+    fn drop(&mut self) {
+        // SAFETY: one release per successful receive, after all row borrows.
+        unsafe { pt_av_release(self) };
+    }
+}
+
+impl VideoPicture for Picture {
+    fn pts(&self) -> Option<i64> {
+        (self.pts != i64::MIN).then_some(self.pts)
+    }
+
+    fn plane_count(&self) -> usize {
+        self.planes
+    }
+
+    fn rows(&self, plane: usize) -> usize {
+        self.rows.get(plane).copied().unwrap_or(0)
+    }
+
+    fn row(&self, plane: usize, row: usize) -> Option<&[u8]> {
+        if row >= self.rows(plane) {
+            return None;
+        }
+        let offset = row as isize * self.strides[plane] as isize;
+        // SAFETY: pt_av_receive checked the first and last visible rows
+        // against the same retained buffer and bounded the signed offset.
+        // Only the visible bytes are initialized, not the stride gap.
+        Some(unsafe {
+            std::slice::from_raw_parts(self.data[plane].offset(offset), self.lines[plane] as usize)
+        })
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.retained.saturating_add(size_of::<Self>())
+    }
 }
 
 fn status(code: c_int) -> Result<()> {
@@ -124,7 +171,7 @@ struct SoftwareDecoder {
     handle: NonNull<c_void>,
     output: CodecParameters,
     generation: u64,
-    pending: Option<VideoFrame>,
+    pending: Option<DecodedFrame>,
     byte_limit: u64,
 }
 
@@ -196,8 +243,15 @@ impl Decoder for SoftwareDecoder {
     }
 
     fn receive_frame(&mut self) -> Result<Frame> {
+        match self.receive_decoded()? {
+            DecodedFrame::Owned(frame) => Ok(frame),
+            DecodedFrame::Picture(picture) => Ok(Frame::Video(picture.to_video_frame())),
+        }
+    }
+
+    fn receive_decoded(&mut self) -> Result<DecodedFrame> {
         if let Some(frame) = self.pending.take() {
-            return Ok(Frame::Video(frame));
+            return Ok(frame);
         }
         let d = self.handle.as_ptr();
         let mut picture = MaybeUninit::uninit();
@@ -208,37 +262,16 @@ impl Decoder for SoftwareDecoder {
             let format = pixel_format(CStr::from_ptr(p.format))?;
             (p, format)
         };
+        // Apply the original packed-frame budget even if nobody requests a copy.
         let mut remaining = self.byte_limit;
-        let mut planes = Vec::with_capacity(3);
-        for (i, len) in p.sizes.into_iter().enumerate() {
-            if len == 0 {
-                break;
-            }
+        for i in 0..p.planes {
             remaining = remaining
-                .checked_sub(len as u64)
+                .checked_sub(p.rows[i] as u64 * p.lines[i] as u64)
                 .ok_or_else(|| Error::resource_exhausted("libavcodec frame bytes"))?;
-            let mut data = Vec::with_capacity(len);
-            // SAFETY: the same AVFrame is held until the next receive/reset. The shim
-            // checks the row geometry and initializes exactly `len` bytes on success.
-            unsafe {
-                status(pt_av_copy(
-                    d,
-                    i as c_int,
-                    data.as_mut_ptr(),
-                    p.lines[i],
-                    len,
-                ))?;
-                data.set_len(len);
-            }
-            planes.push(VideoPlane {
-                stride: p.lines[i] as usize,
-                data,
-            });
         }
-        let frame = VideoFrame {
-            pts: (p.pts != i64::MIN).then_some(p.pts),
-            planes,
-        };
+        // Stride padding and cropped rows count against the same plane budget.
+        // Keep only the packed pixels if the larger allocation cannot escape.
+        let retain_buffers = p.retained as u64 <= self.byte_limit;
         let color = ColorSignal::new(
             match p.range {
                 1 => ColorRange::Limited,
@@ -258,12 +291,19 @@ impl Decoder for SoftwareDecoder {
         self.output.height = Some(dimensions.1);
         self.output.pixel_format = Some(format);
         self.output.color_signal = color;
+        let frame = if retain_buffers {
+            DecodedFrame::Picture(Box::new(p))
+        } else {
+            DecodedFrame::Owned(Frame::Video(p.to_video_frame()))
+        };
         if changed {
             self.generation = self.generation.wrapping_add(1);
             self.pending = Some(frame);
-            return Ok(Frame::StreamParams(Box::new(self.output.clone())));
+            return Ok(DecodedFrame::Owned(Frame::StreamParams(Box::new(
+                self.output.clone(),
+            ))));
         }
-        Ok(Frame::Video(frame))
+        Ok(frame)
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -273,7 +313,7 @@ impl Decoder for SoftwareDecoder {
 
     fn reset(&mut self) -> Result<()> {
         self.pending = None;
-        // SAFETY: no native frame has escaped to a caller.
+        // SAFETY: outstanding pictures own references independent of the decoder.
         unsafe { pt_av_reset(self.handle.as_ptr()) };
         Ok(())
     }

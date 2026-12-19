@@ -9,7 +9,7 @@
 //! in software and hands it frames. Either way the video is presented on
 //! the master clock. Subtitles arrive as positioned RGBA images.
 
-use oxideav_core::{ChannelLayout, CodecParameters, Packet, SampleFormat, VideoFrame};
+use oxideav_core::{ChannelLayout, CodecParameters, Packet, SampleFormat, VideoFrame, VideoPicture};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -444,6 +444,17 @@ pub trait VideoSink: Send {
         pts: Duration, random_access: bool) -> Result<(), VideoError>;
     fn push_frame(&mut self, producer: ProducerId, frame: &mut Option<VideoFrame>,
         pts: Duration) -> Result<(), VideoError>;
+    /// Opt in to read-only decoder pictures instead of preparing owned
+    /// frames. Must remain stable for the producer. Ordinary owned frames
+    /// still use `prepare_frame` and `push_frame`.
+    fn accepts_pictures(&self) -> bool { false }
+    /// Same admission and ownership rules as `push_frame`. On success take
+    /// the picture, which may be moved to a bounded renderer queue. Its
+    /// visible row slices stay valid for the lifetime of the picture.
+    fn push_picture(&mut self, _producer: ProducerId, _picture: &mut Option<Box<dyn VideoPicture>>,
+        _pts: Duration) -> Result<(), VideoError> {
+        Err(VideoError::Unsupported)
+    }
     /// Optionally take a frame for preparation before the engine's due-time
     /// wait. Success consumes it and keeps the shared input credit charged.
     /// No picture may be posted until `decide_frame` grants Present. Every

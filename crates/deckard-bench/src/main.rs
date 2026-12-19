@@ -58,6 +58,14 @@ impl Decoder for Counting {
         }
         Ok(frame)
     }
+    fn receive_decoded(&mut self) -> Result<oxideav_core::DecodedFrame> {
+        use oxideav_core::DecodedFrame;
+        let frame = self.0.receive_decoded()?;
+        if matches!(frame, DecodedFrame::Picture(_) | DecodedFrame::Owned(Frame::Video(_))) {
+            note_output();
+        }
+        Ok(frame)
+    }
     fn receive_arena_frame(&mut self) -> Result<arena::sync::Frame> {
         let frame = self.0.receive_arena_frame()?;
         note_output();

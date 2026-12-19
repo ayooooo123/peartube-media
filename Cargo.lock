@@ -1318,7 +1318,7 @@ dependencies = [
 [[package]]
 name = "oxideav-core"
 version = "0.1.43"
-source = "git+https://github.com/ayooooo123/oxideav-core?rev=de3aa65036ce1392582f9151760471e3150454fb#de3aa65036ce1392582f9151760471e3150454fb"
+source = "git+https://github.com/ayooooo123/oxideav-core?rev=d6a7bbe05e08f05888d395995da9ec724e08d1dc#d6a7bbe05e08f05888d395995da9ec724e08d1dc"
 dependencies = [
  "bytemuck",
  "serde_json",

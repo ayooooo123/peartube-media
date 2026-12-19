@@ -2,8 +2,8 @@
 //! discarded. Only move preroll frames; normal playback and unpaced decoding
 //! neither allocate a cache nor copy pixels. One cache per video session.
 
-use super::{entry, packet_fence, PacketFence, RetainedFrame, RetainedFramePayload, Seek, SeekOrigin};
-use oxideav_core::{Packet, StreamInfo, VideoFrame};
+use super::{entry, packet_fence, PacketFence, RetainedFrame, RetainedFramePayload, Seek, SeekOrigin, SoftwareFrame};
+use oxideav_core::{Packet, StreamInfo};
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PICTURES: usize = 64;
 
 struct Picture {
-    frame: VideoFrame,
+    frame: SoftwareFrame,
     pts: f64,
     /// A target between this and `pts` also lands here. Never bridge
     /// a picture the seek planner left undecoded.
@@ -80,11 +80,11 @@ impl Cache {
         self.previous = None;
     }
 
-    pub(super) fn remember(&mut self, frame: VideoFrame, pts: f64) {
+    pub(super) fn remember(&mut self, frame: SoftwareFrame, pts: f64) {
         if self.landing.is_none() {
             return;
         }
-        if frame.pts.is_none_or(|ticks| ticks < 0) {
+        if frame.pts().is_none_or(|ticks| ticks < 0) {
             self.previous = None;
             return;
         }
@@ -93,10 +93,13 @@ impl Cache {
         if self.pictures.back().is_some_and(|p| p.pts >= pts) {
             return;
         }
-        let mut bytes = frame.planes.capacity() * std::mem::size_of::<oxideav_core::VideoPlane>();
-        for plane in &frame.planes {
-            bytes += plane.data.capacity();
-        }
+        let bytes = match &frame {
+            SoftwareFrame::Picture(picture) => picture.retained_bytes(),
+            SoftwareFrame::Owned(frame) => {
+                frame.planes.capacity() * std::mem::size_of::<oxideav_core::VideoPlane>()
+                    + frame.planes.iter().map(|plane| plane.data.capacity()).sum::<usize>()
+            }
+        };
         if bytes > MAX_BYTES {
             return;
         }
