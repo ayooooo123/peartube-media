@@ -38,6 +38,21 @@ const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// surfacing a fatal error and parking the worker until a new user seek or stop.
 const READ_RETRY_BUDGET: Duration = Duration::from_secs(30);
 
+/// Opt-in startup policy for a seekable HTTP stream. The host knows its
+/// provider; loopback URLs alone say nothing about how a stream is served.
+#[derive(Clone, Copy, Debug)]
+pub struct FirstByteTimeouts {
+    per_read: Duration,
+    total: Duration,
+}
+
+impl FirstByteTimeouts {
+    pub const BITTORRENT: Self = Self {
+        per_read: Duration::from_secs(60),
+        total: Duration::from_secs(5 * 60),
+    };
+}
+
 pub trait ReadSeekSend: Read + Seek + Send + 'static {}
 impl<T: Read + Seek + Send + 'static> ReadSeekSend for T {}
 
@@ -120,6 +135,7 @@ struct RingState {
     ring_start: usize,
     eof: bool,
     fatal_error: Option<String>,
+    first_byte_deadline: Option<Instant>,
     seek_req: Option<(u64, SeekFrom)>,
     seek_req_id: u64,
     seek_res: Option<std::io::Result<u64>>,
@@ -156,6 +172,20 @@ struct SharedRing {
 }
 
 impl SharedRing {
+    // A final socket read can outlast the remaining startup budget. Bound the
+    // consumer wait too, including a seek queued behind that read.
+    fn wait_for_io(&self, state: &mut MutexGuard<'_, RingState>) -> std::io::Result<()> {
+        if let Some(deadline) = state.first_byte_deadline {
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "first byte timed out"));
+            }
+            self.consumer_cv.wait_until(state, deadline);
+        } else {
+            self.consumer_cv.wait(state);
+        }
+        Ok(())
+    }
+
     /// Records whether the consumer waits for bytes and reports a change to
     /// the hook, which runs with the ring unlocked.
     fn set_starved(&self, state: &mut MutexGuard<'_, RingState>, starved: bool) {
@@ -237,12 +267,12 @@ pub struct ReadAheadSource {
 
 impl ReadAheadSource {
     pub fn new(reader: Box<dyn ReadSeekSend>) -> Self {
-        Self::new_inner(reader, true, None, false, READ_RETRY_BUDGET)
+        Self::new_inner(reader, true, None, false, READ_RETRY_BUDGET, None)
     }
 
     #[cfg(test)]
     fn with_retry_budget(reader: Box<dyn ReadSeekSend>, retry_budget: Duration) -> Self {
-        Self::new_inner(reader, true, None, false, retry_budget)
+        Self::new_inner(reader, true, None, false, retry_budget, None)
     }
 
     /// Wraps a host-provided [`ByteSource`] with read-ahead buffering and wires
@@ -252,11 +282,11 @@ impl ReadAheadSource {
         let cancel_target = Arc::clone(&source);
         let on_stop: StopHook = Arc::new(move || cancel_target.cancel());
         let reader: Box<dyn ReadSeekSend> = Box::new(ByteSourceReader { source, pos: 0 });
-        Self::new_inner(reader, seekable, Some(on_stop), true, READ_RETRY_BUDGET)
+        Self::new_inner(reader, seekable, Some(on_stop), true, READ_RETRY_BUDGET, None)
     }
 
     fn new_live(reader: Box<dyn ReadSeekSend>, on_stop: StopHook) -> Self {
-        Self::new_inner(reader, false, Some(on_stop), false, READ_RETRY_BUDGET)
+        Self::new_inner(reader, false, Some(on_stop), false, READ_RETRY_BUDGET, None)
     }
 
     fn new_inner(
@@ -265,6 +295,7 @@ impl ReadAheadSource {
         on_stop: Option<StopHook>,
         join_on_stop: bool,
         retry_budget: Duration,
+        first_byte_deadline: Option<Instant>,
     ) -> Self {
         let shared = Arc::new(SharedRing {
             state: Mutex::new(RingState {
@@ -276,6 +307,7 @@ impl ReadAheadSource {
                 ring_start: 0,
                 eof: false,
                 fatal_error: None,
+                first_byte_deadline,
                 seek_req: None,
                 seek_req_id: 0,
                 seek_res: None,
@@ -395,7 +427,11 @@ impl Read for ReadAheadSource {
                 self.shared.set_starved(&mut state, true);
                 continue;
             }
-            self.shared.consumer_cv.wait_for(&mut state, Duration::from_millis(100));
+            if state.first_byte_deadline.is_none() {
+                self.shared.consumer_cv.wait_for(&mut state, Duration::from_millis(100));
+            } else if let Err(e) = self.shared.wait_for_io(&mut state) {
+                break Err(e);
+            }
         };
         self.shared.set_starved(&mut state, false);
         result
@@ -521,7 +557,11 @@ impl Seek for ReadAheadSource {
                 self.shared.set_starved(&mut state, true);
                 continue;
             }
-            self.shared.consumer_cv.wait(&mut state);
+            if let Err(e) = self.shared.wait_for_io(&mut state) {
+                state.seek_req = None;
+                self.shared.set_starved(&mut state, false);
+                return Err(e);
+            }
         }
         self.shared.set_starved(&mut state, false);
 
@@ -555,6 +595,12 @@ fn worker_loop(
     let mut state = shared.state.lock();
     loop {
         if state.stop {
+            break;
+        }
+
+        if state.first_byte_deadline.is_some_and(|end| Instant::now() >= end) {
+            state.fatal_error = Some("first byte timed out".into());
+            shared.consumer_cv.notify_all();
             break;
         }
 
@@ -688,7 +734,9 @@ fn worker_loop(
                 if failure_start.is_none() {
                     failure_start = Some(std::time::Instant::now());
                 }
-                if !is_suspended && failure_start.unwrap().elapsed() >= retry_budget {
+                if !is_suspended && state.first_byte_deadline.is_none()
+                    && failure_start.unwrap().elapsed() >= retry_budget
+                {
                     state.fatal_error = Some(msg);
                     shared.consumer_cv.notify_all();
                 } else {
@@ -703,6 +751,14 @@ fn worker_loop(
         let read_result = source_io(&mut state, || reader.read(&mut temp_buf[..read_amount]));
         if state.stop {
             break;
+        }
+        if let Some(end) = state.first_byte_deadline {
+            if Instant::now() >= end {
+                continue;
+            }
+            if matches!(read_result, Ok(n) if n > 0) {
+                state.first_byte_deadline = None;
+            }
         }
         if state.seek_req.is_some() {
             if state.seekable {
@@ -742,7 +798,7 @@ fn worker_loop(
                     failure_start = Some(std::time::Instant::now());
                 }
                 let elapsed = failure_start.unwrap().elapsed();
-                if !is_suspended && elapsed >= retry_budget {
+                if !is_suspended && state.first_byte_deadline.is_none() && elapsed >= retry_budget {
                     state.fatal_error = Some(e.to_string());
                     shared.consumer_cv.notify_all();
                 } else {
@@ -1090,6 +1146,10 @@ fn should_try_streaming_http_fallback(url: &str, err: &oxideav_core::error::Erro
 }
 
 fn http_source_config() -> oxideav_http::HttpConfig {
+    http_read_config(HTTP_PER_READ_TIMEOUT)
+}
+
+fn http_read_config(per_read: Duration) -> oxideav_http::HttpConfig {
     oxideav_http::HttpConfig::builder()
         .range_probe(true)
         // `ReadAheadSource::seek` owns the deadline-bounded, cancellable 2 MiB
@@ -1103,17 +1163,82 @@ fn http_source_config() -> oxideav_http::HttpConfig {
         .read_retries(0)
         .timeout_connect(Some(HTTP_CONNECT_TIMEOUT))
         .timeout_send_request(Some(HTTP_HEADER_TIMEOUT))
-        .timeout_recv_response(Some(HTTP_HEADER_TIMEOUT))
-        .timeout_per_read(Some(HTTP_PER_READ_TIMEOUT))
+        // Some peer proxies flush the range headers only with the first piece.
+        .timeout_recv_response(Some(per_read))
+        .timeout_per_read(Some(per_read))
         .build()
+}
+
+// oxideav-http fixes the socket timeout when it opens a response. After the
+// first payload, resume the immutable torrent at the next unread byte with
+// the normal agent. Never give a seek or a reconnect another startup window.
+enum PeerPhase {
+    Waiting,
+    Resume,
+    Playing,
+}
+
+struct PeerHttp {
+    http: oxideav_http::HttpSource,
+    phase: PeerPhase,
+    steady_read: Duration,
+}
+
+impl Seek for PeerHttp {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        self.http.seek(from)
+    }
+}
+
+impl Read for PeerHttp {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if matches!(self.phase, PeerPhase::Resume) {
+            let pos = self.http.stream_position()?;
+            if pos == self.http.len() {
+                return Ok(0);
+            }
+            let mut next = oxideav_http::HttpSource::open_with_config(
+                self.http.request_uri(), &http_read_config(self.steady_read),
+            ).map_err(|e| std::io::Error::other(e.to_string()))?;
+            if next.len() != self.http.len() {
+                return Err(std::io::Error::other("torrent size changed during playback"));
+            }
+            next.seek(SeekFrom::Start(pos))?;
+            self.http = next;
+            self.phase = PeerPhase::Playing;
+        }
+        let n = self.http.read(buf)?;
+        if n > 0 && matches!(self.phase, PeerPhase::Waiting) {
+            self.phase = PeerPhase::Resume;
+        }
+        Ok(n)
+    }
 }
 
 /// Opens a URL (http, https with the `https` feature, or file) with
 /// read-ahead ring buffering.
 pub fn open_source(url: &str) -> std::io::Result<ReadAheadSource> {
+    open_source_with(url, None)
+}
+
+pub fn open_source_with(
+    url: &str,
+    first_byte: Option<FirstByteTimeouts>,
+) -> std::io::Result<ReadAheadSource> {
     if url.starts_with("http://") || url.starts_with("https://") {
-        let cfg = http_source_config();
+        let deadline = first_byte.map(|t| Instant::now() + t.total);
+        let cfg = first_byte.map_or_else(http_source_config, |t| http_read_config(t.per_read));
         match oxideav_http::HttpSource::open_with_config(url, &cfg) {
+            Ok(http) if first_byte.is_some() => {
+                let reader = PeerHttp {
+                    http,
+                    phase: PeerPhase::Waiting,
+                    steady_read: HTTP_PER_READ_TIMEOUT,
+                };
+                Ok(ReadAheadSource::new_inner(
+                    Box::new(reader), true, None, false, READ_RETRY_BUDGET, deadline,
+                ))
+            }
             Ok(http) => Ok(ReadAheadSource::new(Box::new(http))),
             Err(e) if should_try_streaming_http_fallback(url, &e) => {
                 let (live, stop_hook) = StreamingHttpSource::open(url)?;
@@ -1303,6 +1428,109 @@ mod tests {
 
         // Backward seek to 0 is still an instant in-buffer hit.
         assert_eq!(source.seek(SeekFrom::Start(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn peer_wait_expires_during_a_blocked_first_read() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/movie", listener.local_addr().unwrap());
+        let (release, hold) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = [0; 4096];
+                socket.read(&mut request).unwrap();
+                if request.starts_with(b"HEAD") {
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n").unwrap();
+                } else {
+                    socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n").unwrap();
+                    hold.recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+            }
+        });
+        let mut source = open_source_with(&url, Some(FirstByteTimeouts {
+            per_read: Duration::from_secs(2),
+            total: Duration::from_millis(250),
+        })).unwrap();
+        let err = source.read(&mut [0]).unwrap_err();
+        assert!(err.to_string().contains("first byte timed out"));
+        release.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn peer_wait_retries_only_until_first_payload() {
+        struct Flaky(u8);
+        impl Seek for Flaky {
+            fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+                let SeekFrom::Start(pos) = from else { unreachable!() };
+                Ok(pos)
+            }
+        }
+        impl Read for Flaky {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Err(std::io::Error::other("still looking for peers")),
+                    2 => {
+                        buf[0] = 42;
+                        Ok(1)
+                    }
+                    3 => Err(std::io::Error::other("stalled after progress")),
+                    _ => Ok(0),
+                }
+            }
+        }
+        let mut source = ReadAheadSource::new_inner(
+            Box::new(Flaky(0)), true, None, false, Duration::ZERO,
+            Some(Instant::now() + Duration::from_secs(5)),
+        );
+        let mut byte = [0];
+        source.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [42]);
+        assert_eq!(source.read(&mut byte).unwrap_err().to_string(), "stalled after progress");
+    }
+
+    #[test]
+    fn peer_wait_switches_socket_timeout_and_resumes_at_first_unread_byte() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/movie", listener.local_addr().unwrap());
+        let (release, hold) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            for step in 0..4 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                let mut reader = BufReader::new(&socket);
+                while !request.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut request).unwrap(), 0);
+                }
+                if step % 2 == 0 {
+                    assert!(request.starts_with("HEAD"));
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n").unwrap();
+                } else if step == 1 {
+                    socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n").unwrap();
+                    std::thread::sleep(Duration::from_millis(250));
+                    socket.write_all(b"A").unwrap();
+                } else {
+                    assert!(request.to_ascii_lowercase().contains("range: bytes=1-"));
+                    socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-1/2\r\nContent-Length: 1\r\nConnection: close\r\n\r\n").unwrap();
+                    hold.recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+            }
+        });
+        let policy = FirstByteTimeouts::BITTORRENT;
+        let mut reader = PeerHttp {
+            http: oxideav_http::HttpSource::open_with_config(&url, &http_read_config(policy.per_read)).unwrap(),
+            phase: PeerPhase::Waiting,
+            steady_read: Duration::from_millis(100),
+        };
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'A']);
+        let err = reader.read(&mut byte).unwrap_err();
+        assert!(err.to_string().contains("timeout") || err.kind() == std::io::ErrorKind::TimedOut, "{err}");
+        release.send(()).unwrap();
+        server.join().unwrap();
     }
 
     #[test]
