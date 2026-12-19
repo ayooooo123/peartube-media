@@ -195,7 +195,7 @@ oxideav-aac = { git = "https://github.com/ayooooo123/oxideav-aac", rev = "9383aa
 oxideav-ac3 = { git = "https://github.com/ayooooo123/oxideav-ac3", rev = "e5a10f268d93f8e8ac98f9eaad5d24685fdc924b" }
 oxideav-adpcm = { git = "https://github.com/ayooooo123/oxideav-adpcm", rev = "15be27040d474381e487115b178d80f2cbf9787c" }
 oxideav-ass = { git = "https://github.com/OxideAV/oxideav-ass", rev = "8a5b530b6f69d23d9cab8ca591fe9c8ecac33905" }
-oxideav-av1 = { git = "https://github.com/ayooooo123/oxideav-av1", rev = "423d2eea5dd330a7cf799beeb3ddee83fc1e5d28" }
+oxideav-av1 = { git = "https://github.com/ayooooo123/oxideav-av1", rev = "687a4cfc27c6a2229cb2a2d59b09c50d8b8a0aa7" }
 oxideav-avi = { git = "https://github.com/ayooooo123/oxideav-avi", rev = "9037cab908b256f8d9015c718f4fdbca3451fee3" }
 oxideav-basic = { git = "https://github.com/ayooooo123/oxideav-basic", rev = "7d583cae7b851487863551a397026ad4a0005d00" }
 oxideav-cinepak = { git = "https://github.com/ayooooo123/oxideav-cinepak", rev = "976fac21a94261f8e726cf71fbe223f5dc007c0c" }
@@ -208,7 +208,7 @@ oxideav-g711 = { git = "https://github.com/OxideAV/oxideav-g711", rev = "494244e
 oxideav-h261 = { git = "https://github.com/ayooooo123/oxideav-h261", rev = "833e178aac89b6db78cbc52de13f99229a76cdd6" }
 oxideav-h263 = { git = "https://github.com/ayooooo123/oxideav-h263", rev = "a8652597d2c6b41fe17988ebd07ffa251ed4155c" }
 oxideav-h264 = { git = "https://github.com/ayooooo123/oxideav-h264", rev = "6b7b7c447b3e79bc2e0cc81bb1b7635240ac4054" }
-oxideav-h265 = { git = "https://github.com/ayooooo123/oxideav-h265", rev = "55a98363f1656afac6ff735435095e178d717f67" }
+oxideav-h265 = { git = "https://github.com/ayooooo123/oxideav-h265", rev = "9d3748154579bfd72d9b6f949ff3dcbdfed90e0a" }
 oxideav-http = { git = "https://github.com/ayooooo123/oxideav-http", rev = "047f76161cbd960e5cff918df59c28d2224ba795" }
 oxideav-iff = { git = "https://github.com/ayooooo123/oxideav-iff", rev = "fa6119eb5c3478208fdef52821b367e5082192f0" }
 oxideav-indeo = { git = "https://github.com/ayooooo123/oxideav-indeo", rev = "ca8e1d9f987b9079df2d1038a263301d38b07f01" }
@@ -231,6 +231,6 @@ oxideav-theora = { git = "https://github.com/ayooooo123/oxideav-theora", rev = "
 oxideav-vc2 = { git = "https://github.com/ayooooo123/oxideav-vc2", rev = "984fd8c5294aef7a2a5e87b003057bfec31d71df" }
 oxideav-vorbis = { git = "https://github.com/ayooooo123/oxideav-vorbis", rev = "4008add21c25f3a8f8f9c80448d4859e2b54bd06" }
 oxideav-vp8 = { git = "https://github.com/ayooooo123/oxideav-vp8", rev = "7ce9161c8a208da69fcd4e4a9ebcebf11bc0a596" }
-oxideav-vp9 = { git = "https://github.com/ayooooo123/oxideav-vp9", rev = "297a778660a053e14bb8ae5d79938e55e87995a5" }
+oxideav-vp9 = { git = "https://github.com/ayooooo123/oxideav-vp9", rev = "ff1bac44e0c5c914169f2d07d53e1581c2b61883" }
 oxideav-wma = { git = "https://github.com/OxideAV/oxideav-wma", rev = "080c9198121b7b61fda84854ad323e5d2e0db9ad" }
 # END pin-oxideav

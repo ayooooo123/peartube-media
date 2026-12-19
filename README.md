@@ -97,8 +97,12 @@ let final_state = player.wait();
 - **Text & styling:** `subs-text` handles SubRip, ASS/SSA, WebVTT (including W3C section 7 placement, regions, and `::cue` styles), TTML, MicroDVD, SubViewer, SAMI, VPlayer, MPL2, MP4 `mov_text`, USF, CMML, Kate, and `.scc`. `subs-render` renders styled text and ASS/SSA via a safe-Rust libass port using runtime OS fonts plus embedded/Matroska fonts (no bundled TTFs; configurable via `PlayerOptions::fonts`).
 - **Bitmaps & captions:** `subs-bitmap` decodes PGS, DVB, DVD/VobSub (including paired `.idx`/`.sub`), and CVD/OGT. `subs-cc` extracts ATSC A/53 EIA-608 (`CAPTIONS_608`) and CEA-708 (`CAPTIONS_708`) streams from H.264, HEVC, and MPEG-1/2 video.
 
+### Optional native CPU decoding
+
+The default build uses Rust software decoders. Native hosts can enable `player/ffmpeg` and call `player::ffmpeg::register(&mut ctx)` before `codecs::register_all(&mut ctx)` on a new `RuntimeContext`. This selects the H.264, HEVC and libdav1d AV1 decoders in shared `libavcodec`. It keeps the Rust demuxers and playback controls. Set `FFMPEG_DIR` to the prefix with `include/` and `lib/` when building outside the system search path. The host must provide matching shared libraries at runtime. The Linux benchmark accepts `PT_FFMPEG=1` with a separate `WORK` directory.
+
 ### Safety
-Every non-`player` library crate and every pure-Rust module of `player` enforces `#[forbid(unsafe_code)]`; `unsafe` is confined to platform OS/FFI backends (`android`, `apple`) and POSIX/Mach clock helpers (`clock`). Demuxing and decoding run under `catch_unwind` with bounded packet queues, frame/canvas dimensions, and allocation budgets for untrusted peer streams.
+The playback engine confines `unsafe` to platform and FFI backends (`android`, `apple`, optional `ffmpeg`) and POSIX/Mach clock helpers (`clock`). The Rust pipeline bounds packet queues, frame dimensions and allocations. `catch_unwind` can catch Rust panics, not native library faults. Keep the optional native libraries up to date.
 
 ## OxideAV Dependencies & Build Profiles
 

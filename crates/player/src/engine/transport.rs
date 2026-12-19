@@ -842,9 +842,9 @@ impl SharedState {
         }
     }
 
-    pub(super) fn video_wait_while_paused(&self, retired: &AtomicBool) {
+    pub(super) fn video_wait_while_paused(&self, seen_seek: u64, retired: &AtomicBool) {
         let mut t = self.transport.lock();
-        while t.paused && !self.stopped.load(Ordering::SeqCst) && !retired.load(Ordering::SeqCst) {
+        while t.paused && !self.terminal(retired) && !self.seek_changed(seen_seek) {
             if self.video_wake.load(Ordering::SeqCst) {
                 break;
             }

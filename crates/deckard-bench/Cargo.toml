@@ -1,0 +1,36 @@
+[package]
+name = "deckard-bench"
+description = "A/B scoreboard: the player engine against stock FFmpeg and Deckard's FFmpeg fork on the same files and machine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The engine as a host links it, for the shipped-size row (`run.sh size`).
+[lib]
+name = "pt_engine"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+test = false
+bench = false
+
+# The player side of the A/B runs (`run.sh bench`); `ffdrive.c` is the FFmpeg side.
+[[bin]]
+name = "ptdrive"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+default = ["full"]
+# Every software decoder, AV1 and HEVC included: the set FFmpeg is compared with.
+full = ["codecs/full"]
+ffmpeg = ["player/ffmpeg"]
+# The Android app's set (AV1 and HEVC go to MediaCodec).
+android = ["codecs/android"]
+
+[dependencies]
+player = { path = "../player" }
+codecs = { path = "../codecs", default-features = false }
+oxideav-core.workspace = true
+libc = "0.2"
