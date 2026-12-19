@@ -11,6 +11,7 @@
 #   JOBS              build jobs (default 3)
 #   RUN               prefix for the heavy steps, e.g. a lock wrapper
 #   ONLY              regex of case ids for `bench`
+#   PT_FFMPEG=1       opt in to stock libavcodec in the Linux player; use a separate WORK
 #   CORPUS_DIR        holds av1_opus.mkv / hevc10_eac3.mkv from corpus/generate.sh
 #   ANDROID_NDK_HOME  adds the android-arm64 size rows
 set -euo pipefail
@@ -108,8 +109,10 @@ step_ffmpeg() {
 
 step_pt() {
   mkdir -p "$WORK/bin"
-  (cd "$REPO" && CARGO_TARGET_DIR="$WORK/pt-target" CARGO_BUILD_JOBS="$JOBS" \
-    heavy cargo build --release --locked -p deckard-bench)
+  local features=()
+  if [ "${PT_FFMPEG:-0}" = 1 ]; then features=(--features ffmpeg); fi
+  (cd "$REPO" && CARGO_TARGET_DIR="$WORK/pt-target" CARGO_BUILD_JOBS="$JOBS" FFMPEG_DIR="$WORK/stock" \
+    heavy cargo build --release --locked -p deckard-bench "${features[@]}")
   cp "$WORK/pt-target/release/ptdrive" "$WORK/pt-target/release/libpt_engine.so" "$WORK/bin/"
 }
 
@@ -172,11 +175,20 @@ ff_libs() { # prefix (stripped() copies through the symlinks)
 
 step_size() {
   local pt dk st rows
-  pt=$(stripped strip "$WORK/bin/libpt_engine.so")
+  local libs=("$WORK/bin/libpt_engine.so")
+  if [ "${PT_FFMPEG:-0}" = 1 ]; then
+    # Include the actual runtime dependency closure (dav1d is static in libavcodec).
+    local linked
+    linked=$(LD_LIBRARY_PATH="$WORK/stock/lib" ldd "${libs[0]}")
+    [[ "$linked" == *libavcodec.so* && "$linked" != *"not found"* ]] || return 1
+    while read -r lib; do libs+=("$lib"); done < <(
+      awk '$1 ~ /^lib(av|sw)/ && $2 == "=>" {print $3}' <<< "$linked")
+  fi
+  pt=$(stripped strip "${libs[@]}")
   dk=$(stripped strip $(ff_libs "$WORK/deckard"))
   st=$(stripped strip $(ff_libs "$WORK/stock"))
   rows="\"linux-x86_64\": {\"pt\": $pt, \"deckard\": $dk, \"stock\": $st}"
-  if [ -n "${ANDROID_NDK_HOME:-}" ]; then
+  if [ -n "${ANDROID_NDK_HOME:-}" ] && [ "${PT_FFMPEG:-0}" != 1 ]; then
     local tc=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
     local cc=$tc/aarch64-linux-android29-clang
     local cargo_env=(CARGO_TARGET_DIR="$WORK/pt-target" CARGO_BUILD_JOBS="$JOBS"
