@@ -1,0 +1,217 @@
+//! The player side of the Deckard A/B (`run.sh`; `ffdrive.c` is the FFmpeg
+//! side, with the same modes and output). Drives the engine as an app does,
+//! on the headless backend, unpaced (`realtime: false`), and prints one
+//! `RESULT key=value ...` line.
+//!
+//!   ptdrive open   <url>             open to the first video frame shown
+//!   ptdrive seek   <url> <seconds>   exact seek on an open playback: request
+//!                                    to the first frame shown at or after it
+//!   ptdrive decode <url> <frames>    playback rate and CPU over `frames`
+//!                                    frames after the first
+//!
+//! `decoded` counts the frames the video decoder output in the measured span
+//! (a counting wrapper around the registered factory), the same count
+//! `ffdrive` reports: a seek's cost in decode work.
+
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use oxideav_core::arena;
+use oxideav_core::{
+    AudioFormat, CodecId, CodecInfo, CodecParameters, Decoder, DecoderFactory, ExecutionContext, Frame, Packet,
+    PixelFormat, Result, RuntimeContext, SharedPacket,
+};
+use player::clock::current_monotonic_ns;
+use player::{Event, Headless, Player, PlayerOptions};
+
+/// Video codecs whose decoders are counted.
+const COUNTED: [&str; 4] = ["av1", "h264", "h265", "hevc"];
+/// Their factories in the player's own registry.
+static ORIGINAL: LazyLock<[Option<DecoderFactory>; 4]> = LazyLock::new(|| {
+    let stock = codecs::context();
+    COUNTED.map(|id| stock.codecs.implementations(&CodecId::new(id)).iter().find_map(|imp| imp.make_decoder))
+});
+/// When each counted decoder output a video frame (CLOCK_MONOTONIC ns, the
+/// clock the headless sink stamps frames with).
+static OUTPUT_AT: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+
+fn counted<const I: usize>(params: &CodecParameters) -> Result<Box<dyn Decoder>> {
+    let make = ORIGINAL[I].expect("wrapper registered without its factory");
+    Ok(Box::new(Counting(make(params)?)))
+}
+
+struct Counting(Box<dyn Decoder>);
+
+fn note_output() {
+    OUTPUT_AT.lock().unwrap().push(current_monotonic_ns());
+}
+
+impl Decoder for Counting {
+    fn codec_id(&self) -> &CodecId { self.0.codec_id() }
+    fn send_packet(&mut self, packet: &Packet) -> Result<()> { self.0.send_packet(packet) }
+    fn send_shared_packet(&mut self, packet: SharedPacket) -> Result<()> { self.0.send_shared_packet(packet) }
+    fn receive_frame(&mut self) -> Result<Frame> {
+        let frame = self.0.receive_frame()?;
+        if matches!(frame, Frame::Video(_)) {
+            note_output();
+        }
+        Ok(frame)
+    }
+    fn receive_arena_frame(&mut self) -> Result<arena::sync::Frame> {
+        let frame = self.0.receive_arena_frame()?;
+        note_output();
+        Ok(frame)
+    }
+    fn flush(&mut self) -> Result<()> { self.0.flush() }
+    fn reset(&mut self) -> Result<()> { self.0.reset() }
+    fn set_execution_context(&mut self, ctx: &ExecutionContext) { self.0.set_execution_context(ctx) }
+    fn output_pixel_format(&self) -> Option<PixelFormat> { self.0.output_pixel_format() }
+    fn output_video_dimensions(&self) -> Option<(u32, u32)> { self.0.output_video_dimensions() }
+    fn output_audio_format(&self) -> Option<AudioFormat> { self.0.output_audio_format() }
+    fn output_params(&self) -> Option<CodecParameters> { self.0.output_params() }
+    fn output_params_generation(&self) -> u64 { self.0.output_params_generation() }
+}
+
+/// The player's registry with the video decoders of `COUNTED` wrapped:
+/// decoder factories are first-registered-wins.
+fn context() -> RuntimeContext {
+    let wrappers: [DecoderFactory; 4] = [counted::<0>, counted::<1>, counted::<2>, counted::<3>];
+    let mut ctx = RuntimeContext::new();
+    for (i, id) in COUNTED.iter().enumerate() {
+        if ORIGINAL[i].is_some() {
+            ctx.codecs.register(CodecInfo::new(CodecId::new(*id)).decoder(wrappers[i]));
+        }
+    }
+    codecs::register_all(&mut ctx);
+    ctx
+}
+
+fn cpu_ms() -> f64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: getrusage fills the struct it is given.
+    let usage = unsafe {
+        libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr());
+        usage.assume_init()
+    };
+    let ms = |t: libc::timeval| t.tv_sec as f64 * 1e3 + t.tv_usec as f64 / 1e3;
+    ms(usage.ru_utime) + ms(usage.ru_stime)
+}
+
+fn decoded_between(from: i64, to: i64) -> usize {
+    OUTPUT_AT.lock().unwrap().iter().filter(|&&at| at > from && at <= to).count()
+}
+
+struct Run {
+    player: Player,
+    backend: Arc<Headless>,
+    events: Receiver<Event>,
+    opened_at: i64,
+}
+
+impl Run {
+    fn open(url: &str, md5_frames: usize) -> Run {
+        let ctx = Arc::new(context());
+        let backend = Headless::new();
+        backend.set_frame_md5_limit(Some(md5_frames));
+        let (tx, events) = std::sync::mpsc::channel();
+        let opened_at = current_monotonic_ns();
+        let player = Player::open(url, backend.clone(), ctx,
+            PlayerOptions { realtime: false, ..PlayerOptions::default() },
+            move |event| { let _ = tx.send(event); });
+        Run { player, backend, events, opened_at }
+    }
+
+    /// Polls the capture until `done(frames, flushes, frames before the last
+    /// flush)` or the playback ends; false when it ended first.
+    fn wait(&self, done: impl Fn(usize, usize, usize) -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(900);
+        loop {
+            let (frames, flushes, at_flush) = self.backend.video_progress();
+            if done(frames, flushes, at_flush) {
+                return true;
+            }
+            match self.events.try_recv() {
+                Ok(Event::Error(error)) => fail(&error),
+                Ok(Event::Ended) => return done(frames, flushes, at_flush),
+                Ok(Event::Changed) | Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => fail("player gone"),
+            }
+            if Instant::now() > deadline {
+                fail("timed out");
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+}
+
+fn fail(why: &str) -> ! {
+    println!("RESULT error={}", why.replace(char::is_whitespace, "_"));
+    std::process::exit(1)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or_else(|| fail("usage: ptdrive open|seek|decode <url> [seconds|frames]"));
+    let url = arg(2);
+    match arg(1) {
+        "open" => {
+            let run = Run::open(url, 1);
+            if !run.wait(|frames, _, _| frames >= 1) {
+                fail("no_video_frame");
+            }
+            let capture = run.backend.capture();
+            let video = &capture.video[0];
+            let shown = video.shown_at[0];
+            println!("RESULT ms={:.3} decoded={} pts={:.6} md5={}",
+                (shown - run.opened_at) as f64 / 1e6, decoded_between(run.opened_at, shown),
+                video.pts[0].as_secs_f64(), video.frame_md5[0]);
+        }
+        "seek" => {
+            let target = Duration::from_secs_f64(arg(3).parse().unwrap_or_else(|_| fail("bad seconds")));
+            let run = Run::open(url, 1);
+            if !run.wait(|frames, _, _| frames >= 1) {
+                fail("no_video_frame");
+            }
+            // Paused, the pipelines fill and go idle; the seek then starts
+            // from rest, as a user's seek on a paused or steady playback.
+            run.player.pause();
+            std::thread::sleep(Duration::from_millis(300));
+            let (_, flushes, _) = run.backend.video_progress();
+            let asked_at = current_monotonic_ns();
+            run.player.seek(target);
+            run.player.play();
+            if !run.wait(|frames, now_flushes, at_flush| now_flushes > flushes && frames > at_flush) {
+                fail("no_frame_after_seek");
+            }
+            let capture = run.backend.capture();
+            let video = &capture.video[0];
+            let landed = *video.flushes.last().unwrap();
+            let shown = video.shown_at[landed];
+            println!("RESULT ms={:.3} decoded={} pts={:.6} md5={}",
+                (shown - asked_at) as f64 / 1e6, decoded_between(asked_at, shown),
+                video.pts[landed].as_secs_f64(), video.frame_md5[landed]);
+        }
+        "decode" => {
+            let want: usize = arg(3).parse().unwrap_or_else(|_| fail("bad frames"));
+            let run = Run::open(url, 16);
+            if !run.wait(|frames, _, _| frames >= 1) {
+                fail("no_video_frame");
+            }
+            let cpu_start = cpu_ms();
+            run.wait(|frames, _, _| frames > want);
+            let cpu = cpu_ms() - cpu_start;
+            let capture = run.backend.capture();
+            let video = &capture.video[0];
+            let last = want.min(video.shown_at.len() - 1);
+            let (first_at, last_at) = (video.shown_at[0], video.shown_at[last]);
+            let md5: Vec<&str> = video.frame_md5.iter().take(16).map(String::as_str).collect();
+            println!("RESULT ms={:.3} fps={:.3} frames={last} decoded={} cpu_ms={cpu:.1} md5={}",
+                (last_at - first_at) as f64 / 1e6, last as f64 * 1e9 / (last_at - first_at) as f64,
+                decoded_between(first_at, last_at), md5.join(","));
+        }
+        _ => fail("unknown mode"),
+    }
+    // The measurement is printed; skip the teardown.
+    std::process::exit(0)
+}
