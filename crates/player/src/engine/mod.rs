@@ -31,7 +31,9 @@ use crate::backend::{
 };
 use crate::clock::MasterClock;
 use crate::headless::find_headless;
-use crate::source::{open_source, ByteSource, ReadAheadSource, SourceMonitor};
+use crate::source::{
+    open_source, open_source_for_player, ByteSource, FirstByteTimeouts, ReadAheadSource, SourceMonitor,
+};
 use crate::subs::{run_subtitle_loop, SubtitlePipeline};
 
 mod transport;
@@ -58,6 +60,8 @@ pub struct PlayerOptions {
     pub video: Option<u32>,
     pub subtitle: Option<u32>,
     pub realtime: bool,
+    /// Optional wait for the first HTTP payload; ordinary sources use normal timeouts.
+    pub first_byte_timeouts: Option<FirstByteTimeouts>,
     /// Local user-selected SF2 bank for MIDI. `None` makes MIDI report
     /// "needs a SoundFont". No bank is bundled or downloaded.
     pub soundfont: Option<PathBuf>,
@@ -83,6 +87,7 @@ impl Default for PlayerOptions {
             video: None,
             subtitle: None,
             realtime: true,
+            first_byte_timeouts: None,
             soundfont: None,
             fonts: subs_render::FontOptions::default(),
             audio_mode: AudioOutputMode::Auto,
@@ -1046,7 +1051,11 @@ fn run_player_pipeline(
                 };
 
                 let vobsub = crate::source::vobsub_stream_url(&effective_url);
-                let source = match open_source(vobsub.as_deref().unwrap_or(&effective_url)) {
+                let source = match open_source_for_player(
+                    vobsub.as_deref().unwrap_or(&effective_url),
+                    options.first_byte_timeouts,
+                    Some(&shared.stopped),
+                ) {
                     Ok(s) => s,
                     Err(e) => {
                         if !shared.stopped.load(Ordering::SeqCst) {
