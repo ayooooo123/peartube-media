@@ -791,6 +791,13 @@ fn worker_loop(
             Err(e) => {
                 state.read_error_gen = state.read_error_gen.wrapping_add(1);
                 shared.consumer_cv.notify_all();
+                if state.first_byte_deadline.is_some() && !transient_peer_read(&e) {
+                    // HEAD succeeded, but the first range request failed permanently.
+                    // Park with the original error, not a later deadline error.
+                    state.first_byte_deadline = None;
+                    state.fatal_error = Some(e.to_string());
+                    continue;
+                }
                 if state.seekable {
                     needs_realign = true;
                 }
@@ -1229,13 +1236,27 @@ pub fn open_source_with(
     open_source_for_player(url, first_byte, None)
 }
 
-// The pinned HTTP driver flattens HEAD and Range probe transport failures
-// into Error::Other. Match the transport suffix, not text in the URL or
-// the earlier HEAD status embedded in a permanent probe error.
 fn transient_peer_open(error: &oxideav_core::error::Error) -> bool {
-    let oxideav_core::error::Error::Other(message) = error else {
-        return false;
-    };
+    match error {
+        oxideav_core::error::Error::Other(message) => transient_peer_http(message),
+        oxideav_core::error::Error::Io(e) => transient_peer_read(e),
+        _ => false,
+    }
+}
+
+fn transient_peer_read(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    match error.kind() {
+        TimedOut | WouldBlock | Interrupted | UnexpectedEof | BrokenPipe
+        | ConnectionReset | ConnectionAborted => true,
+        Other => transient_peer_http(&error.to_string()),
+        _ => false,
+    }
+}
+
+// The driver flattens HTTP errors into Other for both open-time probes
+// and GETs issued by read(). Only the final status describes the failure.
+fn transient_peer_http(message: &str) -> bool {
     if let Some((_, status)) = message.rsplit_once(": status ") {
         return matches!(status.split_whitespace().next(), Some("408" | "502" | "503" | "504"));
     }
@@ -1509,6 +1530,58 @@ mod tests {
         request
     }
 
+    fn first_range_after_head(status: u16) -> std::io::Result<u8> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/movie", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut head, _) = listener.accept().unwrap();
+            assert!(peer_request(&head).starts_with("HEAD "));
+            head.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n").unwrap();
+            drop(head);
+            let (mut first, _) = listener.accept().unwrap();
+            assert!(peer_request(&first).to_ascii_lowercase().contains("range: bytes=0-"));
+            write!(first, "HTTP/1.1 {status} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            drop(first);
+            if status == 503 {
+                let (mut next, _) = listener.accept().unwrap();
+                assert!(peer_request(&next).to_ascii_lowercase().contains("range: bytes=0-"));
+                next.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/1\r\nContent-Length: 1\r\nConnection: close\r\n\r\nA").unwrap();
+            }
+            listener
+        });
+        let mut source = open_source_with(&url, Some(FirstByteTimeouts {
+            per_read: Duration::from_millis(150),
+            total: Duration::from_secs(1),
+        })).unwrap();
+        let mut byte = [0];
+        let result = source.read_exact(&mut byte).map(|_| byte[0]);
+        if status == 503 {
+            assert!(result.is_ok(), "transient first GET did not recover: {result:?}");
+        }
+        let listener = server.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "unexpected extra GET after HTTP {status}: {result:?}");
+        result
+    }
+
+    #[test]
+    fn peer_wait_surfaces_first_get_forbidden_without_retry() {
+        let err = first_range_after_head(403).unwrap_err();
+        assert!(err.to_string().contains("bytes=0-: status 403"), "{err}");
+    }
+
+    #[test]
+    fn peer_wait_surfaces_first_get_not_found_without_retry() {
+        let err = first_range_after_head(404).unwrap_err();
+        assert!(err.to_string().contains("bytes=0-: status 404"), "{err}");
+    }
+
+    #[test]
+    fn peer_wait_retries_first_get_service_unavailable() {
+        assert_eq!(first_range_after_head(503).unwrap(), b'A');
+    }
+
     #[test]
     fn peer_wait_preserves_permanent_probe_errors() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1642,7 +1715,7 @@ mod tests {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
                 self.0 += 1;
                 match self.0 {
-                    1 => Err(std::io::Error::other("still looking for peers")),
+                    1 => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "still looking for peers")),
                     2 => {
                         buf[0] = 42;
                         Ok(1)
