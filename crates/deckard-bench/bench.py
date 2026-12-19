@@ -203,7 +203,7 @@ def verdict(adv):
     return "**PASS**" if adv >= 2.0 else f"FAIL (needs {2.0 / adv:.2f}x more)"
 
 
-LEVER_OF = {"seek frames": "seek", "CPU-s / min": "decode", "peak RSS": "memory", "peak PSS": "memory",
+LEVER_OF = {"seek frames out": "seek", "CPU-s / min": "decode", "peak RSS": "memory", "peak PSS": "memory",
             "size (stripped)": "size"}
 
 
@@ -214,7 +214,7 @@ def lever(metric, codec):
 
 def fmt(v, unit):
     if v is None:
-        return "err"
+        return "–"
     if unit in ("ms", "fps"):
         return f"{v:.1f}" if v < 1000 else f"{v:.0f}"
     if unit == "MiB":
@@ -265,12 +265,21 @@ def report(work):
         codec = m["codec"]
         net = " (80 ms RTT, 5 MB/s)" if case["rtt"] else ""
         if case["mode"] in ("open", "seek"):
-            bad = check(entry, ["md5", "pts"])
             label = f"{case['file']}{'' if case['mode'] == 'open' else ' → ' + cid.split('@')[1]}{net}"
+            dk = med(runs["deckard"], "ms")
+            if runs["pt"] and all("seek_deadline" in str(r.get("error", "")) for r in runs["pt"]):
+                # The engine gives up a seek after 5 active seconds: PearTube's
+                # latency is over 5000 ms, so its advantage is at most dk/5000.
+                bound = f"FAIL (PT hit the engine's 5 s seek deadline; advantage ≤ {dk / 5000:.2f}x)" if dk else "ERR"
+                rows.append({"metric": "seek", "case": label, "unit": "ms", "pt": None, "pt_text": "> 5000",
+                             "dk": dk, "st": med(runs["stock"], "ms"), "adv": None, "verdict": bound,
+                             "lever": lever("seek", codec), "note": ""})
+                continue
+            bad = check(entry, ["md5", "pts"])
             add(case["mode"], label, codec, "ms", True,
-                med(runs["pt"], "ms"), med(runs["deckard"], "ms"), med(runs["stock"], "ms"), bad)
+                med(runs["pt"], "ms"), dk, med(runs["stock"], "ms"), bad)
             if case["mode"] == "seek":
-                add("seek frames", label, codec, "frames", True,
+                add("seek frames out", label, codec, "frames", True,
                     med(runs["pt"], "decoded"), med(runs["deckard"], "decoded"), med(runs["stock"], "decoded"), bad)
         else:
             bad = check(entry, ["md5"])
@@ -312,7 +321,7 @@ def report(work):
     for r in rows:
         adv = f"{r['adv']:.2f}x" if r["adv"] else "–"
         case = r["case"] + (f" — {r['note']}" if r["note"] else "")
-        out.append(f"| {r['metric']} ({r['unit']}) | {case} | {fmt(r['pt'], r['unit'])} | {fmt(r['dk'], r['unit'])} | "
+        out.append(f"| {r['metric']} ({r['unit']}) | {case} | {r.get('pt_text') or fmt(r['pt'], r['unit'])} | {fmt(r['dk'], r['unit'])} | "
                    f"{fmt(r['st'], r['unit'])} | {adv} | {r['verdict']} | {r['lever']} |")
     out.append("")
     families = {}

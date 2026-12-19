@@ -165,9 +165,9 @@ stripped() { # strip-tool file... -> total stripped bytes
   echo $total
 }
 
-ff_libs() { # prefix
+ff_libs() { # prefix (stripped() copies through the symlinks)
   local l
-  for l in $FF_LIBS; do ls "$1"/lib/lib$l.so.[0-9]* | head -1; done
+  for l in $FF_LIBS; do echo "$1/lib/lib$l.so"; done
 }
 
 step_size() {
