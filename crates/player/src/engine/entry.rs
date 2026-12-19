@@ -1373,7 +1373,7 @@ mod tests {
                 assert_eq!(reference.get(pts), Some(md5), "{name}: picture at pts {pts:?}");
             }
             eprintln!("{name}: skipped {skipped}/100 packets, {} pictures bit-exact", kept.len());
-            let _ = std::fs::remove_file(&path);
+            std::fs::remove_file(&path).expect("remove temp fixture");
         }
     }
 
@@ -1477,7 +1477,7 @@ mod tests {
                 .unwrap();
             assert!(status.success(), "encode {name}");
             let (stream, packets) = video_packets(&path);
-            let _ = std::fs::remove_file(&path);
+            std::fs::remove_file(&path).expect("remove temp fixture");
             let all = decode_md5(&stream, &packets, &vec![true; packets.len()]);
             assert_eq!(all.len(), 300, "{name}: complete decode");
             let mut order: Vec<i64> = all.iter().map(|(pts, _)| pts.unwrap()).collect();
