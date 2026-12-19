@@ -7,7 +7,10 @@ use crate::subtitle_compose::{
     HDR_SUBTITLE_PEAK_NITS,
 };
 #[cfg(target_os = "android")]
-use crate::suspend_scope::{prepare_overlay_lease, OverlayLeaseStep};
+use crate::suspend_scope::{
+    overlay_is_pq, prepare_overlay_lease, CaptionMemory, OverlayLeaseStep, OverlayQueue,
+    QueuedOverlay,
+};
 use crate::video_owner::{try_spawn, OwnerError, OwnerTicket};
 #[cfg(target_os = "android")]
 use ndk::data_space::DataSpace;
@@ -33,8 +36,27 @@ struct DesiredOverlay {
     clear_with_surface_geometry: bool,
 }
 
+#[cfg(target_os = "android")]
+impl QueuedOverlay for DesiredOverlay {
+    fn draws_captions(&self) -> bool {
+        !self.clear_with_surface_geometry
+            && self.video_width != 0
+            && self.video_height != 0
+            && !self.images.is_empty()
+    }
+
+    fn clear() -> Self {
+        DesiredOverlay {
+            images: Vec::new(),
+            video_width: 0,
+            video_height: 0,
+            clear_with_surface_geometry: true,
+        }
+    }
+}
+
 struct SubtitleShared {
-    desired_overlay: Mutex<Option<DesiredOverlay>>,
+    desired_overlay: Mutex<OverlayQueue<DesiredOverlay>>,
     wake_owner: Condvar,
     retire: AtomicBool,
     /// Owner failure retained and observed (C14).
@@ -51,6 +73,8 @@ pub struct AndroidSubtitleSink {
     state: Arc<SubtitleShared>,
     owner_ticket: Option<OwnerTicket>,
     needs_spawn: bool,
+    /// The captions last asked for, which a newly bound surface redraws.
+    captions: CaptionMemory<DesiredOverlay>,
 }
 
 impl AndroidSubtitleSink {
@@ -62,7 +86,7 @@ impl AndroidSubtitleSink {
         let mut sink = Self {
             backend,
             state: Arc::new(SubtitleShared {
-                desired_overlay: Mutex::new(None),
+                desired_overlay: Mutex::new(OverlayQueue::new()),
                 wake_owner: Condvar::new(),
                 retire: AtomicBool::new(false),
                 owner_error: Mutex::new(None),
@@ -72,6 +96,7 @@ impl AndroidSubtitleSink {
             }),
             owner_ticket: None,
             needs_spawn: true,
+            captions: CaptionMemory::new(),
         };
         sink.try_start_owner();
         sink
@@ -140,18 +165,21 @@ impl AndroidSubtitleSink {
     }
 
     pub fn on_surface_lost(&mut self) {
-        *self.state.desired_overlay.lock() = Some(DesiredOverlay {
-            images: Vec::new(),
-            video_width: 0,
-            video_height: 0,
-            clear_with_surface_geometry: true,
-        });
+        self.state
+            .desired_overlay
+            .lock()
+            .set(Some(DesiredOverlay::clear()));
         self.state.capacity_registered.store(false, Ordering::SeqCst);
         self.try_start_owner();
         self.state.wake_owner.notify_all();
     }
 
     pub fn on_surface_changed(&mut self) {
+        {
+            let suspended = self.backend.is_suspended();
+            let mut desired = self.state.desired_overlay.lock();
+            self.captions.on_surface_changed(suspended, &mut desired);
+        }
         self.state.capacity_registered.store(false, Ordering::SeqCst);
         self.try_start_owner();
         self.state.wake_owner.notify_all();
@@ -159,7 +187,7 @@ impl AndroidSubtitleSink {
 
     #[cfg(test)]
     pub(crate) fn has_pending_overlay_for_test(&self) -> bool {
-        self.state.desired_overlay.lock().is_some()
+        self.state.desired_overlay.lock().is_pending()
     }
 
     #[cfg(test)]
@@ -170,52 +198,39 @@ impl AndroidSubtitleSink {
 
 impl SubtitleSink for AndroidSubtitleSink {
     fn show(&mut self, images: &[SubtitleImage], video_width: u32, video_height: u32) {
-        if self.backend.is_suspended() {
+        let suspended = self.backend.is_suspended();
+        // `None`: the sink cannot draw this request, and `request` queues a clear
+        // (active) or owes one for resume (suspended).
+        let overlay = if suspended {
+            None
+        } else if video_width == 0 || video_height == 0 {
+            // show([], 0, 0) must clear old pixels using actual surface geometry (C15).
+            Some(DesiredOverlay::clear())
+        } else if video_width > 16384
+            || video_height > 16384
+            || u64::from(video_width) * u64::from(video_height) > MAX_BUFFER_PIXELS
+        {
+            None
+        } else {
+            // Coalesce to latest desired overlay only (bounded).
+            Some(DesiredOverlay {
+                images: images.to_vec(),
+                video_width,
+                video_height,
+                clear_with_surface_geometry: false,
+            })
+        };
+        // One lock: the owner never sees the new request number with the old overlay.
+        let drawn = self.captions.request(
+            suspended,
+            &mut self.state.desired_overlay.lock(),
+            overlay,
+        );
+        if !drawn {
             return;
         }
 
         self.observe_ticket();
-
-        // show([], 0, 0) must clear old pixels using actual surface geometry (C15).
-        if images.is_empty() && (video_width == 0 || video_height == 0) {
-            *self.state.desired_overlay.lock() = Some(DesiredOverlay {
-                images: Vec::new(),
-                video_width: 0,
-                video_height: 0,
-                clear_with_surface_geometry: true,
-            });
-            self.try_start_owner();
-            self.state.wake_owner.notify_all();
-            return;
-        }
-
-        if video_width == 0 || video_height == 0 {
-            *self.state.desired_overlay.lock() = Some(DesiredOverlay {
-                images: Vec::new(),
-                video_width: 0,
-                video_height: 0,
-                clear_with_surface_geometry: true,
-            });
-            self.try_start_owner();
-            self.state.wake_owner.notify_all();
-            return;
-        }
-
-        if video_width > 16384 || video_height > 16384 {
-            return;
-        }
-        if u64::from(video_width) * u64::from(video_height) > MAX_BUFFER_PIXELS {
-            return;
-        }
-
-        // Coalesce to latest desired overlay only (bounded).
-        *self.state.desired_overlay.lock() = Some(DesiredOverlay {
-            images: images.to_vec(),
-            video_width,
-            video_height,
-            clear_with_surface_geometry: false,
-        });
-
         self.try_start_owner();
         self.state.wake_owner.notify_all();
     }
@@ -238,15 +253,16 @@ fn run_subtitle_owner(
     let mut leased_id: Option<super::surface::SurfaceId> = None;
     #[cfg(target_os = "android")]
     let mut row_scratch: Vec<u8> = Vec::new();
+    // The overlay drawn last, and the request count it belongs to.
     #[cfg(target_os = "android")]
-    let mut last_overlay: Option<DesiredOverlay> = None;
+    let mut last_overlay: Option<(DesiredOverlay, u64)> = None;
     #[cfg(target_os = "android")]
     let mut last_hdr_mode: Option<bool> = None;
 
     loop {
-        let (mut overlay_opt, retire) = {
+        let (mut overlay_opt, retire, requests) = {
             let mut guard = shared.desired_overlay.lock();
-            while guard.is_none() && !shared.retire.load(Ordering::SeqCst) {
+            while !guard.is_pending() && !shared.retire.load(Ordering::SeqCst) {
                 #[cfg(target_os = "android")]
                 {
                     let cur_hdr = backend.is_video_hdr();
@@ -259,15 +275,17 @@ fn run_subtitle_owner(
                     .wait_for(&mut guard, Duration::from_millis(50));
             }
             let retire = shared.retire.load(Ordering::SeqCst);
-            (guard.take(), retire)
+            (guard.take(), retire, guard.requests())
         };
 
         #[cfg(target_os = "android")]
         if !retire && overlay_opt.is_none() {
             let cur_hdr = backend.is_video_hdr();
             if last_hdr_mode != Some(cur_hdr) {
-                if let Some(prev) = last_overlay.clone() {
-                    overlay_opt = Some(prev);
+                // A later request, also one made while suspended, ended the caption.
+                match last_overlay.clone() {
+                    Some((prev, drawn_at)) if drawn_at == requests => overlay_opt = Some(prev),
+                    _ => last_overlay = None,
                 }
             }
         }
@@ -323,11 +341,8 @@ fn run_subtitle_owner(
                         }));
                         owner_capacity_changed();
                     }
-                    // Put overlay back as latest desired.
-                    let mut guard = shared.desired_overlay.lock();
-                    if guard.is_none() {
-                        *guard = Some(overlay);
-                    }
+                    // Put the overlay back, unless a newer one waits or a later request ended it.
+                    shared.desired_overlay.lock().requeue(overlay, requests);
                     continue;
                 }
                 OverlayLeaseStep::Ready => {}
@@ -338,9 +353,11 @@ fn run_subtitle_owner(
                 None => continue,
             };
 
-            // Cancellation/loss check before native (C3).
+            // Cancellation/loss check before native (C3). A later request
+            // supersedes the overlay; one made while suspended has no other draw.
             if backend.is_suspended()
                 || backend.subtitle_surface_binding().map(|b| b.id()) != leased_id
+                || !shared.desired_overlay.lock().is_current(requests)
             {
                 if let Some(lease) = active_lease.take() {
                     lease.release_healthy();
@@ -381,10 +398,11 @@ fn run_subtitle_owner(
             };
 
             // Propagate geometry failure (C4).
-            // Always use RGBA8888 (full 8-bit alpha, zero format-switch churn). Over HDR10 /
-            // HDR10+ / Dolby Vision video, tag the surface as absolute-luminance BT2020_PQ
-            // (ST2084) so both HWC and GPU RenderEngine render steady ~250-nit subtitles with
-            // zero SDR dimming and zero composition-path brightness flashing.
+            // Always use RGBA8888 (full 8-bit alpha, zero format-switch churn). Captions over
+            // HDR10 / HDR10+ / Dolby Vision video tag the surface as absolute-luminance
+            // BT2020_PQ (ST2084) so both HWC and GPU RenderEngine render steady ~250-nit
+            // subtitles with zero SDR dimming and zero composition-path brightness flashing.
+            // A cleared buffer stays sRGB: an empty layer must not count as HDR content.
             let hdr_mode = backend.is_video_hdr();
             window
                 .set_buffers_geometry(
@@ -393,7 +411,7 @@ fn run_subtitle_owner(
                     Some(HardwareBufferFormat::R8G8B8A8_UNORM),
                 )
                 .map_err(|e| format!("subtitle geometry: {e:?}"))?;
-            let use_hdr_pq = if hdr_mode {
+            let use_hdr_pq = if overlay_is_pq(hdr_mode, !clear_only && !overlay.images.is_empty()) {
                 if window.set_buffers_data_space(DataSpace::Bt2020Pq).is_ok() {
                     true
                 } else {
@@ -475,10 +493,11 @@ fn run_subtitle_owner(
             }
             drop(guard);
             // NativeWindowBufferLockGuard drop posts.
+            shared.desired_overlay.lock().mark_delivered(requests);
             if clear_only || overlay.images.is_empty() {
                 last_overlay = None;
             } else {
-                last_overlay = Some(overlay);
+                last_overlay = Some((overlay, requests));
             }
             last_hdr_mode = Some(hdr_mode);
         }
