@@ -1286,7 +1286,7 @@ dependencies = [
 [[package]]
 name = "oxideav-av1"
 version = "0.1.24"
-source = "git+https://github.com/ayooooo123/oxideav-av1?rev=d3142bfcde858706cdd95cbc8f67c389685903b3#d3142bfcde858706cdd95cbc8f67c389685903b3"
+source = "git+https://github.com/ayooooo123/oxideav-av1?rev=687a4cfc27c6a2229cb2a2d59b09c50d8b8a0aa7#687a4cfc27c6a2229cb2a2d59b09c50d8b8a0aa7"
 dependencies = [
  "oxideav-core",
 ]
@@ -1395,7 +1395,7 @@ dependencies = [
 [[package]]
 name = "oxideav-h265"
 version = "0.0.19"
-source = "git+https://github.com/ayooooo123/oxideav-h265?rev=55a98363f1656afac6ff735435095e178d717f67#55a98363f1656afac6ff735435095e178d717f67"
+source = "git+https://github.com/ayooooo123/oxideav-h265?rev=9d3748154579bfd72d9b6f949ff3dcbdfed90e0a#9d3748154579bfd72d9b6f949ff3dcbdfed90e0a"
 dependencies = [
  "oxideav-core",
 ]
@@ -1664,7 +1664,7 @@ dependencies = [
 [[package]]
 name = "oxideav-vp9"
 version = "0.0.15"
-source = "git+https://github.com/ayooooo123/oxideav-vp9?rev=297a778660a053e14bb8ae5d79938e55e87995a5#297a778660a053e14bb8ae5d79938e55e87995a5"
+source = "git+https://github.com/ayooooo123/oxideav-vp9?rev=ff1bac44e0c5c914169f2d07d53e1581c2b61883#ff1bac44e0c5c914169f2d07d53e1581c2b61883"
 dependencies = [
  "oxideav-core",
 ]
@@ -1726,6 +1726,7 @@ version = "0.4.1"
 dependencies = [
  "audio-trim",
  "block2",
+ "cc",
  "codecs",
  "dispatch2",
  "jni",

@@ -10,7 +10,7 @@ publish.workspace = true
 [lib]
 name = "pt_engine"
 path = "src/lib.rs"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 test = false
 bench = false
 
@@ -25,6 +25,7 @@ bench = false
 default = ["full"]
 # Every software decoder, AV1 and HEVC included: the set FFmpeg is compared with.
 full = ["codecs/full"]
+ffmpeg = ["player/ffmpeg"]
 # The Android app's set (AV1 and HEVC go to MediaCodec).
 android = ["codecs/android"]
 
