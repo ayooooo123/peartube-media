@@ -16,6 +16,11 @@ probe = []
 # http streams from its worklet on 127.0.0.1, and an https URL fails to
 # open with an error that names this feature.
 https = ["oxideav-http/tls"]
+# Native software decode via shared libavcodec and libavutil. No hardware acceleration.
+ffmpeg = ["dep:cc"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }
 
 [dependencies]
 audio-trim = { path = "../audio-trim" }
