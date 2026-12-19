@@ -178,8 +178,7 @@ impl AndroidSubtitleSink {
         {
             let suspended = self.backend.is_suspended();
             let mut desired = self.state.desired_overlay.lock();
-            let pending = desired.take();
-            desired.set(self.captions.for_new_surface(suspended, pending));
+            self.captions.on_surface_changed(suspended, &mut desired);
         }
         self.state.capacity_registered.store(false, Ordering::SeqCst);
         self.try_start_owner();
@@ -494,6 +493,7 @@ fn run_subtitle_owner(
             }
             drop(guard);
             // NativeWindowBufferLockGuard drop posts.
+            shared.desired_overlay.lock().mark_delivered(requests);
             if clear_only || overlay.images.is_empty() {
                 last_overlay = None;
             } else {

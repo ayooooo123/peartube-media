@@ -88,10 +88,16 @@ pub(crate) trait QueuedOverlay: Clone {
 /// `show()` requests so far. The owner keeps that number with each overlay it
 /// takes. A later request makes the overlay stale, also while the sink is
 /// suspended and the request itself never reaches the surface.
+///
+/// Also tracks `clear_owed`: whether a request made while suspended left old
+/// pixels on the surface that have not yet been cleared. `clear_owed` stays
+/// true until the owner posts a buffer to a bound surface for the current
+/// request or a newer active `show()` request supersedes it.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) struct OverlayQueue<T> {
     pending: Option<T>,
     requests: u64,
+    clear_owed: bool,
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -100,6 +106,7 @@ impl<T> OverlayQueue<T> {
         Self {
             pending: None,
             requests: 0,
+            clear_owed: false,
         }
     }
 
@@ -133,23 +140,27 @@ impl<T> OverlayQueue<T> {
             self.pending = Some(overlay);
         }
     }
+
+    /// Records that the owner posted an overlay for `requests` to a bound
+    /// surface. Satisfies an owed clear only if no newer request arrived
+    /// while the owner was drawing.
+    pub(crate) fn mark_delivered(&mut self, requests: u64) {
+        if self.is_current(requests) {
+            self.clear_owed = false;
+        }
+    }
 }
 
 /// The captions that a subtitle sink redraws on a newly bound surface.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) struct CaptionMemory<T> {
     latest: Option<T>,
-    /// A request made while suspended left old pixels on the surface.
-    clear_on_resume: bool,
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 impl<T: QueuedOverlay> CaptionMemory<T> {
     pub(crate) const fn new() -> Self {
-        Self {
-            latest: None,
-            clear_on_resume: false,
-        }
+        Self { latest: None }
     }
 
     /// Publishes a `show()` request for `overlay` in `queue` and returns
@@ -160,7 +171,8 @@ impl<T: QueuedOverlay> CaptionMemory<T> {
     ///
     /// Every request forgets the captions up. A request made while suspended
     /// never reaches the surface, so a caption that still waits in `queue`
-    /// becomes a clear, and the next surface bound while active is cleared.
+    /// becomes a clear, and a clear remains owed until posted to a bound
+    /// surface or superseded by a newer active request.
     pub(crate) fn request(
         &mut self,
         suspended: bool,
@@ -173,27 +185,38 @@ impl<T: QueuedOverlay> CaptionMemory<T> {
             if queue.pending.as_ref().is_some_and(T::draws_captions) {
                 queue.pending = Some(T::clear());
             }
-            self.clear_on_resume = true;
+            queue.clear_owed = true;
             return false;
         }
         let overlay = overlay.unwrap_or_else(T::clear);
         if overlay.draws_captions() {
             self.latest = Some(overlay.clone());
         }
+        // A newer active request supersedes any suspended clear: captions
+        // redraw on the next bound surface via `self.latest`, while an active
+        // clear keeps `clear_owed` true until delivered to a bound surface.
+        queue.clear_owed = !overlay.draws_captions();
         queue.pending = Some(overlay);
         true
     }
 
-    /// The overlay that a newly bound surface draws. The owner drops overlays
-    /// while suspended, so a clear owed for a suspended request waits for the
-    /// first surface bound while active, also the same surface on resume.
-    pub(crate) fn for_new_surface(&mut self, suspended: bool, pending: Option<T>) -> Option<T> {
+    /// Queues the overlay that a newly bound or resumed surface draws.
+    ///
+    /// When `clear_owed` is set and the sink is active, queues a clear if no
+    /// caption or pending overlay already exists, without consuming
+    /// `clear_owed`. The clear stays owed until the owner actually posts it
+    /// to a bound surface (`OverlayQueue::mark_delivered`) or a newer active
+    /// caption request supersedes it, so resuming while no surface is bound
+    /// does not drop the owed clear before the same live surface rebinds.
+    pub(crate) fn on_surface_changed(&self, suspended: bool, queue: &mut OverlayQueue<T>) {
+        let pending = queue.take();
         let overlay = overlay_for_new_surface(pending, self.latest.as_ref());
-        if suspended || !self.clear_on_resume {
-            return overlay;
-        }
-        self.clear_on_resume = false;
-        overlay.or_else(|| Some(T::clear()))
+        let next = if !suspended && queue.clear_owed {
+            overlay.or_else(|| Some(T::clear()))
+        } else {
+            overlay
+        };
+        queue.set(next);
     }
 }
 
@@ -305,17 +328,26 @@ mod tests {
         let mut captions = CaptionMemory::new();
         let mut queue = OverlayQueue::new();
         assert!(captions.request(false, &mut queue, Some("caption")));
-        assert_eq!(captions.for_new_surface(false, Some("clear")), Some("caption"));
+        queue.set(Some("clear"));
+        captions.on_surface_changed(false, &mut queue);
+        assert_eq!(queue.take(), Some("caption"));
 
         // A seek while suspended clears the caption; the clear never reaches the surface.
         assert!(!captions.request(true, &mut queue, Some("clear")));
-        assert_eq!(captions.for_new_surface(false, None), Some("clear"));
+        captions.on_surface_changed(false, &mut queue);
+        assert_eq!(queue.take(), Some("clear"));
+        queue.mark_delivered(queue.requests());
 
         // Any request while suspended, such as a new caption, forgets the caption up.
         assert!(captions.request(false, &mut queue, Some("old")));
         assert!(!captions.request(true, &mut queue, Some("new")));
-        assert_eq!(captions.for_new_surface(false, None), Some("clear"));
-        assert_eq!(captions.for_new_surface(false, None), None);
+        captions.on_surface_changed(false, &mut queue);
+        let req = queue.requests();
+        assert_eq!(queue.take(), Some("clear"));
+        // Once delivered to a bound surface, the clear is no longer owed.
+        queue.mark_delivered(req);
+        captions.on_surface_changed(false, &mut queue);
+        assert_eq!(queue.take(), None);
     }
 
     #[test]
@@ -324,21 +356,126 @@ mod tests {
         let mut queue = OverlayQueue::new();
         // The owner drew a caption, then the player was suspended.
         assert!(captions.request(false, &mut queue, Some("caption")));
+        let drawn_at = queue.requests();
         assert_eq!(queue.take(), Some("caption"));
+        queue.mark_delivered(drawn_at);
 
         // A seek while suspended ends the caption. The owner drops overlays
         // while suspended, so nothing may reach the surface yet.
         assert!(!captions.request(true, &mut queue, Some("clear")));
         // A surface change while still suspended keeps the clear owed.
-        assert_eq!(captions.for_new_surface(true, queue.take()), None);
+        captions.on_surface_changed(true, &mut queue);
+        assert_eq!(queue.take(), None);
         // Resume rebinds the same surface: its old pixels must go.
+        captions.on_surface_changed(false, &mut queue);
+        let req = queue.requests();
         assert_eq!(
-            captions.for_new_surface(false, queue.take()),
+            queue.take(),
             Some("clear"),
             "resume must clear the caption that the suspended seek ended"
         );
-        // The clear is owed once.
-        assert_eq!(captions.for_new_surface(false, None), None);
+        // Once delivered, the clear is owed once.
+        queue.mark_delivered(req);
+        captions.on_surface_changed(false, &mut queue);
+        assert_eq!(queue.take(), None);
+    }
+
+    #[test]
+    fn resume_without_bound_surface_keeps_clear_owed_until_surface_rebinds_and_delivers() {
+        let mut captions = CaptionMemory::new();
+        let mut queue = OverlayQueue::new();
+        let mut active_lease: Option<&'static str> = None;
+        let mut leased_id: Option<u64> = None;
+
+        // 1. Caption drawn on live surface 7.
+        assert!(captions.request(false, &mut queue, Some("caption")));
+        let drawn_at = queue.requests();
+        assert_eq!(queue.take(), Some("caption"));
+        assert_eq!(
+            prepare_overlay_lease(
+                false,
+                Some(7u64),
+                &mut active_lease,
+                &mut leased_id,
+                |_| {},
+                || Ok::<_, ()>("lease-7"),
+            ),
+            OverlayLeaseStep::Ready
+        );
+        queue.mark_delivered(drawn_at);
+
+        // 2. Player suspends and loses its subtitle surface; a suspended seek ends the caption.
+        assert!(!captions.request(true, &mut queue, Some("clear")));
+
+        // 3. Resume runs while NO surface is currently bound (`android/backend.rs:resume`).
+        captions.on_surface_changed(false, &mut queue);
+        let resumed_clear = queue.take();
+        assert_eq!(resumed_clear, Some("clear"));
+        // Owner loop drops the clear because no surface is bound yet.
+        assert_eq!(
+            prepare_overlay_lease(
+                false,
+                None,
+                &mut active_lease,
+                &mut leased_id,
+                |_| {},
+                || Ok::<_, ()>("unreachable"),
+            ),
+            OverlayLeaseStep::DropOverlay
+        );
+
+        // 4. The same live surface 7 later rebinds: clear must STILL be queued so old pixels go.
+        captions.on_surface_changed(false, &mut queue);
+        let rebind_req = queue.requests();
+        assert_eq!(
+            queue.take(),
+            Some("clear"),
+            "rebinding the surface after an undelivered resume clear must still clear old pixels"
+        );
+        assert_eq!(
+            prepare_overlay_lease(
+                false,
+                Some(7u64),
+                &mut active_lease,
+                &mut leased_id,
+                |_| {},
+                || Ok::<_, ()>("lease-7-again"),
+            ),
+            OverlayLeaseStep::Ready
+        );
+        queue.mark_delivered(rebind_req);
+
+        // 5. After successful delivery, another surface change queues nothing.
+        captions.on_surface_changed(false, &mut queue);
+        assert_eq!(queue.take(), None);
+    }
+
+    #[test]
+    fn newer_active_caption_supersedes_owed_clear_and_stale_delivery_does_not_clear_it() {
+        let mut captions = CaptionMemory::new();
+        let mut queue = OverlayQueue::new();
+
+        // Caption drawn, then a suspended request leaves a clear owed.
+        assert!(captions.request(false, &mut queue, Some("old")));
+        let old_req = queue.requests();
+        assert_eq!(queue.take(), Some("old"));
+        assert!(!captions.request(true, &mut queue, Some("clear")));
+
+        // A stale delivery from the pre-suspend request must NOT consume the owed clear.
+        queue.mark_delivered(old_req);
+        captions.on_surface_changed(false, &mut queue);
+        assert_eq!(
+            queue.take(),
+            Some("clear"),
+            "a stale delivery must not satisfy a newer owed clear"
+        );
+
+        // A newer active caption supersedes the owed clear.
+        assert!(captions.request(false, &mut queue, Some("new")));
+        assert_eq!(queue.take(), Some("new"));
+        // Even before delivery, rebinding a surface draws the new caption (not a clear).
+        captions.on_surface_changed(false, &mut queue);
+        assert_eq!(queue.take(), Some("new"));
     }
 
     #[test]
@@ -383,12 +520,18 @@ mod tests {
         assert!(captions.request(false, &mut queue, Some("caption")));
         // Oversized captions: the sink cannot draw them, but the old caption has ended.
         assert!(captions.request(false, &mut queue, None));
+        let req = queue.requests();
         assert_eq!(
             queue.take(),
             Some("clear"),
             "the owner must not take the old caption with the new number"
         );
-        assert_eq!(captions.for_new_surface(false, None), None);
+        // Until delivered to a bound surface, a surface rebind still clears old pixels.
+        captions.on_surface_changed(false, &mut queue);
+        assert_eq!(queue.take(), Some("clear"));
+        queue.mark_delivered(req);
+        captions.on_surface_changed(false, &mut queue);
+        assert_eq!(queue.take(), None);
     }
 
     #[test]
