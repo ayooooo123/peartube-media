@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
@@ -37,6 +38,21 @@ const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Cumulative retry window across transient read/realign failures before
 /// surfacing a fatal error and parking the worker until a new user seek or stop.
 const READ_RETRY_BUDGET: Duration = Duration::from_secs(30);
+/// Bytes per request to a [`ByteSource`] of known size, and the size and
+/// alignment of the blocks its read-ahead keeps.
+const BLOCK_SIZE: u64 = CHUNK_SIZE as u64;
+/// Threads requesting blocks of a [`ByteSource`] of known size. The block
+/// the reader is in and the next go out at once, whatever else is in
+/// flight; reading further ahead (and the last block, at open) keeps one
+/// request in flight, so a seek finds at most one stale block ahead of its
+/// own on the link.
+const BLOCK_FETCHERS: usize = 4;
+/// Blocks a [`ByteSource`] read-ahead keeps: the ring's 64 MiB.
+const MAX_BLOCKS: usize = RING_CAPACITY / CHUNK_SIZE;
+/// Blocks kept behind the reader (the ring's `keep`, 8 MiB) and read ahead
+/// of it (the rest).
+const KEEP_BLOCKS: u64 = (MAX_BLOCKS / 8) as u64;
+const AHEAD_BLOCKS: u64 = MAX_BLOCKS as u64 - KEEP_BLOCKS;
 
 pub trait ReadSeekSend: Read + Seek + Send + 'static {}
 impl<T: Read + Seek + Send + 'static> ReadSeekSend for T {}
@@ -142,6 +158,200 @@ struct RingState {
     /// The consumer is blocked in `read` or `seek` waiting for bytes that
     /// have not arrived: the ring is empty and the source is not at its end.
     starved: bool,
+    /// Set for a [`ByteSource`] of known size: its bytes live here instead
+    /// of the ring, which stays empty.
+    blocks: Option<Blocks>,
+}
+
+/// The read-ahead of a [`ByteSource`] of known size. Over a network every
+/// request costs a round trip, so blocks are requested several at a time
+/// and kept across seeks: a container's jump to its index at the end of the
+/// file (MP4 `moov`, Matroska Cues) and back to its first frames costs no
+/// request, and a seek elsewhere starts its request at once instead of
+/// waiting behind the read-ahead.
+struct Blocks {
+    size: u64,
+    map: HashMap<u64, Block>,
+    /// Requests in flight for blocks other than the reader's and the next.
+    speculative: usize,
+    /// The last block was requested. It goes out with the first, as the
+    /// index containers keep at the end is the first jump a demuxer makes.
+    tail_requested: bool,
+    /// Where the source returned no bytes short of `size`.
+    eof_at: Option<u64>,
+    /// Ticks on every use of a block, to evict the least recently used.
+    clock: u64,
+    failure_start: Option<Instant>,
+    backoff: Duration,
+    retry_at: Option<Instant>,
+}
+
+struct Block {
+    /// The block's bytes from its start; fewer than its length until the
+    /// requests for it have all returned.
+    data: Vec<u8>,
+    fetching: bool,
+    /// The request in flight reads ahead (counts in `Blocks::speculative`).
+    speculative: bool,
+    used: u64,
+}
+
+impl Blocks {
+    fn new(size: u64) -> Self {
+        Blocks {
+            size,
+            map: HashMap::new(),
+            speculative: 0,
+            tail_requested: false,
+            eof_at: None,
+            clock: 0,
+            failure_start: None,
+            backoff: Duration::from_millis(50),
+            retry_at: None,
+        }
+    }
+
+    fn end(&self) -> u64 {
+        self.eof_at.map_or(self.size, |eof| eof.min(self.size))
+    }
+
+    fn block_len(&self, index: u64) -> usize {
+        self.size
+            .saturating_sub(index.saturating_mul(BLOCK_SIZE))
+            .min(BLOCK_SIZE) as usize
+    }
+
+    /// Whether `index` has bytes left to request and no request in flight.
+    fn wants(&self, index: u64) -> bool {
+        let start = index.saturating_mul(BLOCK_SIZE);
+        match self.map.get(&index) {
+            None => start < self.end(),
+            Some(block) => {
+                !block.fetching
+                    && block.data.len() < self.block_len(index)
+                    && start + (block.data.len() as u64) < self.end()
+            }
+        }
+    }
+
+    /// Picks the next request and marks it in flight: the block the reader
+    /// is in and the next, then the last block, then the blocks further
+    /// ahead. Returns its block, offset and length.
+    fn start_fetch(&mut self, cur_pos: u64) -> Option<(u64, u64, usize)> {
+        if self.retry_at.is_some_and(|at| Instant::now() < at) {
+            return None;
+        }
+        let cur = cur_pos / BLOCK_SIZE;
+        let near = [cur, cur.saturating_add(1)].into_iter().find(|&i| self.wants(i));
+        let (index, speculative) = if let Some(index) = near {
+            self.make_room(cur, true);
+            (index, false)
+        } else {
+            if self.speculative > 0 {
+                return None;
+            }
+            let tail = self.size.saturating_sub(1) / BLOCK_SIZE;
+            let next = if !self.tail_requested && self.wants(tail) {
+                tail
+            } else {
+                (cur + 1..=cur.saturating_add(AHEAD_BLOCKS))
+                    .take_while(|i| i.saturating_mul(BLOCK_SIZE) < self.end())
+                    .find(|&i| self.wants(i))?
+            };
+            if !self.make_room(cur, false) {
+                return None;
+            }
+            self.tail_requested |= next == tail;
+            (next, true)
+        };
+        let len = self.block_len(index);
+        self.clock += 1;
+        let used = self.clock;
+        let block = self.map.entry(index).or_insert_with(|| Block {
+            data: Vec::with_capacity(len),
+            fetching: false,
+            speculative: false,
+            used,
+        });
+        block.fetching = true;
+        block.speculative = speculative;
+        block.used = used;
+        let have = block.data.len();
+        self.speculative += usize::from(speculative);
+        Some((index, index * BLOCK_SIZE + have as u64, len - have))
+    }
+
+    /// Evicts least recently used blocks outside the window around the
+    /// reader until a new one fits. Only a request for the block the reader
+    /// is in or the next may go over the budget.
+    fn make_room(&mut self, cur: u64, demand: bool) -> bool {
+        let low = cur.saturating_sub(KEEP_BLOCKS);
+        let high = cur.saturating_add(AHEAD_BLOCKS);
+        while self.map.len() >= MAX_BLOCKS {
+            let victim = self
+                .map
+                .iter()
+                .filter(|&(&i, block)| !block.fetching && (i < low || i > high))
+                .min_by_key(|(_, block)| block.used)
+                .map(|(&i, _)| i);
+            match victim {
+                Some(i) => {
+                    self.map.remove(&i);
+                }
+                None => return demand,
+            }
+        }
+        true
+    }
+
+    /// Lands a request started at `from` for block `index`. Returns the
+    /// error to surface once failures outlast the retry budget.
+    fn finish_fetch(
+        &mut self,
+        index: u64,
+        from: u64,
+        got: std::io::Result<&[u8]>,
+        suspended: bool,
+        retry_budget: Duration,
+    ) -> Option<String> {
+        let block = self
+            .map
+            .get_mut(&index)
+            .expect("a block in flight is never evicted");
+        block.fetching = false;
+        let speculative = std::mem::take(&mut block.speculative);
+        self.speculative -= usize::from(speculative);
+        match got {
+            Ok([]) => {
+                self.eof_at = Some(self.eof_at.map_or(from, |eof| eof.min(from)));
+                self.recovered();
+                None
+            }
+            Ok(bytes) => {
+                block.data.extend_from_slice(bytes);
+                self.recovered();
+                None
+            }
+            Err(e) => {
+                if block.data.is_empty() {
+                    self.map.remove(&index);
+                }
+                let since = *self.failure_start.get_or_insert_with(Instant::now);
+                if !suspended && since.elapsed() >= retry_budget {
+                    return Some(e.to_string());
+                }
+                self.retry_at = Some(Instant::now() + self.backoff);
+                self.backoff = (self.backoff * 2).min(Duration::from_millis(1000));
+                None
+            }
+        }
+    }
+
+    fn recovered(&mut self) {
+        self.failure_start = None;
+        self.backoff = Duration::from_millis(50);
+        self.retry_at = None;
+    }
 }
 
 type StarveHook = Arc<dyn Fn(bool) + Send + Sync>;
@@ -156,6 +366,40 @@ struct SharedRing {
 }
 
 impl SharedRing {
+    fn new(seekable: bool, on_stop: Option<StopHook>, blocks: Option<Blocks>) -> Arc<Self> {
+        Arc::new(SharedRing {
+            state: Mutex::new(RingState {
+                buffer: if blocks.is_some() {
+                    Vec::new()
+                } else {
+                    vec![0u8; RING_CAPACITY]
+                },
+                capacity: RING_CAPACITY,
+                tail_pos: 0,
+                head_pos: 0,
+                cur_pos: 0,
+                ring_start: 0,
+                eof: false,
+                fatal_error: None,
+                seek_req: None,
+                seek_req_id: 0,
+                seek_res: None,
+                forward_target: None,
+                read_error_gen: 0,
+                suspended: false,
+                stop: false,
+                seekable,
+                io: false,
+                starved: false,
+                blocks,
+            }),
+            consumer_cv: Condvar::new(),
+            worker_cv: Condvar::new(),
+            on_starved: Mutex::new(None),
+            on_stop: Mutex::new(on_stop),
+        })
+    }
+
     /// Records whether the consumer waits for bytes and reports a change to
     /// the hook, which runs with the ring unlocked.
     fn set_starved(&self, state: &mut MutexGuard<'_, RingState>, starved: bool) {
@@ -228,7 +472,7 @@ impl SourceMonitor {
 
 pub struct ReadAheadSource {
     shared: Arc<SharedRing>,
-    worker_thread: Option<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
     /// True when the underlying source has a prompt cancel hook (such as
     /// [`ByteSource::cancel`]), so [`Drop`] joins the worker cleanly even if it
     /// was in I/O.
@@ -246,13 +490,31 @@ impl ReadAheadSource {
     }
 
     /// Wraps a host-provided [`ByteSource`] with read-ahead buffering and wires
-    /// [`ByteSource::cancel`] into [`SourceMonitor::stop`] and [`Drop`].
+    /// [`ByteSource::cancel`] into [`SourceMonitor::stop`] and [`Drop`]. One of
+    /// known size is read as [`Blocks`], several requests at a time; a live
+    /// one in order through the ring, as it grows.
     pub fn from_byte_source(source: Arc<dyn ByteSource>) -> Self {
-        let seekable = source.size().is_some();
         let cancel_target = Arc::clone(&source);
         let on_stop: StopHook = Arc::new(move || cancel_target.cancel());
-        let reader: Box<dyn ReadSeekSend> = Box::new(ByteSourceReader { source, pos: 0 });
-        Self::new_inner(reader, seekable, Some(on_stop), true, READ_RETRY_BUDGET)
+        let Some(size) = source.size() else {
+            let reader: Box<dyn ReadSeekSend> = Box::new(ByteSourceReader { source, pos: 0 });
+            return Self::new_inner(reader, false, Some(on_stop), true, READ_RETRY_BUDGET);
+        };
+        let shared = SharedRing::new(true, Some(on_stop), Some(Blocks::new(size)));
+        let workers = (0..BLOCK_FETCHERS)
+            .map(|_| {
+                let source = Arc::clone(&source);
+                let shared = Arc::clone(&shared);
+                spawn_worker("peartube-source-fetch", move || {
+                    fetch_loop(source, shared, READ_RETRY_BUDGET)
+                })
+            })
+            .collect();
+        Self {
+            shared,
+            workers,
+            join_on_stop: true,
+        }
     }
 
     fn new_live(reader: Box<dyn ReadSeekSend>, on_stop: StopHook) -> Self {
@@ -266,46 +528,14 @@ impl ReadAheadSource {
         join_on_stop: bool,
         retry_budget: Duration,
     ) -> Self {
-        let shared = Arc::new(SharedRing {
-            state: Mutex::new(RingState {
-                buffer: vec![0u8; RING_CAPACITY],
-                capacity: RING_CAPACITY,
-                tail_pos: 0,
-                head_pos: 0,
-                cur_pos: 0,
-                ring_start: 0,
-                eof: false,
-                fatal_error: None,
-                seek_req: None,
-                seek_req_id: 0,
-                seek_res: None,
-                forward_target: None,
-                read_error_gen: 0,
-                suspended: false,
-                stop: false,
-                seekable,
-                io: false,
-                starved: false,
-            }),
-            consumer_cv: Condvar::new(),
-            worker_cv: Condvar::new(),
-            on_starved: Mutex::new(None),
-            on_stop: Mutex::new(on_stop),
-        });
-
+        let shared = SharedRing::new(seekable, on_stop, None);
         let shared_clone = Arc::clone(&shared);
-        let worker_thread = std::thread::Builder::new()
-            .name("peartube-source-readahead".into())
-            .spawn(move || {
-                #[cfg(target_os = "macos")]
-                crate::clock::pin_ecore();
-                worker_loop(reader, shared_clone, retry_budget);
-            })
-            .expect("failed to spawn source read-ahead thread");
-
+        let worker = spawn_worker("peartube-source-readahead", move || {
+            worker_loop(reader, shared_clone, retry_budget)
+        });
         Self {
             shared,
-            worker_thread: Some(worker_thread),
+            workers: vec![worker],
             join_on_stop,
         }
     }
@@ -333,12 +563,23 @@ impl Drop for ReadAheadSource {
             }
             should_join
         };
-        if let Some(thread) = self.worker_thread.take() {
+        for thread in self.workers.drain(..) {
             if join_worker {
                 let _ = thread.join();
             }
         }
     }
+}
+
+fn spawn_worker(name: &str, work: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            #[cfg(target_os = "macos")]
+            crate::clock::pin_ecore();
+            work();
+        })
+        .expect("failed to spawn source read-ahead thread")
 }
 
 impl Read for ReadAheadSource {
@@ -348,6 +589,9 @@ impl Read for ReadAheadSource {
         }
 
         let mut state = self.shared.state.lock();
+        if state.blocks.is_some() {
+            return read_blocks(&self.shared, &mut state, buf);
+        }
         let result = loop {
             // Stopped: a dropped player must not leave a demuxer blocked here.
             if state.stop {
@@ -407,6 +651,9 @@ impl Seek for ReadAheadSource {
         let mut state = self.shared.state.lock();
         if state.stop {
             return Err(stopped_error());
+        }
+        if state.blocks.is_some() {
+            return seek_blocks(&self.shared, &mut state, pos);
         }
 
         let target = match pos {
@@ -755,6 +1002,118 @@ fn worker_loop(
                 }
             }
         }
+    }
+}
+
+/// [`Read::read`] of a [`ByteSource`] of known size: copies from the block
+/// the reader is in, or waits for its request.
+fn read_blocks(
+    shared: &SharedRing,
+    state: &mut MutexGuard<'_, RingState>,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    let result = loop {
+        if state.stop {
+            break Err(stopped_error());
+        }
+        let pos = state.cur_pos;
+        let blocks = state.blocks.as_mut().expect("a block source");
+        let index = pos / BLOCK_SIZE;
+        let at = (pos % BLOCK_SIZE) as usize;
+        let copied = blocks.map.get_mut(&index).filter(|block| at < block.data.len()).map(|block| {
+            let n = buf.len().min(block.data.len() - at);
+            buf[..n].copy_from_slice(&block.data[at..at + n]);
+            n
+        });
+        if let Some(n) = copied {
+            blocks.clock += 1;
+            let used = blocks.clock;
+            if let Some(block) = blocks.map.get_mut(&index) {
+                block.used = used;
+            }
+            state.cur_pos = pos + n as u64;
+            if state.cur_pos / BLOCK_SIZE != index {
+                // The window ahead moved: room for another request.
+                shared.worker_cv.notify_all();
+            }
+            break Ok(n);
+        }
+        let at_end = pos >= blocks.end();
+        if let Some(err) = &state.fatal_error {
+            break Err(std::io::Error::other(err.clone()));
+        }
+        if at_end {
+            break Ok(0);
+        }
+        if !state.starved {
+            shared.worker_cv.notify_all();
+            shared.set_starved(state, true);
+            continue;
+        }
+        shared.consumer_cv.wait_for(state, Duration::from_millis(100));
+    };
+    shared.set_starved(state, false);
+    result
+}
+
+/// [`Seek::seek`] of a [`ByteSource`] of known size: moves the reader and
+/// lets the fetchers request its block, keeping every block already read.
+fn seek_blocks(
+    shared: &SharedRing,
+    state: &mut MutexGuard<'_, RingState>,
+    pos: SeekFrom,
+) -> std::io::Result<u64> {
+    let size = state.blocks.as_ref().expect("a block source").size;
+    let target = match pos {
+        SeekFrom::Start(n) => i128::from(n),
+        SeekFrom::Current(0) => return Ok(state.cur_pos),
+        SeekFrom::Current(d) => i128::from(state.cur_pos) + i128::from(d),
+        SeekFrom::End(d) => i128::from(size) + i128::from(d),
+    };
+    let target = u64::try_from(target).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek out of range of ByteSource")
+    })?;
+    // A seek is the reader's retry: a parked error clears and failed
+    // requests go out again at once.
+    state.fatal_error = None;
+    state.blocks.as_mut().expect("a block source").recovered();
+    state.cur_pos = target;
+    shared.worker_cv.notify_all();
+    Ok(target)
+}
+
+/// One of the [`BLOCK_FETCHERS`] threads requesting blocks of a
+/// [`ByteSource`] of known size.
+fn fetch_loop(source: Arc<dyn ByteSource>, shared: Arc<SharedRing>, retry_budget: Duration) {
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut state = shared.state.lock();
+    loop {
+        if state.stop {
+            break;
+        }
+        let job = if state.suspended || state.fatal_error.is_some() {
+            None
+        } else {
+            let cur_pos = state.cur_pos;
+            state.blocks.as_mut().expect("a block source").start_fetch(cur_pos)
+        };
+        let Some((index, from, len)) = job else {
+            let wake = state.blocks.as_ref().and_then(|blocks| blocks.retry_at);
+            let deadline = Instant::now() + Duration::from_millis(100);
+            shared.worker_cv.wait_until(&mut state, wake.map_or(deadline, |at| at.min(deadline)));
+            continue;
+        };
+        let got = MutexGuard::unlocked(&mut state, || source.read_at(from, &mut buf[..len]));
+        if state.stop {
+            break;
+        }
+        let suspended = state.suspended;
+        let blocks = state.blocks.as_mut().expect("a block source");
+        let got = got.map(|n| &buf[..n.min(len)]);
+        if let Some(err) = blocks.finish_fetch(index, from, got, suspended, retry_budget) {
+            state.fatal_error = Some(err);
+        }
+        shared.consumer_cv.notify_all();
     }
 }
 
@@ -1539,6 +1898,61 @@ mod tests {
         // SeekFrom::End must fail with Unsupported.
         let err = ra.seek(SeekFrom::End(0)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    }
+
+    /// A file of known size whose every request waits `latency`, as one
+    /// over a network does.
+    struct LatencyByteSource {
+        data: Vec<u8>,
+        latency: Duration,
+    }
+
+    impl ByteSource for LatencyByteSource {
+        fn size(&self) -> Option<u64> {
+            Some(self.data.len() as u64)
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(self.latency);
+            let start = (offset as usize).min(self.data.len());
+            let n = buf.len().min(self.data.len() - start);
+            buf[..n].copy_from_slice(&self.data[start..start + n]);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn byte_source_open_at_end_index_and_seek_cost_two_round_trips() {
+        const LATENCY: Duration = Duration::from_millis(100);
+        let data: Vec<u8> = (0..8 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let mut ra = ReadAheadSource::from_byte_source(Arc::new(LatencyByteSource {
+            data: data.clone(),
+            latency: LATENCY,
+        }));
+        let mut check = |from: SeekFrom, len: usize| {
+            let at = ra.seek(from).unwrap() as usize;
+            let mut got = vec![0u8; len];
+            ra.read_exact(&mut got).unwrap();
+            assert!(got == data[at..at + len], "wrong bytes at {at}");
+        };
+        let t0 = Instant::now();
+        // Opening an MP4 with `moov` at the end: probe the head, rewind,
+        // read the index at the end, go back to the first frames.
+        check(SeekFrom::Start(0), 256 * 1024);
+        check(SeekFrom::Start(0), 64);
+        check(SeekFrom::End(-200 * 1024), 200 * 1024);
+        check(SeekFrom::Start(64), 64 * 1024);
+        // A seek elsewhere does not wait behind the read-ahead.
+        check(SeekFrom::Start(5 * 1024 * 1024), 4096);
+        let elapsed = t0.elapsed();
+        // One round trip for the head (the tail comes with it), one for the
+        // seek. Serial requests that drop the read-ahead on every jump take
+        // five or more.
+        assert!(
+            elapsed < 4 * LATENCY,
+            "took {elapsed:?}, {:.1} round trips",
+            elapsed.as_secs_f64() / LATENCY.as_secs_f64()
+        );
     }
 
     struct BlockingByteSource {

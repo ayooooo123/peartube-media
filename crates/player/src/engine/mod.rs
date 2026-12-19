@@ -11,14 +11,16 @@ use audio_trim::{Pcm, Trimmer};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
 use oxideav_core::{
-    ChannelLayout, CodecParameters, Decoder, Demuxer, Frame, MediaType, Packet, PacketMetadata, ProbeData, RuntimeContext,
-    OutputParamsWatch, SampleFormat, StreamInfo, TimeBase, VideoFrame, PROBE_SCORE_EXTENSION,
+    ChannelLayout, CodecParameters, DecodedFrame, Decoder, Demuxer, Frame, MediaType, Packet, PacketMetadata,
+    ProbeData, RuntimeContext, OutputParamsWatch, SampleFormat, StreamInfo, TimeBase, VideoFrame, VideoPicture,
+    PROBE_SCORE_EXTENSION,
 };
 
 mod aspect;
 mod captions;
 mod entry;
 mod decode_order;
+mod scrub;
 mod timeline;
 pub mod mkv_meta;
 pub use captions::{CAPTIONS_608, CAPTIONS_708};
@@ -1418,16 +1420,16 @@ fn make_decoder(ctx: &RuntimeContext, params: &CodecParameters) -> oxideav_core:
         let mut bare = params.clone();
         let parameter_sets = if annex_b_h264 { std::mem::take(&mut bare.extradata) } else { Vec::new() };
         let mut decoder = ctx.codecs.first_decoder(&bare)?;
-        // Decoders that split work across threads, with output identical to the
-        // serial decode: H.264 (frame threads, wavefront deblocking), VC-1
-        // (B-picture coordinator), HEVC (wavefront, tiles, row-parallel in-loop
-        // filters), VP9 (tile columns, row pipeline, frame threads) and AV1
-        // (frame lookahead, row-parallel deblocking, CDEF and loop restoration).
-        // The budget is set before the first packet, so a decoder that sizes its
-        // workers on its first input sees it.
+        // The thread budget is set before the first packet, so a decoder that
+        // sizes its workers on its first input sees it. Codecs left serial
+        // (budget 1) keep the contract's default: serial until told otherwise.
         #[cfg(not(target_arch = "wasm32"))]
-        if matches!(params.codec_id.as_str(), "h264" | "vc1" | "h265" | "hevc" | "vp9" | "av1") {
-            decoder.set_execution_context(&oxideav_core::ExecutionContext::auto());
+        {
+            let available = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+            let threads = decoder_threads(params.codec_id.as_str(), params.width, params.height, params.frame_rate, available);
+            if threads > 1 {
+                decoder.set_execution_context(&oxideav_core::ExecutionContext::with_threads(threads));
+            }
         }
         if annex_b_h264 {
             decoder.send_packet(&Packet {
@@ -1443,6 +1445,155 @@ fn make_decoder(ctx: &RuntimeContext, params: &CodecParameters) -> oxideav_core:
         Ok(decoder)
     }));
     built.unwrap_or_else(|_| Err(oxideav_core::Error::Other("decoder panicked while opening".into())))
+}
+
+/// The software decoder's thread budget: the one place that decides how many
+/// threads a decoder open (first open, seek reopen, track switch, FEL pair)
+/// may use. Every decoder this applies to produces output identical to its
+/// serial decode, so the budget trades only speed against memory.
+///
+/// Threaded codecs: H.264 (frame threads, wavefront deblocking), VC-1
+/// (B-picture coordinator), HEVC (wavefront, tiles, row-parallel in-loop
+/// filters), VP9 (tile columns, row pipeline, frame threads) and AV1 (frame
+/// lookahead, row-parallel deblocking, CDEF and loop restoration). Every other
+/// codec gets 1.
+///
+/// The budget follows the stream's pixel rate rather than the host's core
+/// count, because threads cost memory: each frame thread holds its own
+/// reference and working frames. Measured on 1080p, H.264 resident memory
+/// grows from 59 MiB on 1 thread to 566 MiB on 16, and HEVC from 63 MiB on 1
+/// to 256 MiB on 8; AV1 keeps up to clamp(4R, R+2, 2N) frames in flight. Real
+/// time needs far fewer threads than a 16-core host offers, so the tiers are:
+///
+/// | pixel rate (luma samples/s) | threads |
+/// |-----------------------------|---------|
+/// | ≤ 1280×720 @ 30             | 2       |
+/// | ≤ 1920×1088 @ 60            | 4       |
+/// | ≤ 3840×2160 @ 30            | 6       |
+/// | ≤ 3840×2160 @ 60            | 8       |
+/// | above                       | 12      |
+///
+/// Dimensions round up to 16-sample macroblocks first, so a 1920×1080 stream
+/// (coded 1920×1088) and odd sizes compare like their coded size. An unknown
+/// or invalid frame rate counts as 60 fps, and an unknown size as 1080p, so a
+/// missing header never starves real-time playback. The result never exceeds
+/// `available` and is at least 1. wasm32 decodes serially and never asks.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn decoder_threads(
+    codec: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+    frame_rate: Option<oxideav_core::Rational>,
+    available: usize,
+) -> usize {
+    if !matches!(codec, "h264" | "vc1" | "h265" | "hevc" | "vp9" | "av1") {
+        return 1;
+    }
+    let align = |v: u32| u128::from(v).div_ceil(16) * 16;
+    let (w, h) = match (width, height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => (align(w), align(h)),
+        _ => (1920, 1088),
+    };
+    let (num, den) = match frame_rate {
+        Some(r) if r.num > 0 && r.den > 0 => (r.num as u128, r.den as u128),
+        _ => (60, 1),
+    };
+    // Pixel rate w·h·num/den against each tier's w·h·fps, compared exactly:
+    // w·h·num ≤ limit·den.
+    let rate = w * h * num;
+    let tier = |limit: u128| rate <= limit * den;
+    let threads = if tier(1280 * 720 * 30) {
+        2
+    } else if tier(1920 * 1088 * 60) {
+        4
+    } else if tier(3840 * 2160 * 30) {
+        6
+    } else if tier(3840 * 2160 * 60) {
+        8
+    } else {
+        12
+    };
+    threads.min(available).max(1)
+}
+
+#[cfg(test)]
+mod decoder_threads_tests {
+    use super::decoder_threads;
+    use oxideav_core::Rational;
+
+    fn fps(num: i64, den: i64) -> Option<Rational> {
+        Some(Rational { num, den })
+    }
+
+    fn threads(w: u32, h: u32, rate: Option<Rational>) -> usize {
+        decoder_threads("h264", Some(w), Some(h), rate, 64)
+    }
+
+    #[test]
+    fn tiers_follow_pixel_rate() {
+        assert_eq!(threads(640, 360, fps(30, 1)), 2);
+        assert_eq!(threads(1280, 720, fps(30, 1)), 2);
+        assert_eq!(threads(1280, 720, fps(30_000, 1_001)), 2);
+        assert_eq!(threads(1280, 720, fps(60, 1)), 4);
+        assert_eq!(threads(1920, 1080, fps(24_000, 1_001)), 4);
+        assert_eq!(threads(1920, 1080, fps(60, 1)), 4);
+        assert_eq!(threads(1920, 1080, fps(60_000, 1_001)), 4);
+        assert_eq!(threads(3840, 2160, fps(24, 1)), 6);
+        assert_eq!(threads(3840, 2160, fps(30, 1)), 6);
+        assert_eq!(threads(3840, 2160, fps(50, 1)), 8);
+        assert_eq!(threads(3840, 2160, fps(60, 1)), 8);
+        assert_eq!(threads(3840, 2160, fps(120, 1)), 12);
+        assert_eq!(threads(7680, 4320, fps(30, 1)), 12);
+    }
+
+    #[test]
+    fn every_threaded_codec_shares_the_tiers() {
+        for codec in ["h264", "vc1", "h265", "hevc", "vp9", "av1"] {
+            assert_eq!(decoder_threads(codec, Some(3840), Some(2160), fps(60, 1), 64), 8, "{codec}");
+        }
+    }
+
+    #[test]
+    fn serial_codecs_get_one_thread() {
+        for codec in ["mpeg2video", "prores", "aac", "flac", ""] {
+            assert_eq!(decoder_threads(codec, Some(3840), Some(2160), fps(60, 1), 64), 1, "{codec}");
+        }
+    }
+
+    #[test]
+    fn never_exceeds_available_and_never_zero() {
+        assert_eq!(decoder_threads("av1", Some(3840), Some(2160), fps(60, 1), 1), 1);
+        assert_eq!(decoder_threads("av1", Some(3840), Some(2160), fps(60, 1), 3), 3);
+        assert_eq!(decoder_threads("av1", Some(1280), Some(720), fps(30, 1), 0), 1);
+        assert_eq!(decoder_threads("av1", Some(1280), Some(720), fps(30, 1), 1), 1);
+    }
+
+    #[test]
+    fn odd_sizes_round_to_coded_macroblocks() {
+        // 1920×1080 and 1920×1088 are the same coded size.
+        assert_eq!(threads(1920, 1088, fps(60, 1)), 4);
+        assert_eq!(threads(1919, 1079, fps(60, 1)), 4);
+        // Past the coded 1080p60 size moves up a tier.
+        assert_eq!(threads(1921, 1081, fps(60, 1)), 6);
+        assert_eq!(threads(1281, 721, fps(30, 1)), 4);
+        assert_eq!(threads(1, 1, fps(30, 1)), 2);
+    }
+
+    #[test]
+    fn unknown_fps_counts_as_sixty() {
+        assert_eq!(threads(1280, 720, None), 4);
+        assert_eq!(threads(1280, 720, fps(0, 1)), 4);
+        assert_eq!(threads(1280, 720, fps(30, 0)), 4);
+        assert_eq!(threads(1280, 720, fps(-30, 1)), 4);
+        assert_eq!(threads(3840, 2160, None), 8);
+    }
+
+    #[test]
+    fn unknown_size_counts_as_1080p() {
+        assert_eq!(decoder_threads("hevc", None, None, fps(60, 1), 64), 4);
+        assert_eq!(decoder_threads("hevc", Some(3840), None, fps(60, 1), 64), 4);
+        assert_eq!(decoder_threads("hevc", Some(0), Some(0), None, 64), 4);
+    }
 }
 
 /// Annex B framing: the bytes start with a start code. (An avcC record
@@ -3726,8 +3877,52 @@ fn next_producer_id() -> ProducerId {
     ProducerId(NEXT_PRODUCER_ID.fetch_add(1, Ordering::Relaxed))
 }
 
+enum SoftwareFrame {
+    Owned(VideoFrame),
+    Picture(Box<dyn VideoPicture>),
+}
+
+impl SoftwareFrame {
+    fn from_decoded(output: DecodedFrame) -> Option<Self> {
+        match output {
+            DecodedFrame::Owned(Frame::Video(frame)) => Some(Self::Owned(frame)),
+            DecodedFrame::Picture(picture) => Some(Self::Picture(picture)),
+            _ => None,
+        }
+    }
+
+    fn pts(&self) -> Option<i64> {
+        match self {
+            Self::Owned(frame) => frame.pts,
+            Self::Picture(picture) => picture.pts(),
+        }
+    }
+
+    fn into_owned(self) -> VideoFrame {
+        match self {
+            Self::Owned(frame) => frame,
+            Self::Picture(picture) => picture.to_video_frame(),
+        }
+    }
+
+    fn push(self, sink: &mut dyn VideoSink, producer: ProducerId, pts: Duration)
+        -> (Result<(), VideoError>, Option<Self>)
+    {
+        match self {
+            Self::Owned(frame) => {
+                let mut input = Some(frame);
+                (sink.push_frame(producer, &mut input, pts), input.map(Self::Owned))
+            }
+            Self::Picture(picture) => {
+                let mut input = Some(picture);
+                (sink.push_picture(producer, &mut input, pts), input.map(Self::Picture))
+            }
+        }
+    }
+}
+
 enum RetainedFramePayload {
-    Frame(VideoFrame),
+    Frame(SoftwareFrame),
     Prepared {
         token: PreparedFrameId,
         latched_discard: bool,
@@ -3971,8 +4166,10 @@ struct VideoSession {
     request: VideoRequest,
     first_picture_observed: Arc<AtomicBool>,
     first_picture_reported: bool,
-    /// Original seek/startup deadline for the current episode.
+    /// Startup or seek deadline. Only advancing software preroll can move it.
     deadline: Instant,
+    /// Highest timed picture decoded before this user seek's presentation floor.
+    preroll_pts: Option<i64>,
     /// When set, an outage/recovery episode is pending and retains this allowance.
     recovery_deadline: Option<Instant>,
     control: Arc<PipelineVideoControl>,
@@ -3997,6 +4194,7 @@ struct VideoSession {
     recovering: Option<entry::Recovery>,
     retained_packet: Option<QueuedPacket>,
     gop_cache: ActiveGopCache,
+    scrub: scrub::Cache,
     replay_queue: VecDeque<QueuedPacket>,
     /// Floor PTS for silent software-decode GOP replay; cleared once reached.
     replay_present_from: Option<Duration>,
@@ -4071,6 +4269,7 @@ impl VideoSession {
             first_picture_observed: observation,
             first_picture_reported: false,
             deadline,
+            preroll_pts: None,
             recovery_deadline: None,
             control,
             sw_decoder: None,
@@ -4092,6 +4291,7 @@ impl VideoSession {
             recovering: None,
             retained_packet: None,
             gop_cache: ActiveGopCache::new(),
+            scrub: scrub::Cache::default(),
             replay_queue: VecDeque::new(),
             replay_present_from: None,
             lane_eof: false,
@@ -4108,6 +4308,31 @@ impl VideoSession {
 
     fn effective_deadline(&self) -> Instant {
         self.recovery_deadline.unwrap_or(self.deadline)
+    }
+
+    fn readiness_expired(&self) -> bool {
+        self.control.active_now() >= self.effective_deadline()
+            && !self.control.cancelled(self.producer, self.seek_generation)
+    }
+
+    /// A long GOP can take many active seconds to decode. Bound the time
+    /// without forward progress, not the time spent decoding the whole GOP.
+    fn note_preroll_progress(&mut self, pts: i64, now: Instant) {
+        if self.first_picture_reported
+            || self.preroll_pts.is_some_and(|high| pts <= high)
+            || now >= self.effective_deadline()
+            || self.control.cancelled(self.producer, self.seek_generation)
+        {
+            return;
+        }
+        if self.preroll_pts.replace(pts).is_some() {
+            self.deadline = now + READY_TIMEOUT;
+            // Software fallback and format changes can mark the same pending
+            // user seek as a recovery episode. Keep its allowance in sync.
+            if self.recovery_deadline.is_some() {
+                self.recovery_deadline = Some(self.deadline);
+            }
+        }
     }
 
     /// Fresh outage/format after healthy playback: new five-active-second episode.
@@ -4194,6 +4419,7 @@ impl VideoSession {
     ) {
         self.seek_generation = new_seek;
         self.deadline = new_deadline;
+        self.preroll_pts = None;
         if is_recovery {
             self.recovery_deadline = Some(new_deadline);
         } else {
@@ -4206,6 +4432,7 @@ impl VideoSession {
         self.first_picture_observed = obs;
         self.first_picture_reported = false;
         // Explicit seek/reset supersedes retained media.
+        self.scrub.preview = None;
         self.retained_packet = None;
         self.gop_cache.clear();
         self.replay_queue.clear();
@@ -4457,6 +4684,7 @@ impl VideoSession {
         replay_gop: bool,
     ) {
         self.output_revision = output_revision;
+        self.scrub = scrub::Cache::default();
         self.producer = next_producer_id();
         self.control.set_active_producer(self.producer);
         self.mode = None;
@@ -4578,10 +4806,16 @@ impl VideoSession {
         };
         let pts = retained.pts;
 
-        if matches!(retained.payload, RetainedFramePayload::Frame(_)) {
+        let prepare = match &retained.payload {
+            RetainedFramePayload::Frame(SoftwareFrame::Owned(_)) => true,
+            RetainedFramePayload::Frame(SoftwareFrame::Picture(_)) => !sink.accepts_pictures(),
+            RetainedFramePayload::Prepared { .. } => false,
+        };
+        if prepare {
             let mut retained_val = self.retained_frame.take().unwrap();
             let RetainedFramePayload::Frame(frame) = retained_val.payload else { unreachable!() };
-            let mut frame_opt = Some(frame);
+            // Materialize once for legacy sinks, including across retries.
+            let mut frame_opt = Some(frame.into_owned());
             match sink.prepare_frame(self.producer, &mut frame_opt, pts) {
                 Ok(token) => {
                     retained_val.payload = RetainedFramePayload::Prepared {
@@ -4591,13 +4825,13 @@ impl VideoSession {
                     self.retained_frame = Some(retained_val);
                 }
                 Err(VideoError::Unsupported) => {
-                    retained_val.payload = RetainedFramePayload::Frame(frame_opt.unwrap());
+                    retained_val.payload = RetainedFramePayload::Frame(SoftwareFrame::Owned(frame_opt.unwrap()));
                     self.retained_frame = Some(retained_val);
                 }
                 Err(VideoError::Sink(SinkError::WouldBlock))
                 | Err(VideoError::Superseded)
                 | Err(VideoError::Sink(SinkError::Unavailable)) => {
-                    retained_val.payload = RetainedFramePayload::Frame(frame_opt.unwrap());
+                    retained_val.payload = RetainedFramePayload::Frame(SoftwareFrame::Owned(frame_opt.unwrap()));
                     self.retained_frame = Some(retained_val);
                     shared.video_wait_retry();
                     return PresentOutcome::NeedsPump;
@@ -4731,8 +4965,7 @@ impl VideoSession {
                 }
             }
             RetainedFramePayload::Frame(frame) => {
-                let mut frame_opt = Some(frame);
-                let result = sink.push_frame(self.producer, &mut frame_opt, pts);
+                let (result, frame_opt) = frame.push(sink, self.producer, pts);
                 #[cfg(target_os = "macos")]
                 drop(timing);
                 match result {
@@ -4768,18 +5001,20 @@ impl VideoSession {
             return Ok(true);
         }
         let Some(decoder) = self.sw_decoder.as_mut() else { return Ok(false) };
-        let recv = std::panic::catch_unwind(AssertUnwindSafe(|| decoder.receive_frame()));
+        let recv = std::panic::catch_unwind(AssertUnwindSafe(|| decoder.receive_decoded()));
         match recv {
-            Ok(Ok(Frame::StreamParams(params))) => {
+            Ok(Ok(DecodedFrame::Owned(Frame::StreamParams(params)))) => {
                 let mut changed = self.output_watch.observe(decoder.as_ref(), &mut self.decoded_params);
                 changed |= self.decoded_params.merge_output_params(&params);
                 if changed {
+                    self.scrub.forget_format();
                     self.pending_format_change = Some(Arc::new(self.decoded_params.clone()));
                 }
                 // No picture: preserve packet PTS, seek credit and frame counts.
                 Ok(true)
             }
-            Ok(Ok(Frame::Video(vf))) => {
+            Ok(Ok(output)) => {
+                let Some(mut vf) = SoftwareFrame::from_decoded(output) else { return Ok(true) };
                 let mut format_changed = self.output_watch.observe(decoder.as_ref(), &mut self.decoded_params);
                 // Older fork decoders still override only the narrow hooks and
                 // leave generation at zero. Their emitted-frame reports remain
@@ -4794,14 +5029,13 @@ impl VideoSession {
                     format_changed |= self.decoded_params.pixel_format != Some(format);
                     self.decoded_params.pixel_format = Some(format);
                 }
-                let mut vf = vf;
                 if let Some(fel) = self.fel_composer.as_mut() {
                     let (bw, bh) = (
                         self.decoded_params.width.unwrap_or(0),
                         self.decoded_params.height.unwrap_or(0),
                     );
-                    if let Some(composed) = fel.compose_if_ready(&vf, bw, bh) {
-                        vf = composed;
+                    if let Some(composed) = fel.compose_if_ready(&mut vf, bw, bh) {
+                        vf = SoftwareFrame::Owned(composed);
                         format_changed |=
                             self.decoded_params.pixel_format != Some(oxideav_core::PixelFormat::Yuv420P16Le);
                         self.decoded_params.pixel_format = Some(oxideav_core::PixelFormat::Yuv420P16Le);
@@ -4810,15 +5044,29 @@ impl VideoSession {
                 format_changed |= self.frame_format.is_none();
 
                 let seed = self.packet_pts_seed.take();
-                let ticks = self.frame_clock.time(vf.pts, seed);
+                let ticks = self.frame_clock.time(vf.pts(), seed);
                 let frame_pts_secs = stream.time_base.seconds_of(ticks).max(0.0);
                 let pts = Duration::from_secs_f64(frame_pts_secs);
                 if format_changed {
-                    // the retained picture, including rate, colour and layers.
+                    self.scrub.forget_format();
                     self.pending_format_change = Some(Arc::new(self.decoded_params.clone()));
                 }
 
-                if before_seek_target(shared, frame_pts_secs, self.seek_generation, &mut self.shown_seek) {
+                if let Some(origin) =
+                    preroll_origin(shared, frame_pts_secs, self.seek_generation, &mut self.shown_seek)
+                {
+                    // Neither inferred timestamps nor internal recovery can buy more time.
+                    if origin == SeekOrigin::User {
+                        if vf.pts().is_some() {
+                            self.note_preroll_progress(ticks, shared.active_now());
+                        }
+                        if !format_changed && shared.seek_gen.load(Ordering::SeqCst) == self.seek_generation {
+                            self.scrub.remember(vf, frame_pts_secs);
+                        }
+                    }
+                    return Ok(true);
+                }
+                if self.scrub.already_shown(frame_pts_secs) {
                     return Ok(true);
                 }
                 if let Some(floor) = self.replay_present_from {
@@ -4865,7 +5113,6 @@ impl VideoSession {
                 });
                 Ok(true)
             }
-            Ok(Ok(_)) => Ok(true),
             Ok(Err(oxideav_core::Error::NeedMore)) => Ok(false),
             Ok(Err(oxideav_core::Error::Eof)) => Ok(false),
             Ok(Err(e)) => Err(format!("video decoder error: {e}")),
@@ -5078,7 +5325,7 @@ fn run_video_thread(
                 }
 
                 if !realtime {
-                    shared.video_wait_while_paused(&retired);
+                    shared.video_wait_while_paused(session.seek_generation, &retired);
                     if quit() {
                         break;
                     }
@@ -5391,9 +5638,7 @@ fn run_video_thread(
 
         session.observe_readiness(&shared);
 
-        if (session.mode.is_none() || !session.first_picture_reported)
-            && session.control.active_now() >= session.effective_deadline()
-        {
+        if (session.mode.is_none() || !session.first_picture_reported) && session.readiness_expired() {
             if session.rescue_silent_platform_decoder(&mut *sink, &shared, &stream) {
                 if shared.state.lock().video.is_none() || shared.failed.load(Ordering::SeqCst) {
                     return;
@@ -5418,8 +5663,10 @@ fn run_video_thread(
             continue;
         }
 
-        if !realtime {
-            shared.video_wait_while_paused(&retired);
+        // After a preview lands, defer the GOP replay until play. Still
+        // service sink wakes and new seeks while paused.
+        if !realtime || (session.scrub.preview.is_some() && session.retained_frame.is_none()) {
+            shared.video_wait_while_paused(session.seek_generation, &retired);
             if quit() {
                 break;
             }
@@ -5495,6 +5742,9 @@ fn step_video_phase(
                     PresentOutcome::Admitted => {}
                     PresentOutcome::NeedsPump => return PhaseStep::Continue(VideoPhase::Feeding(feeding)),
                     PresentOutcome::Aborted => return PhaseStep::Return,
+                }
+                if session.scrub.preview.is_some() {
+                    return PhaseStep::Continue(VideoPhase::Feeding(feeding));
                 }
             }
 
@@ -5639,7 +5889,7 @@ fn step_video_phase(
                 }
 
                 let waiting = !session.first_picture_reported;
-                if waiting && session.control.active_now() >= session.effective_deadline() {
+                if waiting && session.readiness_expired() {
                     if session.rescue_silent_platform_decoder(sink, shared, stream) {
                         if shared.state.lock().video.is_none() || shared.failed.load(Ordering::SeqCst) {
                             return PhaseStep::Return;
@@ -5701,7 +5951,7 @@ fn step_video_phase(
                         if let Some(pkt) = pkt_opt {
                             session.retained_packet = Some(QueuedPacket { packet: pkt, metadata });
                         }
-                        if waiting && session.control.active_now() >= session.effective_deadline() {
+                        if waiting && session.readiness_expired() {
                             set_error(
                                 shared,
                                 "platform video decoder stalled before its first presentable picture"
@@ -5773,7 +6023,24 @@ fn step_video_phase(
                     }
                 }
             } else if session.sw_decoder.is_some() {
+                if realtime && session.need_keyframe && session.scrub.preview.is_none()
+                    && session.shown_seek != session.seek_generation
+                {
+                    let seek = *shared.active_seek.lock();
+                    if let Some(seek) = seek.filter(|s| s.generation == session.seek_generation) {
+                        if let Some(frame) = session.scrub.begin(stream, &packet, seek) {
+                            // Use the ordinary presentation path, including backpressure,
+                            // producer cancellation and the sink's PictureReady callback.
+                            session.retained_frame = Some(frame);
+                            session.retained_packet = Some(QueuedPacket { packet, metadata });
+                            return PhaseStep::Continue(VideoPhase::Feeding(feeding));
+                        }
+                    }
+                }
                 if skips_before_target(shared, stream, &packet, session.shown_seek, &mut session.non_reference) {
+                    if let Some(pts) = packet.pts {
+                        session.scrub.skipped(stream.time_base.seconds_of(pts));
+                    }
                     return PhaseStep::Continue(VideoPhase::Feeding(feeding));
                 }
                 // Carry packet PTS for untimed decoded pictures.
@@ -5802,6 +6069,7 @@ fn step_video_phase(
                     // cannot decode; need_keyframe stays until a packet is
                     // accepted. Three in a row retire the video stream.
                     Ok(Err(e)) => {
+                        session.scrub = scrub::Cache::default();
                         session.refused_packets += 1;
                         if session.refused_packets >= 3 {
                             retire_video(shared, format!("video decoder refused 3 packets in a row: {e}"));
@@ -5911,9 +6179,7 @@ fn step_video_phase(
                     PhaseStep::Return
                 }
                 FinishPoll::Pending(finish) => {
-                    if !session.first_picture_reported
-                        && session.control.active_now() >= session.effective_deadline()
-                    {
+                    if !session.first_picture_reported && session.readiness_expired() {
                         if session.rescue_silent_platform_decoder(sink, shared, stream) {
                             if shared.state.lock().video.is_none()
                                 || shared.failed.load(Ordering::SeqCst)
@@ -5944,7 +6210,7 @@ fn step_video_phase(
             {
                 session.observe_readiness(shared);
                 if !session.first_picture_reported {
-                    if session.control.active_now() >= session.effective_deadline() {
+                    if session.readiness_expired() {
                         if session.rescue_silent_platform_decoder(sink, shared, stream) {
                             if shared.state.lock().video.is_none()
                                 || shared.failed.load(Ordering::SeqCst)
@@ -6030,23 +6296,23 @@ impl FrameClock {
     }
 }
 
-/// Whether a frame at `pts_secs` precedes where the video of the latest
-/// seek shows from (its target, or a later recovery) while this pipeline
-/// has shown nothing since it (`shown_seek` is the newest seek generation
-/// it has shown a frame for). Such frames are dropped; the first frame at
-/// or after that point closes the window.
-fn before_seek_target(shared: &SharedState, pts_secs: f64, seen_seek: u64, shown_seek: &mut u64) -> bool {
-    let Some(seek) = *shared.active_seek.lock() else {
-        return false;
-    };
-    if seek.generation > *shown_seek && pts_secs < seek.show_from {
-        return true;
+/// Drop pictures before this seek's presentation floor (target or later
+/// recovery point). The first picture at or after it closes the window.
+fn preroll_origin(
+    shared: &SharedState,
+    pts_secs: f64,
+    seen_seek: u64,
+    shown_seek: &mut u64,
+) -> Option<SeekOrigin> {
+    let seek = (*shared.active_seek.lock())?;
+    if seek.generation == seen_seek && seen_seek > *shown_seek && pts_secs < seek.show_from {
+        return Some(seek.origin);
     }
     *shown_seek = seen_seek;
-    false
+    None
 }
 
-/// Whether `packet` holds a picture `before_seek_target` would drop once
+/// Whether `packet` holds a picture `preroll_origin` would drop once
 /// decoded and that no picture shown predicts from (`SeekSkips`, else
 /// `entry::NonReference`): such a picture is not decoded at all, so the
 /// pictures a seek decodes before its target cost less.
@@ -6270,7 +6536,7 @@ mod vc1_fps_tests {
 struct FelSoftwareComposer {
     el_decoder: Box<dyn Decoder>,
     framing: crate::headers::codec::Framing,
-    pending_el: VecDeque<VideoFrame>,
+    pending_el: VecDeque<SoftwareFrame>,
     pending_rpu: VecDeque<(Option<i64>, crate::headers::dovi_rpu::ParsedRpu)>,
     el_dims: Option<(u32, u32)>,
 }
@@ -6308,14 +6574,15 @@ impl FelSoftwareComposer {
 
     fn drain_el(&mut self) {
         loop {
-            match std::panic::catch_unwind(AssertUnwindSafe(|| self.el_decoder.receive_frame())) {
-                Ok(Ok(Frame::Video(evf))) => {
+            match std::panic::catch_unwind(AssertUnwindSafe(|| self.el_decoder.receive_decoded())) {
+                Ok(Ok(DecodedFrame::Owned(Frame::StreamParams(_)))) => continue,
+                Ok(Ok(output)) => {
+                    let Some(evf) = SoftwareFrame::from_decoded(output) else { break };
                     if let Some((w, h)) = self.el_decoder.output_video_dimensions() {
                         self.el_dims = Some((w, h));
                     }
                     self.pending_el.push_back(evf);
                 }
-                Ok(Ok(Frame::StreamParams(_))) => continue,
                 _ => break,
             }
         }
@@ -6326,24 +6593,28 @@ impl FelSoftwareComposer {
         self.drain_el();
     }
 
-    fn compose_if_ready(&mut self, bl_vf: &VideoFrame, bl_w: u32, bl_h: u32) -> Option<VideoFrame> {
+    fn compose_if_ready(&mut self, bl_vf: &mut SoftwareFrame, bl_w: u32, bl_h: u32) -> Option<VideoFrame> {
         if bl_w == 0 || bl_h == 0 {
             return None;
         }
-        let el_pos = if let Some(bpts) = bl_vf.pts {
-            self.pending_el.iter().position(|e| e.pts == Some(bpts)).or(Some(0))
+        let el_pos = if let Some(bpts) = bl_vf.pts() {
+            self.pending_el.iter().position(|e| e.pts() == Some(bpts)).or(Some(0))
         } else {
             Some(0)
         }?;
         let el_vf = self.pending_el.remove(el_pos)?;
-        let rpu_pos = if let Some(bpts) = bl_vf.pts {
+        let rpu_pos = if let Some(bpts) = bl_vf.pts() {
             self.pending_rpu.iter().position(|(p, _)| *p == Some(bpts)).or(Some(0))
         } else {
             Some(0)
         }?;
         let (_, rpu) = self.pending_rpu.remove(rpu_pos)?;
         let (ew, eh) = self.el_dims.unwrap_or(((bl_w / 2).max(1), (bl_h / 2).max(1)));
-        crate::headers::dovi_rpu::reconstruct_fel_frame(bl_vf, &el_vf, &rpu, bl_w, bl_h, ew, eh)
+        if let SoftwareFrame::Picture(picture) = bl_vf {
+            *bl_vf = SoftwareFrame::Owned(picture.to_video_frame());
+        }
+        let SoftwareFrame::Owned(bl) = bl_vf else { unreachable!() };
+        crate::headers::dovi_rpu::reconstruct_fel_frame(bl, &el_vf.into_owned(), &rpu, bl_w, bl_h, ew, eh)
     }
 }
 
@@ -8400,6 +8671,78 @@ mod platform_sw_fallback_tests {
             assert_eq!(rust_opens(), 1);
             assert_eq!(frames.lock().len(), 1);
             assert_eq!(pushed_frames.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn software_seek_deadline_tracks_progress_then_expires_on_stall() {
+        let (stream, shared) = make_video_stream_and_shared(true);
+        shared.set_paused(true); // Freeze the active clock at the end of the simulated seek.
+        shared.seek_gen.store(1, Ordering::SeqCst);
+        let retired = Arc::new(AtomicBool::new(false));
+        let end = shared.active_now();
+        let start = end - Duration::from_secs(13);
+        let mut session = VideoSession::new(&stream, &shared, &retired, 1, 1, start + READY_TIMEOUT, false);
+        session.note_preroll_progress(100, start + Duration::from_secs(1));
+        assert_eq!(session.effective_deadline(), start + READY_TIMEOUT);
+        session.note_preroll_progress(200, start + Duration::from_secs(4));
+        session.note_preroll_progress(300, start + Duration::from_secs(8));
+        assert_eq!(session.effective_deadline(), end, "long GOP outlives the original budget");
+
+        for pts in [300, 100, 200] {
+            session.note_preroll_progress(pts, end - Duration::from_secs(1));
+        }
+        session.note_preroll_progress(400, end);
+        assert!(session.readiness_expired(), "reordered, duplicate or late pictures cannot revive a stall");
+
+        shared.seek_gen.store(2, Ordering::SeqCst);
+        assert!(!session.readiness_expired(), "a superseded timeout must not fail the new seek");
+        session.new_producer_for_seek(2, end + Duration::from_secs(1), false, &shared);
+        session.note_preroll_progress(0, end);
+        session.note_preroll_progress(1, end);
+        assert_eq!(session.effective_deadline(), end + READY_TIMEOUT, "backwards seek starts fresh");
+    }
+
+    #[test]
+    fn software_seek_only_credits_timed_user_preroll_before_the_target() {
+        let (stream, shared) = make_video_stream_and_shared(true);
+        shared.set_paused(true);
+        shared.seek_gen.store(1, Ordering::SeqCst);
+        let now = shared.active_now();
+        let deadline = now + Duration::from_secs(1);
+        for (origin, cancelled) in [
+            (SeekOrigin::User, false),
+            (SeekOrigin::User, true),
+            (SeekOrigin::InternalRecovery { deadline }, false),
+        ] {
+            *shared.active_seek.lock() = Some(Seek { generation: 1, target: 1.0, show_from: 1.0, origin });
+            let retired = Arc::new(AtomicBool::new(false));
+            let mut session = VideoSession::new(&stream, &shared, &retired, 1, 1, deadline, false);
+            session.sw_decoder = Some(open_dummy_sw_decoder(&stream.params).unwrap());
+            session.new_producer_for_software_fallback(&shared);
+            session.mode = Some(VideoMode::Frames);
+            session.frame_format = Some(stream.params.clone());
+            let decode = |session: &mut VideoSession, pts| {
+                let mut packet = make_keyframe_packet(0).packet;
+                packet.pts = pts;
+                session.frame_clock.note_duration(packet.duration);
+                session.sw_decoder.as_mut().unwrap().send_packet(&packet).unwrap();
+                assert!(session.drain_one_decoder_frame(&shared, &stream).unwrap());
+            };
+            decode(&mut session, Some(100));
+            decode(&mut session, None);
+            assert_eq!(session.effective_deadline(), deadline, "inferred time is not progress");
+            retired.store(cancelled, Ordering::SeqCst);
+            decode(&mut session, Some(500));
+            assert!(session.retained_frame.is_none());
+            let expected = if origin == SeekOrigin::User && !cancelled { now + READY_TIMEOUT } else { deadline };
+            assert_eq!(session.effective_deadline(), expected);
+            if !cancelled {
+                decode(&mut session, Some(1000));
+                assert_eq!(session.retained_frame.as_ref().unwrap().pts, Duration::from_secs(1));
+                assert_eq!(session.effective_deadline(), expected);
+                assert!(!session.first_picture_reported, "only the sink can signal readiness");
+            }
         }
     }
 
