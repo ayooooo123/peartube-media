@@ -19,6 +19,7 @@ mod aspect;
 mod captions;
 mod entry;
 mod decode_order;
+mod scrub;
 mod timeline;
 pub mod mkv_meta;
 pub use captions::{CAPTIONS_608, CAPTIONS_708};
@@ -4148,6 +4149,7 @@ struct VideoSession {
     recovering: Option<entry::Recovery>,
     retained_packet: Option<QueuedPacket>,
     gop_cache: ActiveGopCache,
+    scrub: scrub::Cache,
     replay_queue: VecDeque<QueuedPacket>,
     /// Floor PTS for silent software-decode GOP replay; cleared once reached.
     replay_present_from: Option<Duration>,
@@ -4244,6 +4246,7 @@ impl VideoSession {
             recovering: None,
             retained_packet: None,
             gop_cache: ActiveGopCache::new(),
+            scrub: scrub::Cache::default(),
             replay_queue: VecDeque::new(),
             replay_present_from: None,
             lane_eof: false,
@@ -4384,6 +4387,7 @@ impl VideoSession {
         self.first_picture_observed = obs;
         self.first_picture_reported = false;
         // Explicit seek/reset supersedes retained media.
+        self.scrub.preview = None;
         self.retained_packet = None;
         self.gop_cache.clear();
         self.replay_queue.clear();
@@ -4635,6 +4639,7 @@ impl VideoSession {
         replay_gop: bool,
     ) {
         self.output_revision = output_revision;
+        self.scrub = scrub::Cache::default();
         self.producer = next_producer_id();
         self.control.set_active_producer(self.producer);
         self.mode = None;
@@ -4952,6 +4957,7 @@ impl VideoSession {
                 let mut changed = self.output_watch.observe(decoder.as_ref(), &mut self.decoded_params);
                 changed |= self.decoded_params.merge_output_params(&params);
                 if changed {
+                    self.scrub.forget_format();
                     self.pending_format_change = Some(Arc::new(self.decoded_params.clone()));
                 }
                 // No picture: preserve packet PTS, seek credit and frame counts.
@@ -4992,7 +4998,7 @@ impl VideoSession {
                 let frame_pts_secs = stream.time_base.seconds_of(ticks).max(0.0);
                 let pts = Duration::from_secs_f64(frame_pts_secs);
                 if format_changed {
-                    // the retained picture, including rate, colour and layers.
+                    self.scrub.forget_format();
                     self.pending_format_change = Some(Arc::new(self.decoded_params.clone()));
                 }
 
@@ -5000,9 +5006,17 @@ impl VideoSession {
                     preroll_origin(shared, frame_pts_secs, self.seek_generation, &mut self.shown_seek)
                 {
                     // Neither inferred timestamps nor internal recovery can buy more time.
-                    if origin == SeekOrigin::User && vf.pts.is_some() {
-                        self.note_preroll_progress(ticks, shared.active_now());
+                    if origin == SeekOrigin::User {
+                        if vf.pts.is_some() {
+                            self.note_preroll_progress(ticks, shared.active_now());
+                        }
+                        if !format_changed && shared.seek_gen.load(Ordering::SeqCst) == self.seek_generation {
+                            self.scrub.remember(vf, frame_pts_secs);
+                        }
                     }
+                    return Ok(true);
+                }
+                if self.scrub.already_shown(frame_pts_secs) {
                     return Ok(true);
                 }
                 if let Some(floor) = self.replay_present_from {
@@ -5262,7 +5276,7 @@ fn run_video_thread(
                 }
 
                 if !realtime {
-                    shared.video_wait_while_paused(&retired);
+                    shared.video_wait_while_paused(session.seek_generation, &retired);
                     if quit() {
                         break;
                     }
@@ -5600,8 +5614,10 @@ fn run_video_thread(
             continue;
         }
 
-        if !realtime {
-            shared.video_wait_while_paused(&retired);
+        // After a preview lands, defer the GOP replay until play. Still
+        // service sink wakes and new seeks while paused.
+        if !realtime || (session.scrub.preview.is_some() && session.retained_frame.is_none()) {
+            shared.video_wait_while_paused(session.seek_generation, &retired);
             if quit() {
                 break;
             }
@@ -5677,6 +5693,9 @@ fn step_video_phase(
                     PresentOutcome::Admitted => {}
                     PresentOutcome::NeedsPump => return PhaseStep::Continue(VideoPhase::Feeding(feeding)),
                     PresentOutcome::Aborted => return PhaseStep::Return,
+                }
+                if session.scrub.preview.is_some() {
+                    return PhaseStep::Continue(VideoPhase::Feeding(feeding));
                 }
             }
 
@@ -5955,7 +5974,24 @@ fn step_video_phase(
                     }
                 }
             } else if session.sw_decoder.is_some() {
+                if realtime && session.need_keyframe && session.scrub.preview.is_none()
+                    && session.shown_seek != session.seek_generation
+                {
+                    let seek = *shared.active_seek.lock();
+                    if let Some(seek) = seek.filter(|s| s.generation == session.seek_generation) {
+                        if let Some(frame) = session.scrub.begin(stream, &packet, seek) {
+                            // Use the ordinary presentation path, including backpressure,
+                            // producer cancellation and the sink's PictureReady callback.
+                            session.retained_frame = Some(frame);
+                            session.retained_packet = Some(QueuedPacket { packet, metadata });
+                            return PhaseStep::Continue(VideoPhase::Feeding(feeding));
+                        }
+                    }
+                }
                 if skips_before_target(shared, stream, &packet, session.shown_seek, &mut session.non_reference) {
+                    if let Some(pts) = packet.pts {
+                        session.scrub.skipped(stream.time_base.seconds_of(pts));
+                    }
                     return PhaseStep::Continue(VideoPhase::Feeding(feeding));
                 }
                 // Carry packet PTS for untimed decoded pictures.
@@ -5984,6 +6020,7 @@ fn step_video_phase(
                     // cannot decode; need_keyframe stays until a packet is
                     // accepted. Three in a row retire the video stream.
                     Ok(Err(e)) => {
+                        session.scrub = scrub::Cache::default();
                         session.refused_packets += 1;
                         if session.refused_packets >= 3 {
                             retire_video(shared, format!("video decoder refused 3 packets in a row: {e}"));
