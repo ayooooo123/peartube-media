@@ -8,7 +8,7 @@ permissions:
 jobs:
   playback:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 85
     env:
       CARGO_BUILD_JOBS: 3
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
@@ -73,31 +73,85 @@ jobs:
           done
           cmp before/trace after/trace
           python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
-          import statistics, subprocess, os
-          clip = os.environ['CLIP']
-          trace = [(int(ns)/1e9,h) for ns,h in (line.split() for line in open('before/trace'))]
-          def run(role, mode, *args):
-              out = subprocess.run([f'{role}/ptdrive',mode,clip,*args],capture_output=True,text=True,timeout=45)
-              assert out.returncode==0, (out.stdout,out.stderr[-900:])
-              measured = next(s for s in out.stdout.splitlines() if s.startswith('RESULT '))
-              fields = dict(f.split('=',1) for f in measured.split()[1:])
-              if mode == 'play':
-                  assert int(fields['frames'])+int(fields['dropped']) == len(trace), fields
-              if mode in ('open','seek','resume'):
-                  target = float(args[0]) if args else 0
-                  i = next(i for i,(s,h) in enumerate(trace) if s >= target)
-                  for offset in range(2 if mode == 'resume' else 1):
-                      prefix = 'next_' if offset else ''
-                      s,h = trace[i+offset]
-                      assert abs(float(fields[prefix+'pts'])-s) < 1e-6 and fields[prefix+'md5']==h, (s,h,fields)
-              return {k:float(v) for k,v in fields.items() if k not in ('pts','md5','next_pts','next_md5')}
-          for args in [('play',),('open',),('seek','1.180'),('seek','2.875'),('decode','145'),('resume','1.180')]:
-              timings={'before':[],'after':[]}
-              for i in range(6):
-                  for role in (('before','after') if i%2==0 else ('after','before')):
-                      sample = run(role,*args)
+          import hashlib, os, re, statistics, subprocess, traceback
+          from pathlib import Path
+          from urllib.parse import quote
+          roles = ('before','after')
+          def trace_for(path):
+              return [(int(ns)/1e9,h) for ns,h in (line.split() for line in path.read_text().splitlines())]
+          def measure(name, clip, trace, args, repeats):
+              mode = args[0]
+              timings = {r:[] for r in roles}
+              identity = None
+              for rep in range(repeats):
+                  for role in roles if rep%2==0 else roles[::-1]:
+                      out = subprocess.run([f'{role}/ptdrive',*args[:1],clip,*args[1:]],capture_output=True,text=True,timeout=240)
+                      assert out.returncode==0, (name,role,args,out.stdout,out.stderr[-900:])
+                      measured = next(s for s in out.stdout.splitlines() if s.startswith('RESULT '))
+                      fields = dict(f.split('=',1) for f in measured.split()[1:])
+                      if mode == 'play':
+                          assert int(fields['frames'])+int(fields['dropped']) == len(trace), fields
+                      elif mode == 'decode':
+                          assert int(fields['frames'])==int(fields['decoded'])==int(args[1]), fields
+                          hashes = fields['md5'].split(',')
+                          assert len(hashes)==16 and all(re.fullmatch('[a-f0-9]{32}',h) for h in hashes)
+                          if trace:
+                              assert hashes==[h for _,h in trace[:16]], (name,role,hashes)
+                          fields['cpu_ms_frame']=float(fields['cpu_ms'])/int(args[1])
+                      elif trace:
+                          target = float(args[1]) if len(args)>1 else 0
+                          i = next(i for i,(s,h) in enumerate(trace) if s >= target)
+                          for offset in range(2 if mode == 'resume' else 1):
+                              prefix = 'next_' if offset else ''
+                              s,h = trace[i+offset]
+                              assert abs(float(fields[prefix+'pts'])-s) < 1e-6 and fields[prefix+'md5']==h, (s,h,fields)
+                      signature = {k:fields.pop(k) for k in ('pts','md5','next_pts','next_md5') if k in fields}
+                      if identity is None:
+                          identity = signature
+                          print('CHECK',name,args,identity,flush=True)
+                      assert identity==signature, (name,role,args,identity,signature)
+                      sample = {k:float(v) for k,v in fields.items()}
                       timings[role].append(sample)
-                      print('SAMPLE',args,role,sample,flush=True)
+                      print('SAMPLE',name,args,role,sample,flush=True)
               for role,rows in timings.items():
-                  print('MEDIAN',args,role,{k:round(statistics.median(r[k] for r in rows),4) for k in rows[0]},flush=True)
+                  print('MEDIAN',name,args,role,{k:round(statistics.median(r[k] for r in rows),4) for k in rows[0]},flush=True)
+          for args in [('play',),('open',),('seek','1.180'),('seek','2.875'),('decode','145'),('resume','1.180')]:
+              measure('preview',os.environ['CLIP'],trace_for(Path('before/trace')),args,6)
+          # Gnattu, Jellyfin Test Videos (CC BY-SA 4.0). Download the originals, no re-encode.
+          sources = {
+              'avc-hd': ('SDR/AVC/Test Jellyfin 1080p AVC 3M.mp4','30f19d65b19f606f5352deb956843692cb6cee9a5bcfb43fce549f94e3bd29ce'),
+              'hevc-hd': ('SDR/HEVC 8bit/Test Jellyfin 1080p HEVC 8bit 3M.mp4','92f37ccb4b4f50937455a8aadf3a6578faaeb0550b65271777d9537a204cd2ab'),
+              'av1-hd': ('SDR/AV1/Test Jellyfin 1080p AV1 10bit 3M.mp4','a11793902fdc36012221b05b12ebb5b959fb75b3316bd2723f08b02a7e86f165'),
+              'avc-4k': ('SDR/AVC/Test Jellyfin 4K AVC 40M.mp4','247511299989ae9d194c09012f10740f7d074d0fd7768073f2b8f0424c2060df'),
+              'hevc-4k': ('SDR/HEVC 8bit/Test Jellyfin 4K HEVC 8bit 40M.mp4','9156b1936fef2aad06fc20ba38b29027e8459dce6c58d7183b2ea64aaebd72c9'),
+              'av1-4k': ('HDR/HDR10/AV1/Test Jellyfin 4K AV1 HDR10 40M.mp4','b103cb6d6bd86750a7c8d79d1b8f1632618ba5c53a82a49d659f81f176f8b55a')
+          }
+          failures = []
+          for name,(filename,expected) in sources.items():
+              try:
+                  url = 'https://repo.jellyfin.org/test-videos/'+quote(filename)
+                  clip = Path(name+'.mp4').resolve()
+                  subprocess.run(['curl','--fail','-sSL','--max-time','180','-o',clip,url],check=True)
+                  with clip.open('rb') as src:
+                      assert hashlib.file_digest(src,'sha256').hexdigest()==expected, url
+                  print('SOURCE',name,url,expected,flush=True)
+                  trace = None
+                  if name.endswith('-hd'):
+                      for role in roles:
+                          with Path(role,'trace').open('wb') as f:
+                              subprocess.run([f'{role}/ptdrive','verify',clip],check=True,stdout=f,timeout=300)
+                      data = Path('before/trace').read_bytes()
+                      assert data==Path('after/trace').read_bytes()
+                      trace = trace_for(Path('before/trace'))
+                      assert trace[-1][0]>29 and all(re.fullmatch('[a-f0-9]{32}',h) for _,h in trace)
+                      print('TRACE',name,len(trace),trace[0][0],trace[-1][0],hashlib.sha256(data).hexdigest(),flush=True)
+                  for args in [('decode','180' if trace else '60'),('open',),('seek','5.391')]:
+                      measure(name,clip,trace,args,4)
+                  if trace:
+                      measure(name,clip,trace,('resume','5.391'),4)
+                      measure(name,clip,trace,('play',),4)
+              except Exception:
+                  traceback.print_exc()
+                  failures.append(name)
+          assert not failures, failures
           PY
