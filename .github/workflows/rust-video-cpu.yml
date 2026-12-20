@@ -14,8 +14,8 @@ jobs:
       matrix:
         include:
           - codec: av1
-            before: e22fcd925df5477d7786cafdd829f150e8b0bea3
-            after: d05d38a22862107377cfb8629670f172bc40a8ad
+            before: d05d38a22862107377cfb8629670f172bc40a8ad
+            after: 452ceb7a4d0ba9d2d54d22002862f593a42118b7
     env:
       CODEC: ${{ matrix.codec }}
       CARGO_BUILD_JOBS: 3
@@ -76,7 +76,9 @@ jobs:
               cargo build -q --locked --release --example gop_bench
               check --lib -- ref_planes::tests
               check --test fixture_conformance -- profile_2_yuv422_10bit profile_2_yuv422_12bit cfl_tu_overhang_10bit bottom_overhang_inter film_grain_gop
-              check --lib -- symbol_decoder::tests inter_pred::tests::block_inter_prediction inter_pred::tests::whole_sample_chroma
+              check --lib -- inter_pred::tests
+              check --lib -- walker_reconstructs_ encoder::inter_predict::tests
+              check --lib -- symbol_decoder::tests
               check --lib -- dequantize_step1 coefficients_gate_open coefficients_tx
               check --test decode_inter_tiles --test decode_frame_parallel
               check --test fixture_conformance -- ext_444_10bit_inter_decodes_byte_exact self_encoded_segmented_10bit_gop_decodes_byte_exact self_encoded_10bit_film_grain_gop_decodes_byte_exact show_existing_frame_decodes_byte_exact scaled_reference_gop_decodes_byte_exact superres_inter_gop_decodes_byte_exact
@@ -148,7 +150,9 @@ jobs:
                   assert digest == expected[codec], (codec,role,threads,digest)
                   print('VERIFIED',codec,role,threads,digest,text.strip()[-320:],flush=True)
                   return (m.groups(),digest)
-              return m.groups(), used*1000/n, wall*1000/n
+              allocations = re.search(r'(\d+) allocations',text)
+              count = int(allocations[1]) if codec=='av1' else 0
+              return m.groups(), used*1000/n, wall*1000/n, count
           truth = run('before',1,True)
           for threads in (1,4):
               for role in ('before','after'):
@@ -156,12 +160,14 @@ jobs:
               times={'before':[], 'after':[]}
               for i in range(6):
                   for role in (('before','after') if i%2==0 else ('after','before')):
-                      identity, cpu_ms, wall_ms = run(role,threads)
+                      identity, cpu_ms, wall_ms, count = run(role,threads)
                       assert identity == truth[0]
-                      times[role].append((cpu_ms,wall_ms))
+                      times[role].append((cpu_ms,wall_ms,count))
               for role, rows in times.items():
-                  med=[statistics.median(col) for col in zip(*rows)]
-                  print('RESULT',codec,threads,role,'cpu_ms/frame %.4f wall_ms/frame %.4f fps %.2f'%(*med,1000/med[1]),'samples',[[round(v,3) for v in row] for row in rows],flush=True)
+                  cpu_med,wall_med,alloc_med=[statistics.median(col) for col in zip(*rows)]
+                  print('RESULT',codec,threads,role,'cpu_ms/frame %.4f wall_ms/frame %.4f fps %.2f'%(cpu_med,wall_med,1000/wall_med),'samples',[[round(v,3) for v in row] for row in rows],flush=True)
+                  if codec=='av1':
+                      print('ALLOCATIONS',codec,threads,role,alloc_med,flush=True)
           PY
       - name: Sample decode costs separately from timings
         working-directory: after
