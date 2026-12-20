@@ -1512,26 +1512,22 @@ fn run_codec_session(
                 let now = current_monotonic_ns();
                 if !playing {
                     vsync_pacer.reset();
-                    if !painted.show_held_while_paused(meta.bound_surface_id.0) {
+                    if !painted.show_held_while_paused(meta.bound_surface_id.0, is_eos) {
                         break;
                     }
                     // A replacement surface has no picture yet, and the paused
                     // clock never reaches this frame: show it now, not black until Play.
+                    // Record the try first, so after a failed render later frames
+                    // still wait for the clock and the paused picture never advances.
+                    painted.record(meta.bound_surface_id.0);
                     let held_buf = held_output.take().unwrap();
-                    match codec.release_output_buffer_at_time(held_buf.buffer, now) {
-                        Ok(()) => painted.record(meta.bound_surface_id.0),
-                        Err(e) => mailbox.set_async_error(
+                    if let Err(e) = codec.release_output_buffer_at_time(held_buf.buffer, now) {
+                        mailbox.set_async_error(
                             producer,
                             VideoError::Sink(SinkError::Fallback(format!(
                                 "release paused frame: {e:?}"
                             ))),
-                        ),
-                    }
-                    if is_eos {
-                        *accepted_in_flight = false;
-                        if mailbox.is_credit_free_and_empty() {
-                            mailbox.confirm_eos(producer);
-                        }
+                        );
                     }
                     continue;
                 }
