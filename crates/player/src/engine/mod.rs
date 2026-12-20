@@ -1522,6 +1522,17 @@ fn decoder_threads(
     threads.min(available).max(1)
 }
 
+/// A small H.264 stream runs serially at its normal cadence. Preroll has
+/// no pacing interval. Only H.264 supports this handoff with queued B pictures
+/// covered by the seek tests. Leave larger streams at their existing budget.
+fn parallel_preview_preroll(stream: &StreamInfo, packet: &Packet, seek: Seek) -> bool {
+    let p = &stream.params;
+    !cfg!(target_arch = "wasm32") && seek.origin == SeekOrigin::User && p.codec_id.as_str() == "h264"
+        && packet.pts.is_some_and(|pts| stream.time_base.seconds_of(pts) < seek.show_from)
+        && decoder_threads("h264", p.width, p.height, p.frame_rate, 2) == 1
+        && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2)
+}
+
 #[cfg(test)]
 mod decoder_threads_tests {
     use super::decoder_threads;
@@ -4231,6 +4242,8 @@ struct VideoSession {
     deadline: Instant,
     /// Highest timed picture decoded before this user seek's presentation floor.
     preroll_pts: Option<i64>,
+    /// A small H.264 stream can use a second worker to reach the seek target.
+    parallel_preroll: bool,
     /// When set, an outage/recovery episode is pending and retains this allowance.
     recovery_deadline: Option<Instant>,
     control: Arc<PipelineVideoControl>,
@@ -4331,6 +4344,7 @@ impl VideoSession {
             first_picture_reported: false,
             deadline,
             preroll_pts: None,
+            parallel_preroll: false,
             recovery_deadline: None,
             control,
             sw_decoder: None,
@@ -4481,6 +4495,7 @@ impl VideoSession {
         self.seek_generation = new_seek;
         self.deadline = new_deadline;
         self.preroll_pts = None;
+        self.parallel_preroll = false;
         if is_recovery {
             self.recovery_deadline = Some(new_deadline);
         } else {
@@ -5062,7 +5077,15 @@ impl VideoSession {
             return Ok(true);
         }
         let Some(decoder) = self.sw_decoder.as_mut() else { return Ok(false) };
-        let recv = std::panic::catch_unwind(AssertUnwindSafe(|| decoder.receive_decoded()));
+        let recv = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            // H.264 joins its workers and keeps queued pictures on a budget
+            // change. Wait until the landing has left the presentation path.
+            if self.parallel_preroll && self.shown_seek == self.seek_generation {
+                decoder.set_execution_context(&oxideav_core::ExecutionContext::with_threads(1));
+                self.parallel_preroll = false;
+            }
+            decoder.receive_decoded()
+        }));
         match recv {
             Ok(Ok(DecodedFrame::Owned(Frame::StreamParams(params)))) => {
                 let mut changed = self.output_watch.observe(decoder.as_ref(), &mut self.decoded_params);
@@ -6092,18 +6115,19 @@ fn step_video_phase(
                     }
                 }
             } else if session.sw_decoder.is_some() {
-                if realtime && session.need_keyframe && session.scrub.preview.is_none()
-                    && session.shown_seek != session.seek_generation
-                {
+                if session.need_keyframe && session.shown_seek != session.seek_generation {
                     let seek = *shared.active_seek.lock();
                     if let Some(seek) = seek.filter(|s| s.generation == session.seek_generation) {
-                        if let Some(frame) = session.scrub.begin(stream, &packet, seek) {
+                        if realtime && session.scrub.preview.is_none()
+                            && let Some(frame) = session.scrub.begin(stream, &packet, seek)
+                        {
                             // Use the ordinary presentation path, including backpressure,
                             // producer cancellation and the sink's PictureReady callback.
                             session.retained_frame = Some(frame);
                             session.retained_packet = Some(QueuedPacket { packet, metadata });
                             return PhaseStep::Continue(VideoPhase::Feeding(feeding));
                         }
+                        session.parallel_preroll = parallel_preview_preroll(stream, &packet, seek);
                     }
                 }
                 if skips_before_target(shared, stream, &packet, session.shown_seek, &mut session.non_reference) {
@@ -6123,7 +6147,12 @@ fn step_video_phase(
                     std::panic::catch_unwind(AssertUnwindSafe(|| decoder.send_packet(&bl_pkt)))
                 } else {
                     let decoder = session.sw_decoder.as_mut().unwrap();
-                    std::panic::catch_unwind(AssertUnwindSafe(|| decoder.send_packet(&packet)))
+                    std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        if session.need_keyframe && session.parallel_preroll {
+                            decoder.set_execution_context(&oxideav_core::ExecutionContext::with_threads(2));
+                        }
+                        decoder.send_packet(&packet)
+                    }))
                 };
                 if cache_after_send {
                     session.gop_cache.record(Cow::Owned(QueuedPacket { packet, metadata }), stream.time_base);

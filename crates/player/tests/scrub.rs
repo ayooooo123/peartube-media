@@ -15,6 +15,9 @@ struct Counted(Box<dyn Decoder>, bool);
 
 impl Decoder for Counted {
     fn codec_id(&self) -> &CodecId { self.0.codec_id() }
+    fn set_execution_context(&mut self, ctx: &oxideav_core::ExecutionContext) {
+        self.0.set_execution_context(ctx);
+    }
     fn send_packet(&mut self, packet: &Packet) -> oxideav_core::Result<()> {
         SENT.fetch_add(1, Ordering::SeqCst);
         self.0.send_packet(packet)
@@ -100,11 +103,19 @@ fn scrub<const PAD: bool>(name: &str, bframes: u32) {
         (index, expected)
     };
     let (player, backend) = open();
+    let resume = |(start, expected): (usize, usize)| {
+        player.play();
+        wait(&player, || player.state().ended);
+        let video = &backend.capture().video[0];
+        assert_eq!(&video.pts[start..], &reference.pts[expected..]);
+        assert_eq!(&video.frame_md5[start..], &reference.frame_md5[expected..]);
+    };
     seek(&player, &backend, 1650, false);
     if bframes != 0 {
         seek(&player, &backend, 900, true); // reference P
         // B pictures 4 and 5 were skipped: don't substitute P picture 6.
-        seek(&player, &backend, 410, false);
+        // Returning from parallel preroll must preserve queued B pictures.
+        resume(seek(&player, &backend, 410, false));
         return;
     }
     if PAD {
@@ -122,10 +133,5 @@ fn scrub<const PAD: bool>(name: &str, bframes: u32) {
     drop(other);
     seek(&player, &backend, 600, true);
     seek(&player, &backend, 2850, false); // different GOP, no stale preview
-    let (start, expected) = seek(&player, &backend, 2450, true);
-    player.play();
-    wait(&player, || player.state().ended);
-    let video = &backend.capture().video[0];
-    assert_eq!(&video.pts[start..], &reference.pts[expected..]);
-    assert_eq!(&video.frame_md5[start..], &reference.frame_md5[expected..]);
+    resume(seek(&player, &backend, 2450, true));
 }
