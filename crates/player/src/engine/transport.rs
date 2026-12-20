@@ -93,6 +93,8 @@ pub(super) struct Transport {
     video_catchup_until: Option<Instant>,
     /// The pipelines exist; until then the source is being probed/opened.
     started: bool,
+    /// Between retiring one audio consumer and publishing its replacement.
+    switching_audio: bool,
     /// Playback ended or failed: the clock stops for good.
     done: bool,
     /// The clock runs (not paused, not buffering, not done): the free clock
@@ -124,6 +126,7 @@ impl Transport {
             video_late_since: None,
             video_catchup_until: None,
             started: false,
+            switching_audio: false,
             done: false,
             running: false,
             seek_gen: 0,
@@ -206,10 +209,35 @@ impl Drop for Live {
                 p.requires_picture = false;
             }
         });
+        // The last audio sample need not change the clock's run state.
+        if pipe == Pipe::Audio {
+            self.shared.transport_cv.notify_all();
+        }
     }
 }
 
 impl SharedState {
+    /// A failed final GOP has no more video to present. Release any
+    /// decoder hold, but keep the consumer for a seek during the audio tail.
+    pub(super) fn wait_after_video_fallback(&self, generation: u64, retired: &AtomicBool) -> bool {
+        self.pipe_primed(Pipe::Video, generation);
+        self.video_caught_up(generation);
+        let mut t = self.transport.lock();
+        while !self.superseded(generation, retired)
+            && (t.switching_audio || t.pipe(Pipe::Audio).live != 0)
+        {
+            self.transport_cv.wait(&mut t);
+        }
+        self.seek_changed(generation)
+    }
+
+    pub(super) fn switching_audio(&self, switching: bool) {
+        self.transport.lock().switching_audio = switching;
+        if !switching {
+            self.transport_cv.notify_all();
+        }
+    }
+
     /// The clock runs: neither paused, buffering nor done.
     pub(super) fn running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
