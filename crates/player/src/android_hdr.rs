@@ -264,8 +264,8 @@ pub struct SwPlan {
     pub hdr_output: bool,
 }
 
-/// RGBA is the last route. A surface that refuses it this many frames in a
-/// row cannot show video ([`SwSurfaceState::is_rejected`]).
+/// RGBA is the last route. A surface that refuses it this many frames of one
+/// size in a row cannot show video ([`SwSurfaceState::is_rejected`]).
 const RGBA_REFUSALS_IN_A_ROW: u8 = 3;
 
 /// The buffer formats one surface rejected. A rejection holds until the
@@ -274,8 +274,9 @@ const RGBA_REFUSALS_IN_A_ROW: u8 = 3;
 pub struct SwSurfaceState {
     p010_rejected: bool,
     yv12_rejected: bool,
-    /// RGBA configures that the surface refused in a row.
+    /// RGBA frames of `rgba_refused_size` that the surface refused in a row.
     rgba_refusals: u8,
+    rgba_refused_size: (u32, u32),
 }
 
 impl SwSurfaceState {
@@ -299,8 +300,19 @@ impl SwSurfaceState {
         match surface {
             SwSurface::P010 => self.p010_rejected = true,
             SwSurface::Yv12 => self.yv12_rejected = true,
-            SwSurface::Rgba => self.rgba_refusals = self.rgba_refusals.saturating_add(1),
+            SwSurface::Rgba => {}
         }
+    }
+
+    /// Counts a refused RGBA frame of `size`. A refusal at a new size starts
+    /// the count again: a format change can give the frames a new size on
+    /// the same surface.
+    fn refuse_rgba(&mut self, size: (u32, u32)) {
+        if self.rgba_refused_size != size {
+            self.rgba_refused_size = size;
+            self.rgba_refusals = 0;
+        }
+        self.rgba_refusals = self.rgba_refusals.saturating_add(1);
     }
 
     /// A buffer locked for YV12 refused the YV12 write. The surface stops
@@ -319,8 +331,8 @@ impl SwSurfaceState {
     /// one. Returns false when the window refuses either call. Then `applied`
     /// is cleared, so the next frame sets both again, and P010 or YV12 is
     /// rejected for this surface. RGBA is rejected after three refusals in a
-    /// row. After false, the caller must not present the frame or change the
-    /// HDR mode for it.
+    /// row at one size. After false, the caller must not present the frame or
+    /// change the HDR mode for it.
     pub fn configure(
         &mut self,
         window: &impl SwWindow,
@@ -337,7 +349,24 @@ impl SwSurfaceState {
             self.rgba_refusals = 0;
         } else {
             *applied = None;
+            if surface == SwSurface::Rgba {
+                self.refuse_rgba((w, h));
+            }
             self.reject(surface);
+        }
+        ok
+    }
+
+    /// Sets the sRGB `data_space` for an RGBA buffer that a YV12 lock gave
+    /// ([`Self::yv12_write_refused`]). That buffer already has the frame's
+    /// `size`, so the geometry stays. A refusal counts like one in
+    /// [`Self::configure`], and an accepted data space starts the count again.
+    pub fn configure_held_rgba(&mut self, window: &impl SwWindow, size: (u32, u32), data_space: i32) -> bool {
+        let ok = window.set_data_space(data_space);
+        if ok {
+            self.rgba_refusals = 0;
+        } else {
+            self.refuse_rgba(size);
         }
         ok
     }

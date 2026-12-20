@@ -2748,7 +2748,7 @@ fn run_video_owner(
                                         let configured = if rgba_held.is_some() {
                                             // The held buffer already has this size; the next frame
                                             // sets the RGBA geometry.
-                                            crate::android_hdr::SwWindow::set_data_space(window, srgb_ds_id)
+                                            sw_surfaces.configure_held_rgba(window, (w, h), srgb_ds_id)
                                         } else {
                                             sw_surfaces.configure(
                                                 window,
