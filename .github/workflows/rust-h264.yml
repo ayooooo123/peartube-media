@@ -17,13 +17,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ayooooo123/oxideav-h264
-          ref: f69f6857c71f2982a1b1b0ac36b66e5dccb316dc
+          ref: aa185b0b2965da52ee0548258f62199a3a429810
           path: before
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: ayooooo123/oxideav-h264
-          ref: 1371fd1845fc9d9a71fe465543f66017afe35ab2
+          ref: 85de681e3e64a9a1c48b77be2d9efff4a595cca5
           path: after
           persist-credentials: false
       - name: Match the core and encoder, test random access and motion prediction
@@ -46,9 +46,9 @@ jobs:
             cargo test -q --locked --release "$@" | tee "$RUNNER_TEMP/test-output"
             grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/test-output"
           }
-          check --lib -- recovery::tests random_access_ separate_planes_inherit failed_or_incomplete_entry a_complementary_pair bottom_crop_preserves luma_and_chroma_match_reference_interpolators b_pyramid_emits p_skip_with_empty p_8x8_with_b_direct b_skip_with_two inter_mb_records_mv
-          check --test integration_random_access --test output_format
-          check --test integration_threads -- budget_change_and_reset_mid_stream x264_p_b_stream_is_thread_invariant mbaff_stream_is_thread_invariant corrupted_streams_are_thread_invariant
+          check --lib -- h264_decoder::tests recovery::tests ref_list::tests ref_store::tests mc::tests reconstruct::tests
+          check --test integration_random_access --test output_format --test fuzz_oracle_regressions
+          check --test integration_threads -- budget_change_and_reset_mid_stream x264_p_b_stream_is_thread_invariant mbaff_stream_is_thread_invariant corrupted_streams_are_thread_invariant fuzz_regressions_are_thread_invariant
           check --test integration_b_partitions --test integration_b_partitions_cabac --test integration_b_8x8_mixed -- self_roundtrip mixed_path_exercised
           cargo build --quiet --locked --release --example decode_bench --example encode_bench
           cd ../before
@@ -57,6 +57,7 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum {before,after}/target/release/examples/decode_bench
+          if cmp -s {before,after}/target/release/examples/decode_bench; then exit 1; fi
           python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import hashlib, os, re, resource, statistics, subprocess, time
           from pathlib import Path
@@ -103,3 +104,12 @@ jobs:
                       med = [statistics.median(column) for column in zip(*values)]
                       print('RESULT',w,h,workers,role,'cpu_ms/frame %.4f wall_ms/frame %.4f fps %.2f'%(*med,1000/med[1]),'samples',[[round(v,3) for v in row] for row in values],flush=True)
           PY
+      - name: Sample CPU time separately from the paired measurements
+        working-directory: after
+        run: |
+          set -euo pipefail
+          cargo rustc --quiet --locked --release --example decode_bench -- -C link-arg=-pg -C link-arg=-no-pie
+          exe=./target/release/examples/decode_bench
+          "$exe" ../video.h264 1
+          gprof -bp --demangle "$exe" gmon.out > "$RUNNER_TEMP/profile"
+          sed -n '1,42p' "$RUNNER_TEMP/profile"
