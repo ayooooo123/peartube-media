@@ -1486,6 +1486,86 @@ mod tests {
     }
 
     #[test]
+    fn overdue_audio_without_a_flush_notification_restarts_at_media_time() {
+        let sync = unsafe { AVSampleBufferRenderSynchronizer::new() };
+        let renderer = unsafe { AVSampleBufferAudioRenderer::new() };
+        let proto: Retained<ProtocolObject<dyn objc2_av_foundation::AVQueuedSampleBufferRendering>> =
+            ProtocolObject::from_retained(renderer.clone());
+        let timebase = unsafe {
+            renderer.setMuted(true);
+            sync.setDelaysRateChangeUntilHasSufficientMediaData(false);
+            sync.addRenderer(&proto);
+            let tb: Retained<objc2_core_media::CMTimebase> = objc2::msg_send![&*sync, timebase];
+            CFRetained::from_raw(NonNull::new_unchecked(Retained::into_raw(tb)))
+        };
+        let clock = Arc::new(AppleClock::from_timebase(timebase));
+        let mut sink = AppleAudioSink::new(sync.clone(), renderer, clock, Arc::new(Mutex::new(None)));
+        sink.open(48_000, ChannelLayout::Stereo).unwrap();
+
+        // Hold the real synchronizer at a precise media time between writes.
+        // No sleeps or device changes; the sink still has playback intent.
+        let set_time = |ms| unsafe {
+            let at = CMTime { value: ms, timescale: 1000, flags: CMTimeFlags::Valid, epoch: 0 };
+            let _: () = objc2::msg_send![&*sync, setRate: 0.0f32, time: at];
+        };
+        let pcm = [0.0f32; 4800 * 2];
+        let ms = Duration::from_millis;
+        assert_eq!(sink.write(&pcm, ms(505_219)).unwrap(), 4800);
+        sink.playing = true;
+        set_time(505_422);
+        assert_eq!(sink.write(&pcm, ms(505_319)).unwrap(), 4800);
+        assert!(sink.take_recovery_position().is_none());
+
+        // The next 100 ms of sound spans five engine writes. The first
+        // four are held; do not submit the obsolete batch on the fifth.
+        let chunk = &pcm[..960 * 2];
+        for i in 0..4 {
+            assert_eq!(sink.write(chunk, ms(505_419 + 20 * i)).unwrap(), 960);
+        }
+        set_time(505_800);
+        assert!(!sink.recovery_pending());
+        assert_eq!(sink.write(chunk, ms(505_499)).unwrap(), 960);
+        assert_eq!(sink.pending_frames, 0);
+        assert_eq!(sink.clock_anchor.emitted_frames, 0, "submitted stale audio");
+        // Now within the initial tolerance, but still behind the playhead.
+        assert_eq!(sink.write(&pcm, ms(505_619)).unwrap(), 4800);
+        assert_eq!(sink.clock_anchor.emitted_frames, 0);
+        assert!(sink.take_recovery_position().is_none(), "must not seek the source");
+        assert_eq!(sink.write(&pcm, ms(505_819)).unwrap(), 4800);
+        assert_eq!(sink.clock_anchor.anchor_ticks, Some(505_819 * 48));
+        assert_eq!(sink.clock_anchor.emitted_frames, 4800);
+        assert_eq!(sink.clock.now(), Some(ms(505_800)), "must not rewind video");
+
+        // Both sides of a discontinuity can be old, even if the second
+        // write already fills a buffer on its own.
+        assert_eq!(sink.write(chunk, ms(505_919)).unwrap(), 960);
+        set_time(507_000);
+        assert_eq!(sink.write(&pcm, ms(506_319)).unwrap(), 4800);
+        assert_eq!(sink.clock_anchor.emitted_frames, 0);
+        assert_eq!(sink.pending_frames, 0);
+        assert_eq!(sink.write(chunk, ms(506_419)).unwrap(), 960);
+        assert_eq!(sink.write(&pcm, ms(507_019)).unwrap(), 4800);
+        assert_eq!(sink.clock_anchor.anchor_ticks, Some(507_019 * 48));
+        assert_eq!(sink.clock_anchor.emitted_frames, 4800);
+
+        // While coalescing five 20 ms writes, the playhead advances 80 ms.
+        // Keep the 30 ms still ahead of it, not a re-timed 100 ms batch.
+        set_time(510_000);
+        assert_eq!(sink.write(&pcm, ms(507_119)).unwrap(), 4800);
+        assert_eq!(sink.write(chunk, ms(507_219)).unwrap(), 960);
+        sink.open(48_000, ChannelLayout::Stereo).unwrap();
+        assert_eq!(sink.clock_anchor.emitted_frames, 0);
+        for i in 0..5 {
+            set_time(510_000 + i * 20);
+            assert_eq!(sink.write(chunk, ms(510_010 + i as u64 * 20)).unwrap(), 960);
+        }
+        assert_eq!(sink.clock_anchor.anchor_ticks, Some(510_080 * 48));
+        assert_eq!(sink.clock_anchor.emitted_frames, 1440);
+        assert_eq!(sink.clock.now(), Some(ms(510_080)));
+        assert!(sink.take_recovery_position().is_none());
+    }
+
+    #[test]
     fn auto_flush_notification_recovers_flush_time_and_caps_ahead_queue() {
         use objc2_av_foundation::NSValueAVFoundationExtensions;
         use objc2_foundation::{NSDictionary, NSValue};

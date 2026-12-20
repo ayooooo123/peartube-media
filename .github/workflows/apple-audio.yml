@@ -1,0 +1,31 @@
+name: Apple audio
+
+on:
+  pull_request:
+    paths:
+      - crates/player/src/apple/audio.rs
+      - crates/player/src/apple/clock.rs
+      - .github/workflows/apple-audio.yml
+
+permissions:
+  contents: read
+
+jobs:
+  audio-recovery:
+    name: Apple audio recovery
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check late buffers, flush notifications and sample timing
+        run: >-
+          cargo test --locked -p player --lib -- --exact --test-threads=1
+          apple::audio::tests::overdue_audio_without_a_flush_notification_restarts_at_media_time
+          apple::audio::tests::auto_flush_notification_recovers_flush_time_and_caps_ahead_queue
+          apple::audio::tests::choose_recovery_time_prefers_recent_flush_time_and_clamps_stale
+          apple::audio::tests::sample_clock_anchor_erases_mkv_millisecond_jitter_and_honors_seeks
