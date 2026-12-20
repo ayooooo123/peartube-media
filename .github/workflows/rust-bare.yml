@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ayooooo123/bare-player
-          ref: 2944bcfb47ec3d55eea5cb14676e4ad530186a39
+          ref: 5992e161ca10c373b5d94fe3176cfce8d307be8c
           path: after
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -188,6 +188,8 @@ jobs:
               const resume = performance.now()-t
               if (verify) {
                 assert.deepEqual(sig(resumed), truth[158])
+                await land(158)
+                await land(158)
                 for(let i=159;i<truth.length;i++) assert.deepEqual(sig(await player.nextSegment()),truth[i])
                 if (input === preview) assert.ok(!(await player.nextSegment()))
                 else {
@@ -198,11 +200,14 @@ jobs:
                 }
               }
               const hits=[]
+              const reseek = verify ? null : await land(158)
               if (!verify) {
-                await land(158)
                 for(let i=0;i<16;i++) hits.push(await land(158))
+                if (role === 'after') {
+                  assert.ok(reseek < seek/10 && Math.max(...hits) < seek/10, JSON.stringify({seek,reseek,hits}))
+                }
               }
-              metrics={first,wall,cpu:(use.user+use.system)/1000,step_p95:elapsed.sort((a,b)=>a-b)[Math.ceil(elapsed.length*0.95)-1],seek,seek_cpu:(seekCpu.user+seekCpu.system)/1000,repeat,back,resume,repeat_series:verify?null:median(hits)}
+              metrics={first,wall,cpu:(use.user+use.system)/1000,step_p95:elapsed.sort((a,b)=>a-b)[Math.ceil(elapsed.length*0.95)-1],seek,seek_cpu:(seekCpu.user+seekCpu.system)/1000,repeat,back,resume,reseek,repeat_series:verify?null:median(hits)}
             } finally { await player.destroy() }
             if(verify) assert.deepEqual(sig(held), truth[0])
             return metrics
