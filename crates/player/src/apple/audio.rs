@@ -1485,6 +1485,21 @@ mod tests {
         );
     }
 
+    // Check the timebase the sink actually reads, not just the request to
+    // move it. Keep playback intent while the renderer holds still.
+    fn hold_renderer_at(sync: &AVSampleBufferRenderSynchronizer, clock: &AppleClock, ms: i64) {
+        let at = CMTime { value: ms, timescale: 1000, flags: CMTimeFlags::Valid, epoch: 0 };
+        unsafe {
+            let _: () = objc2::msg_send![sync, setRate: 0.0f32, time: at];
+        }
+        let expected = Some(Duration::from_millis(ms as u64));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while clock.now() != expected && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(clock.now(), expected, "synchronizer did not reach the requested media time");
+    }
+
     #[test]
     fn overdue_audio_without_a_flush_notification_restarts_at_media_time() {
         let sync = unsafe { AVSampleBufferRenderSynchronizer::new() };
@@ -1499,18 +1514,14 @@ mod tests {
             CFRetained::from_raw(NonNull::new_unchecked(Retained::into_raw(tb)))
         };
         let clock = Arc::new(AppleClock::from_timebase(timebase));
-        let mut sink = AppleAudioSink::new(sync.clone(), renderer, clock, Arc::new(Mutex::new(None)));
+        let mut sink = AppleAudioSink::new(sync.clone(), renderer, clock.clone(), Arc::new(Mutex::new(None)));
         sink.open(48_000, ChannelLayout::Stereo).unwrap();
 
-        // Hold the real synchronizer at a precise media time between writes.
-        // No sleeps or device changes; the sink still has playback intent.
-        let set_time = |ms| unsafe {
-            let at = CMTime { value: ms, timescale: 1000, flags: CMTimeFlags::Valid, epoch: 0 };
-            let _: () = objc2::msg_send![&*sync, setRate: 0.0f32, time: at];
-        };
+        let set_time = |ms| hold_renderer_at(&sync, &clock, ms);
         let pcm = [0.0f32; 4800 * 2];
         let ms = Duration::from_millis;
         assert_eq!(sink.write(&pcm, ms(505_219)).unwrap(), 4800);
+        assert!(sink.anchored);
         sink.playing = true;
         set_time(505_422);
         assert_eq!(sink.write(&pcm, ms(505_319)).unwrap(), 4800);
@@ -1524,6 +1535,7 @@ mod tests {
         }
         set_time(505_800);
         assert!(!sink.recovery_pending());
+        assert_eq!(sink.pending_frames, 3840);
         assert_eq!(sink.write(chunk, ms(505_499)).unwrap(), 960);
         assert_eq!(sink.pending_frames, 0);
         assert_eq!(sink.clock_anchor.emitted_frames, 0, "submitted stale audio");
@@ -1583,20 +1595,21 @@ mod tests {
         };
         let clock = Arc::new(AppleClock::from_timebase(tb_cf));
         let slot: super::super::PlaybackSlot = Arc::new(Mutex::new(None));
-        let mut sink = AppleAudioSink::new(sync, renderer.clone(), clock.clone(), slot);
+        let mut sink = AppleAudioSink::new(sync.clone(), renderer.clone(), clock.clone(), slot);
 
         sink.open(48_000, ChannelLayout::Stereo).unwrap();
         sink.play();
         #[cfg(target_os = "macos")]
         assert!(sink.activity.is_some(), "macOS audio playback must hold an App Nap activity token");
 
-        // Feed 100 ms stereo chunks from 0.0 s forward: ahead-cap (MAX_AHEAD_SECS = 1.0 s)
-        // must stop accepting buffers well before 2.5 s instead of letting CoreMedia queue
-        // many seconds ahead of the playhead.
+        // The first write starts playback. Stop the timebase at zero so
+        // renderer startup time cannot count as extra queue capacity.
         let chunk_frames = 4_800usize; // 100 ms @ 48 kHz
         let pcm = vec![0.0f32; chunk_frames * 2];
-        let mut accepted_chunks = 0usize;
-        for i in 0..25 {
+        assert_eq!(sink.write(&pcm, Duration::ZERO).unwrap(), chunk_frames);
+        hold_renderer_at(&sync, &clock, 0);
+        let mut accepted_chunks = 1usize;
+        for i in 1..25 {
             let pts = Duration::from_millis((i * 100) as u64);
             let n = sink.write(&pcm, pts).expect("write pcm");
             if n == 0 {
@@ -1605,10 +1618,8 @@ mod tests {
             accepted_chunks += 1;
         }
         assert!(sink.anchored, "first chunk should anchor the synchronizer");
-        assert!(
-            accepted_chunks >= 8 && accepted_chunks <= 14,
-            "expected ahead-cap around ~1.0 s (10-12 chunks), accepted {accepted_chunks}"
-        );
+        assert_eq!(clock.now(), Some(Duration::ZERO));
+        assert_eq!(accepted_chunks, 11, "accept starts through 1.0 s, not 1.1 s");
 
         // Simulate CoreMedia posting an automatic flush notification at t = 0.300 s.
         let flush_cm = CMTime {
@@ -1652,6 +1663,12 @@ mod tests {
         // Re-enqueueing from recovered_at re-anchors the synchronizer cleanly.
         assert_eq!(sink.write(&pcm, recovered_at).expect("re-feed after flush"), chunk_frames);
         assert!(sink.anchored);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        // Check the very first nonzero time. Waiting for 300 ms itself
+        // would let a clock restarted at zero pass by simply playing.
+        while clock.now().is_none_or(|t| t.is_zero()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let after = clock.now().expect("reanchored clock");
         assert!(
             (after.as_secs_f64() - 0.3).abs() < 0.15,
