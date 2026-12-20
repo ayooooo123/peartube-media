@@ -2765,6 +2765,16 @@ fn run_video_owner(
                                             if let Some(guard) = rgba_held.take() {
                                                 post_black_rgba(guard);
                                             }
+                                            // RGBA is the last route: a surface that keeps refusing it shows
+                                            // no video, so playback stops with an error.
+                                            if sw_surfaces.is_rejected(SwSurface::Rgba) {
+                                                mailbox.set_async_error(
+                                                    producer,
+                                                    VideoError::Sink(SinkError::Fatal(
+                                                        "geometry: the surface refused RGBA buffers".into(),
+                                                    )),
+                                                );
+                                            }
                                             mailbox.release_input_credit();
                                         } else {
                                             match rgba_held.take().map_or_else(|| window.lock(None), Ok) {

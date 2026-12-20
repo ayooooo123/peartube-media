@@ -264,12 +264,18 @@ pub struct SwPlan {
     pub hdr_output: bool,
 }
 
+/// RGBA is the last route. A surface that refuses it this many frames in a
+/// row cannot show video ([`SwSurfaceState::is_rejected`]).
+const RGBA_REFUSALS_IN_A_ROW: u8 = 3;
+
 /// The buffer formats one surface rejected. A rejection holds until the
 /// surface or its geometry is replaced ([`SwSurfaceState::default`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SwSurfaceState {
     p010_rejected: bool,
     yv12_rejected: bool,
+    /// RGBA configures that the surface refused in a row.
+    rgba_refusals: u8,
 }
 
 impl SwSurfaceState {
@@ -293,7 +299,7 @@ impl SwSurfaceState {
         match surface {
             SwSurface::P010 => self.p010_rejected = true,
             SwSurface::Yv12 => self.yv12_rejected = true,
-            SwSurface::Rgba => {}
+            SwSurface::Rgba => self.rgba_refusals = self.rgba_refusals.saturating_add(1),
         }
     }
 
@@ -312,8 +318,9 @@ impl SwSurfaceState {
     /// space is set for every frame, so a buffer never goes out under an older
     /// one. Returns false when the window refuses either call. Then `applied`
     /// is cleared, so the next frame sets both again, and P010 or YV12 is
-    /// rejected for this surface. After false, the caller must not present
-    /// the frame or change the HDR mode for it.
+    /// rejected for this surface. RGBA is rejected after three refusals in a
+    /// row. After false, the caller must not present the frame or change the
+    /// HDR mode for it.
     pub fn configure(
         &mut self,
         window: &impl SwWindow,
@@ -327,6 +334,7 @@ impl SwSurfaceState {
         let ok = (*applied == key || window.set_geometry(w, h, format)) && window.set_data_space(data_space);
         if ok {
             *applied = key;
+            self.rgba_refusals = 0;
         } else {
             *applied = None;
             self.reject(surface);
@@ -334,11 +342,13 @@ impl SwSurfaceState {
         ok
     }
 
+    /// True when the surface rejected `surface`. A rejected RGBA leaves no
+    /// route, so the caller reports a fatal error.
     pub fn is_rejected(&self, surface: SwSurface) -> bool {
         match surface {
             SwSurface::P010 => self.p010_rejected,
             SwSurface::Yv12 => self.yv12_rejected,
-            SwSurface::Rgba => false,
+            SwSurface::Rgba => self.rgba_refusals >= RGBA_REFUSALS_IN_A_ROW,
         }
     }
 }
