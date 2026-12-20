@@ -24,7 +24,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: 6190e55534ed06b2784af3367a40afed79f0b348
+          ref: f259e32a85e7e4e41bac9928cd35173732c0ae06
           path: after
           persist-credentials: false
       - name: Build both software players with identical instrumentation
@@ -37,7 +37,7 @@ jobs:
             export CARGO_TARGET_DIR="$RUNNER_TEMP/target-$role"
             pushd "$role"
             git rev-parse HEAD
-            pin=d05d38a2
+            pin=b241b2b0
             if [ "$role" = before ]; then pin=e22fcd92; fi
             cargo tree --locked -p deckard-bench -e normal,build --prefix none > "$RUNNER_TEMP/deps"
             grep -E "^oxideav-av1 .*#$pin" "$RUNNER_TEMP/deps"
@@ -82,7 +82,7 @@ jobs:
               identity = None
               for rep in range(repeats):
                   for role in roles if rep%2==0 else roles[::-1]:
-                      out = subprocess.run(['/usr/bin/time','-f','%M','-o','rss',f'{role}/ptdrive',*args[:1],clip,*args[1:]],capture_output=True,text=True,timeout=240)
+                      out = subprocess.run(['/usr/bin/time','-f','%M %U %S','-o','usage',f'{role}/ptdrive',*args[:1],clip,*args[1:]],capture_output=True,text=True,timeout=240)
                       assert out.returncode==0, (name,role,args,out.stdout,out.stderr[-900:])
                       measured = next(s for s in out.stdout.splitlines() if s.startswith('RESULT '))
                       fields = dict(f.split('=',1) for f in measured.split()[1:])
@@ -108,7 +108,10 @@ jobs:
                           print('CHECK',name,args,identity,flush=True)
                       assert identity==signature, (name,role,args,identity,signature)
                       sample = {k:float(v) for k,v in fields.items()}
-                      sample['peak_mib'] = int(Path('rss').read_text()) / 1024
+                      rss, user, system = Path('usage').read_text().split()
+                      sample['peak_mib'] = int(rss) / 1024
+                      if mode in ('seek', 'resume'):
+                          sample['process_cpu_s'] = float(user) + float(system)
                       timings[role].append(sample)
                       print('SAMPLE',name,args,role,sample,flush=True)
               for role,rows in timings.items():
@@ -147,7 +150,8 @@ jobs:
                   assert trace[-1][0]>29 and all(re.fullmatch('[a-f0-9]{32}',h) for _,h in trace)
                   print('TRACE',name,len(trace),trace[0][0],trace[-1][0],hashlib.sha256(data).hexdigest(),flush=True)
                   hd = name.endswith('-hd')
-                  for args in [('decode','180' if hd else '60'),('open',),('seek','5.391'),('resume','5.391')]:
+                  for args in [('decode','180' if hd else '60'),('open',),('seek','5.391'),('resume','5.391'),
+                               ('seek','2.631'),('seek','4.891'),('resume','4.891')]:
                       measure(name,clip,trace,args,4)
                   if hd:
                       measure(name,clip,trace,('play',),4)
@@ -159,12 +163,16 @@ jobs:
       - name: Sample CPU on a separate untimed pass
         run: |
           set -euo pipefail
-          gprofng --version
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target-after"
+          (cd after && cargo rustc --quiet --release --locked --bin ptdrive -p deckard-bench -- -C link-arg=-pg -C link-arg=-no-pie)
+          exe="$CARGO_TARGET_DIR/release/ptdrive"
           for stream in $STREAMS; do
             if [ "$stream" = preview ]; then continue; fi
             n=180
             if [[ "$stream" == *-4k ]]; then n=60; fi
-            gprofng collect app -p 3 -o "$stream.er" ./after/ptdrive decode "$PWD/$stream.mp4" "$n"
             echo "PROFILE $stream"
-            gprofng display text -limit 45 -functions "$stream.er" | c++filt
+            "$exe" decode "$PWD/$stream.mp4" "$n"
+            gprof -bp --demangle "$exe" gmon.out > "$RUNNER_TEMP/profile"
+            grep -q 'oxideav_av1' "$RUNNER_TEMP/profile"
+            sed -n '1,42p' "$RUNNER_TEMP/profile"
           done
