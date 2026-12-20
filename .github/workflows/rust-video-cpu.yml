@@ -15,7 +15,7 @@ jobs:
         include:
           - codec: av1
             before: d05d38a22862107377cfb8629670f172bc40a8ad
-            after: 452ceb7a4d0ba9d2d54d22002862f593a42118b7
+            after: b241b2b0a3a4e127290d7eada6642f8c71ef96b2
     env:
       CODEC: ${{ matrix.codec }}
       CARGO_BUILD_JOBS: 3
@@ -81,8 +81,14 @@ jobs:
               check --lib -- symbol_decoder::tests
               check --lib -- dequantize_step1 coefficients_gate_open coefficients_tx
               check --test decode_inter_tiles --test decode_frame_parallel
+              check --test frame_threads -- discarded_preroll discarding_a_whole_key_packet
+              check --test frame_threads -- changing_budgets reset_discards_inflight malformed_input show_existing_key
+              check --test registry_decoder --test registry_gop_encoder --test feature_matrix --test decoded_format
+              check --test decode_alloc_budget
+              check --test output_params -- own_encoder_layouts mid_stream_changes layout_only_sequence_changes
+              check --test film_grain_opt_out -- a_stream_without_grain the_registry_option the_opt_out_survives
               check --test fixture_conformance -- ext_444_10bit_inter_decodes_byte_exact self_encoded_segmented_10bit_gop_decodes_byte_exact self_encoded_10bit_film_grain_gop_decodes_byte_exact show_existing_frame_decodes_byte_exact scaled_reference_gop_decodes_byte_exact superres_inter_gop_decodes_byte_exact
-              check --test stream_params -- every_size_change_is_announced_once_for_every_worker_budget
+              check --test stream_params
               ;;
           esac
       - name: Prepare inter prediction streams and independent reference data
