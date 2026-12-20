@@ -7,6 +7,7 @@ use super::backend::{BackendShared, BackendView};
 use super::surface::{SurfaceBinding, SurfaceBindingLease, SurfaceId};
 use super::vsync::{VsyncPacer, release_lead_ns};
 use crate::android_hdr::{SwColor, SwFrameShape, SwStandard, SwSurface, SwSurfaceState, HdrTransfer};
+use crate::android_paused_frame::PaintedSurface;
 use crate::annexb::convert_packet_to_annex_b;
 use crate::backend::{
     Clock, FrameDecision, FrameRateMode, PictureReady, PreparedFrameId, ProducerId, SinkError, VideoControl,
@@ -1252,6 +1253,7 @@ fn run_codec_session(
     clock: &Arc<dyn Clock>,
     eos_input_queued: &mut Option<(ProducerId, u64)>,
     accepted_in_flight: &mut bool,
+    painted: &mut PaintedSurface,
 ) -> SessionOutcome {
     // Split codec/meta so OutputBuffer can borrow codec while meta mutates (C1).
     let CodecSession { codec, meta } = session;
@@ -1510,7 +1512,28 @@ fn run_codec_session(
                 let now = current_monotonic_ns();
                 if !playing {
                     vsync_pacer.reset();
-                    break;
+                    if !painted.show_held_while_paused(meta.bound_surface_id.0) {
+                        break;
+                    }
+                    // A replacement surface has no picture yet, and the paused
+                    // clock never reaches this frame: show it now, not black until Play.
+                    let held_buf = held_output.take().unwrap();
+                    match codec.release_output_buffer_at_time(held_buf.buffer, now) {
+                        Ok(()) => painted.record(meta.bound_surface_id.0),
+                        Err(e) => mailbox.set_async_error(
+                            producer,
+                            VideoError::Sink(SinkError::Fallback(format!(
+                                "release paused frame: {e:?}"
+                            ))),
+                        ),
+                    }
+                    if is_eos {
+                        *accepted_in_flight = false;
+                        if mailbox.is_credit_free_and_empty() {
+                            mailbox.confirm_eos(producer);
+                        }
+                    }
+                    continue;
                 }
                 let Some(target) = clock.monotonic_ns_at(pts) else {
                     break;
@@ -1550,15 +1573,14 @@ fn run_codec_session(
                 } else if target <= now + lead_ns {
                     let held_buf = held_output.take().unwrap();
                     let present_ns = vsync_pacer.adjust(target, vsync);
-                    if let Err(e) =
-                        codec.release_output_buffer_at_time(held_buf.buffer, present_ns)
-                    {
-                        mailbox.set_async_error(
+                    match codec.release_output_buffer_at_time(held_buf.buffer, present_ns) {
+                        Ok(()) => painted.record(meta.bound_surface_id.0),
+                        Err(e) => mailbox.set_async_error(
                             producer,
                             VideoError::Sink(SinkError::Fallback(format!(
                                 "release buffer at time: {e:?}"
                             ))),
-                        );
+                        ),
                     }
                     if is_eos {
                         *accepted_in_flight = false;
@@ -2074,6 +2096,8 @@ fn run_video_owner(
     let mut applied_sw_geometry: Option<(u32, u32, i32, i32)> = None;
     let mut sw_stream: Option<(Arc<CodecParameters>, ColorSignal)> = None;
     let mut sw_surfaces = SwSurfaceState::default();
+    // Persists across codec sessions so a replacement surface is recognised.
+    let mut painted = PaintedSurface::default();
 
     loop {
         if mailbox.state.lock().retire_requested {
@@ -2119,6 +2143,7 @@ fn run_video_owner(
                 &clock,
                 &mut eos_input_queued,
                 &mut accepted_in_flight,
+                &mut painted,
             ) {
                 SessionOutcome::Retire => {
                     teardown_codec_resources(
