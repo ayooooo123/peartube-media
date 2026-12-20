@@ -260,6 +260,10 @@ impl SourceMonitor {
 pub struct ReadAheadSource {
     shared: Arc<SharedRing>,
     worker_thread: Option<JoinHandle<()>>,
+    /// The fixed length from the HTTP response. An EOF probe moves only the
+    /// consumer; the worker must keep its current response and buffered bytes.
+    http_len: Option<u64>,
+    at_http_end: bool,
     /// True when the underlying source has a prompt cancel hook (such as
     /// [`ByteSource::cancel`]), so [`Drop`] joins the worker cleanly even if it
     /// was in I/O.
@@ -339,6 +343,8 @@ impl ReadAheadSource {
         Self {
             shared,
             worker_thread: Some(worker_thread),
+            http_len: None,
+            at_http_end: false,
             join_on_stop,
         }
     }
@@ -385,6 +391,9 @@ impl Read for ReadAheadSource {
             // Stopped: a dropped player must not leave a demuxer blocked here.
             if state.stop {
                 break Err(stopped_error());
+            }
+            if self.at_http_end {
+                break Ok(0);
             }
 
             if state.cur_pos < state.head_pos {
@@ -446,15 +455,28 @@ impl Seek for ReadAheadSource {
             return Err(stopped_error());
         }
 
+        // A successful HEAD cannot stand in for a peer's first payload.
+        let end = self.http_len.filter(|_| state.first_byte_deadline.is_none());
+        let cursor = end.filter(|_| self.at_http_end).unwrap_or(state.cur_pos);
+        let offset = |base: u64, d| base.checked_add_signed(d).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "relative seek out of range")
+        });
         let target = match pos {
             SeekFrom::Start(n) => Some(n),
-            SeekFrom::Current(d) => Some(state.cur_pos.checked_add_signed(d).ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "relative seek out of range")
-            })?),
-            SeekFrom::End(_) => None,
+            SeekFrom::Current(d) => Some(offset(cursor, d)?),
+            SeekFrom::End(d) => end.map(|len| offset(len, d)).transpose()?,
         };
 
         let is_position_query = matches!(pos, SeekFrom::Current(0));
+        if let (Some(at), Some(len)) = (target, end) {
+            if at > len {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek past end"));
+            }
+            if at == len && (is_position_query || state.fatal_error.is_none()) {
+                self.at_http_end = true;
+                return Ok(len);
+            }
+        }
         if let Some(target_pos) = target
             && target_pos >= state.tail_pos
             && target_pos <= state.head_pos
@@ -464,6 +486,7 @@ impl Seek for ReadAheadSource {
             // query). When a seekable source is parked on `fatal_error`, route
             // real seeks through the worker so `fatal_error` clears and
             // reading resumes cleanly.
+            self.at_http_end = false;
             state.cur_pos = target_pos;
             if !is_position_query {
                 self.shared.worker_cv.notify_one();
@@ -483,6 +506,8 @@ impl Seek for ReadAheadSource {
         // read-ahead stream to deliver those bytes rather than resetting the
         // ring and forcing a fresh HTTP/TLS reconnect.
         if let Some(target_pos) = target
+            && !matches!(pos, SeekFrom::End(_))
+            && !self.at_http_end
             && target_pos > state.head_pos
             && target_pos - state.head_pos <= FORWARD_DRAIN_MAX
             && target_pos.saturating_sub(state.tail_pos) <= state.capacity as u64
@@ -543,8 +568,7 @@ impl Seek for ReadAheadSource {
             }
         }
 
-        // Relative seeks use the consumer cursor, not the worker's read-ahead
-        // cursor. Only end-relative seeks depend on the underlying source.
+        // Only ask the worker for the length when we do not already know it.
         state.seek_req_id = state.seek_req_id.wrapping_add(1);
         let req_id = state.seek_req_id;
         state.seek_req = Some((req_id, target.map(SeekFrom::Start).unwrap_or(pos)));
@@ -574,7 +598,10 @@ impl Seek for ReadAheadSource {
         }
 
         match state.seek_res.take() {
-            Some(Ok(new_pos)) => Ok(new_pos),
+            Some(Ok(new_pos)) => {
+                self.at_http_end = false;
+                Ok(new_pos)
+            }
             Some(Err(e)) => Err(e),
             // Stopped before the worker got to it.
             None => Err(stopped_error()),
@@ -1320,17 +1347,23 @@ pub(crate) fn open_source_for_player(
             (oxideav_http::HttpSource::open_with_config(url, &http_source_config()), None)
         };
         match opened {
-            Ok(http) if first_byte.is_some() => {
-                let reader = PeerHttp {
-                    http,
-                    phase: PeerPhase::Waiting,
-                    steady_read: HTTP_PER_READ_TIMEOUT,
+            Ok(http) => {
+                let len = http.len();
+                let reader: Box<dyn ReadSeekSend> = if first_byte.is_some() {
+                    Box::new(PeerHttp {
+                        http,
+                        phase: PeerPhase::Waiting,
+                        steady_read: HTTP_PER_READ_TIMEOUT,
+                    })
+                } else {
+                    Box::new(http)
                 };
-                Ok(ReadAheadSource::new_inner(
-                    Box::new(reader), true, None, false, READ_RETRY_BUDGET, deadline,
-                ))
+                let mut source = ReadAheadSource::new_inner(
+                    reader, true, None, false, READ_RETRY_BUDGET, deadline,
+                );
+                source.http_len = Some(len);
+                Ok(source)
             }
-            Ok(http) => Ok(ReadAheadSource::new(Box::new(http))),
             Err(e) if should_try_streaming_http_fallback(url, &e) => {
                 let (live, stop_hook) = StreamingHttpSource::open(url)?;
                 Ok(ReadAheadSource::new_live(Box::new(live), stop_hook))
@@ -1566,6 +1599,34 @@ mod tests {
     }
 
     #[test]
+    fn http_end_query_does_not_restart_a_failed_range() {
+        struct BrokenRange(mpsc::Receiver<()>);
+        impl Read for BrokenRange {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                let _ = self.0.recv_timeout(Duration::from_secs(2));
+                Err(std::io::ErrorKind::ConnectionReset.into())
+            }
+        }
+        impl Seek for BrokenRange {
+            fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+                Err(std::io::Error::other("range restart refused"))
+            }
+        }
+        let (gate, start) = mpsc::channel();
+        let mut src = ReadAheadSource::with_retry_budget(Box::new(BrokenRange(start)), Duration::ZERO);
+        src.http_len = Some(42);
+        assert_eq!(src.seek(SeekFrom::End(0)).unwrap(), 42);
+        drop(gate);
+        wait_for_fatal_error(&src.shared, Duration::from_secs(2));
+        assert_eq!(src.stream_position().unwrap(), 42);
+        // A position query is local. Only a real seek tries to reconnect.
+        for pos in [SeekFrom::End(0), SeekFrom::Start(42), SeekFrom::Start(1)] {
+            assert_eq!(src.seek(pos).unwrap_err().to_string(), "range restart refused");
+            assert_eq!(src.stream_position().unwrap(), 42);
+        }
+    }
+
+    #[test]
     fn http_length_probe_preserves_buffered_bytes_without_starvation() {
         for timeouts in [None, Some(FirstByteTimeouts {
             per_read: Duration::from_secs(1),
@@ -1728,8 +1789,18 @@ mod tests {
 
     #[test]
     fn peer_wait_expires_during_a_blocked_first_read() {
+        blocked_first_payload(|source| source.read(&mut [0]).unwrap_err());
+    }
+
+    #[test]
+    fn peer_wait_length_check_cannot_replace_the_first_payload() {
+        blocked_first_payload(|source| source.seek(SeekFrom::End(0)).unwrap_err());
+    }
+
+    fn blocked_first_payload(call: impl FnOnce(&mut ReadAheadSource) -> std::io::Error) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/movie", listener.local_addr().unwrap());
+        let (request, pending) = mpsc::channel();
         let (release, hold) = mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
             for _ in 0..2 {
@@ -1738,6 +1809,7 @@ mod tests {
                     socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n").unwrap();
                 } else {
                     socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n").unwrap();
+                    request.send(()).unwrap();
                     hold.recv_timeout(Duration::from_secs(3)).unwrap();
                 }
             }
@@ -1746,7 +1818,8 @@ mod tests {
             per_read: Duration::from_secs(2),
             total: Duration::from_millis(250),
         })).unwrap();
-        let err = source.read(&mut [0]).unwrap_err();
+        pending.recv_timeout(Duration::from_secs(2)).unwrap();
+        let err = call(&mut source);
         assert!(err.to_string().contains("first byte timed out"));
         release.send(()).unwrap();
         server.join().unwrap();
