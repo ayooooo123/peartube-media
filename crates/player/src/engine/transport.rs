@@ -557,7 +557,7 @@ impl SharedState {
             if t.seek_gen != generation || t.paused || t.done {
                 return;
             }
-            if self.master.now().unwrap_or_default() <= pts + VIDEO_LEAD {
+            if self.master.now().unwrap_or_default() <= pts.saturating_add(VIDEO_LEAD) {
                 return; // A bogus timestamp beyond the tail is not CPU lateness.
             }
             let now = t.active_now();
@@ -633,6 +633,43 @@ impl SharedState {
         self.update(|t| t.demux_full = full);
     }
 
+    pub(super) fn expired_before_prepare(
+        &self,
+        pts: Duration,
+        applied: Option<bool>,
+        seen_seek: u64,
+        retired: &AtomicBool,
+    ) -> bool {
+        let t = self.transport.lock();
+        matches!(self.video_time(&t, pts, applied, seen_seek, retired), Err(Due::Late))
+    }
+
+    // Use the same clock, generation and grace interval before and after
+    // preparation. A wake or a producer change takes priority over lateness.
+    fn video_time(
+        &self,
+        t: &Transport,
+        pts: Duration,
+        applied: Option<bool>,
+        seen_seek: u64,
+        retired: &AtomicBool,
+    ) -> Result<Duration, Due> {
+        if self.terminal(retired) {
+            return Err(Due::Abort);
+        }
+        if self.seek_changed(seen_seek)
+            || applied != Some(t.running)
+            || self.video_wake.load(Ordering::SeqCst)
+        {
+            return Err(Due::Resync);
+        }
+        let now = self.master.now().unwrap_or_default();
+        if now > pts.saturating_add(VIDEO_LEAD) || t.tail_limit.is_some_and(|limit| pts > limit) {
+            return Err(Due::Late);
+        }
+        Ok(now)
+    }
+
     /// Waits until a decoded video frame at `pts` should go to its sink:
     /// `lead` before `pts` on the clock (at most `VIDEO_LEAD`); more than
     /// `VIDEO_LEAD` past `pts` it is late. Re-reads the clock on every wake:
@@ -648,20 +685,10 @@ impl SharedState {
         let due = pts.saturating_sub(lead.min(VIDEO_LEAD));
         let mut t = self.transport.lock();
         loop {
-            if self.terminal(retired) {
-                return Due::Abort;
-            }
-            if self.seek_changed(seen_seek)
-                || applied != Some(t.running)
-                || self.video_wake.load(Ordering::SeqCst)
-            {
-                return Due::Resync;
-            }
-            let now = self.master.now().unwrap_or_default();
-            // Past the end's horizon a frame's stamp is bogus: drop it.
-            if now > pts + VIDEO_LEAD || t.tail_limit.is_some_and(|limit| pts > limit) {
-                return Due::Late;
-            }
+            let now = match self.video_time(&t, pts, applied, seen_seek, retired) {
+                Ok(now) => now,
+                Err(reason) => return reason,
+            };
             if t.video_catchup_until.is_some() && pts >= now {
                 // The caller retains this picture and clears the hold after
                 // restoring scheduling, before notifying the application.
@@ -912,6 +939,33 @@ impl SharedState {
 mod preroll_tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn expired_picture_never_overrides_a_transport_change() {
+        let shared = super::super::smoothness_tests::test_shared();
+        shared.pipelines_started();
+        shared.master.set_running(false);
+        shared.master.seek(Duration::from_secs(2), 0);
+        let retired = AtomicBool::new(false);
+        let running = shared.running();
+        let expired = |at, applied, generation| {
+            shared.expired_before_prepare(at, Some(applied), generation, &retired)
+        };
+        let late = Duration::from_secs(1);
+        assert!(expired(late, running, 0));
+        assert!(!expired(Duration::MAX, running, 0));
+        assert!(!expired(late, !running, 0));
+        assert!(!expired(late, running, 1));
+        shared.video_wake.store(true, Ordering::SeqCst);
+        assert!(!expired(late, running, 0));
+        shared.video_wake.store(false, Ordering::SeqCst);
+        retired.store(true, Ordering::SeqCst);
+        assert!(!expired(late, running, 0));
+        retired.store(false, Ordering::SeqCst);
+        shared.transport.lock().tail_limit = Some(Duration::from_secs(3));
+        assert!(!expired(Duration::from_secs(3), running, 0));
+        assert!(expired(Duration::from_secs(4), running, 0));
+    }
 
     #[test]
     fn preroll_does_not_return_go_when_paused() {

@@ -4534,8 +4534,15 @@ impl VideoSession {
             return PresentOutcome::Admitted;
         };
         let pts = retained.pts;
+        let paced = realtime && self.first_picture_reported;
+        let unprepared = matches!(retained.payload, RetainedFramePayload::Frame(_));
+        // An expired raw frame owns no sink credit. Never wait for one
+        // just to discard it. Prepared frames still require a decision.
+        let expired = unprepared && paced && shared.expired_before_prepare(
+            pts, self.sink_running, self.seek_generation, retired,
+        );
 
-        if matches!(retained.payload, RetainedFramePayload::Frame(_)) {
+        if unprepared && !expired {
             let mut retained_val = self.retained_frame.take().unwrap();
             let RetainedFramePayload::Frame(frame) = retained_val.payload else { unreachable!() };
             let mut frame_opt = Some(frame);
@@ -4578,9 +4585,9 @@ impl VideoSession {
         #[cfg(target_os = "macos")]
         let timing = if realtime { crate::clock::timing::Guard::enter() } else { None };
 
-        let mut due_late = already_discarding;
+        let mut due_late = expired || already_discarding;
 
-        if !due_late && realtime && self.first_picture_reported {
+        if !due_late && paced {
             let lead = if is_prepared { Duration::ZERO } else { sink.frame_lead() };
             let running = self.sink_running;
             match shared.wait_due(pts, lead, running, self.seek_generation, retired) {
