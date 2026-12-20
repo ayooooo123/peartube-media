@@ -1,0 +1,155 @@
+name: Rust Bare software playback
+on:
+  push:
+    branches: [perf/playback-evidence]
+    paths: [.github/workflows/rust-bare.yml]
+permissions:
+  contents: read
+jobs:
+  bare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_BUILD_JOBS: 3
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ayooooo123/bare-player
+          ref: e9c905c6875d285f2e030846aa4be80d08f29c4d
+          path: before
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ayooooo123/bare-player
+          ref: 33c717fadda8b7a62ec51f63b3da5d4a04dced9d
+          path: after
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: c102515d0462955b19288aa61cd3d483e360e2c1
+          path: fixtures
+          sparse-checkout: crates/player/examples
+          persist-credentials: false
+      - name: Build software addons with matched settings and independent random access
+        run: |
+          set -euo pipefail
+          node --version; rustc -Vv; lscpu | grep -E 'Model name|^CPU\(s\)'; uptime
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          for role in before after; do
+            pushd "$role/native"
+            opts=()
+            pin=1371fd18
+            if [ "$role" = before ]; then
+              pin=f69f6857
+              opts=(--config 'patch.crates-io.oxideav-h264.git="https://github.com/ayooooo123/oxideav-h264"' --config 'patch.crates-io.oxideav-h264.rev="f69f6857c71f2982a1b1b0ac36b66e5dccb316dc"')
+              cargo "${opts[@]}" tree -p oxideav-h264 --depth 0
+            fi
+            flags=(--locked --no-default-features --features full)
+            cargo "${opts[@]}" tree "${flags[@]}" --prefix none -e normal,build > "$RUNNER_TEMP/deps"
+            grep -E "^oxideav-h264 .*#$pin" "$RUNNER_TEMP/deps"
+            if grep -Ei '^(ffmpeg|dav1d|libav)' "$RUNNER_TEMP/deps"; then exit 1; fi
+            cargo "${opts[@]}" build --quiet --release "${flags[@]}"
+            cp "$CARGO_TARGET_DIR/release/libbare_player_native.so" ../player.bare
+            sha256sum ../player.bare
+            ldd ../player.bare | tee "$RUNNER_TEMP/links"
+            if grep -Ei 'lib(avcodec|avformat|avutil|dav1d|swscale)' "$RUNNER_TEMP/links"; then exit 1; fi
+            popd
+          done
+          if cmp -s before/player.bare after/player.bare; then exit 1; fi
+      - name: Run direct plane, precision, replay, hidden, drain and eviction tests
+        working-directory: after/native
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          cargo test --locked --release --lib --no-default-features --features full -- exact_seek_keeps adjacent_seek_reuses software_restarts planar_output_excludes planar_ten_bit_output ten_bit_rows_preserve --nocapture | tee "$RUNNER_TEMP/tests"
+          grep -F 'test result: ok. 6 passed' "$RUNNER_TEMP/tests"
+      - name: Check every JS frame and retained output, then time alternating playback and precise seeks
+        run: |
+          set -euo pipefail
+          sha256sum fixtures/crates/player/examples/peartube_probe.mp4
+          node --input-type=module - <<'JS' | tee -a "$GITHUB_STEP_SUMMARY"
+          import assert from 'node:assert/strict'
+          import {readFileSync} from 'node:fs'
+          import {createHash} from 'node:crypto'
+          import {resolve} from 'node:path'
+          const input = readFileSync('fixtures/crates/player/examples/peartube_probe.mp4')
+          const roles = ['before','after']
+          const setups = {}
+          for (const name of roles) {
+            const {createPlayer} = await import(`./${name}/lib/player.js`)
+            const {MemorySource} = await import(`./${name}/lib/sources/memory.js`)
+            setups[name] = () => createPlayer(new MemorySource(input,{ext:'mp4'}), {backend:'native',tier:'full',nativePath:resolve(name,'player.bare')})
+          }
+          const hash = bytes => createHash('sha256').update(bytes).digest('hex')
+          const sig = f => [f.pts, f.width, f.height, f.matrixId, f.fullRange, hash(f.data)]
+          const median = a => { a.sort((x,y)=>x-y); return (a[a.length/2-1]+a[a.length/2])/2 }
+          let truth
+          async function run(role, verify) {
+            const player = setups[role]()
+            const frames = [], elapsed = []
+            let first, held, metrics
+            try {
+              const start = performance.now(), cpu = process.cpuUsage()
+              await player.open()
+              await player.configure({mode:'software',audio:false,subtitle:false})
+              assert.equal(player.backend,'native')
+              for (;;) {
+                const t = performance.now()
+                const f = await player.nextSegment()
+                const now = performance.now()
+                if (!f) break
+                if (!elapsed.length) { first=now-start; held=f }
+                elapsed.push(now-t)
+                if (verify) {
+                  assert.equal(f.kind,'video-yuv420')
+                  assert.equal(f.data.length, f.width*f.height+2*Math.ceil(f.width/2)*Math.ceil(f.height/2))
+                  frames.push(sig(f))
+                }
+              }
+              const use = process.cpuUsage(cpu)
+              const wall = performance.now()-start
+              assert.equal(elapsed.length,192)
+              if (verify) {
+                if (!truth) truth = frames
+                else assert.deepEqual(frames,truth)
+              }
+              const land = async i => {
+                const target = truth[i][0]
+                const t = performance.now()
+                await player.seek(target,{snapKeyframe:false})
+                const f = await player.nextSegment()
+                const dt = performance.now()-t
+                if (verify) assert.deepEqual(sig(f),truth[i])
+                return dt
+              }
+              const seek = await land(158), repeat = await land(158), back = await land(157)
+              const t = performance.now()
+              const resumed = await player.nextSegment()
+              const resume = performance.now()-t
+              if (verify) {
+                assert.deepEqual(sig(resumed), truth[158])
+                for(let i=159;i<165;i++) assert.deepEqual(sig(await player.nextSegment()),truth[i])
+              }
+              metrics={first,wall,cpu:(use.user+use.system)/1000,step_p95:elapsed.sort((a,b)=>a-b)[Math.ceil(elapsed.length*0.95)-1],seek,repeat,back,resume}
+            } finally { await player.destroy() }
+            if(verify) assert.deepEqual(sig(held), truth[0])
+            return metrics
+          }
+          for (const role of roles) await run(role,true)
+          console.log('VERIFIED',truth.length,hash(JSON.stringify(truth)),truth[0].slice(0,5))
+          const results={before:[],after:[]}
+          for(let i=0;i<8;i++) {
+            for(const role of i%2?[...roles].reverse():roles) {
+              const sample=await run(role,false)
+              results[role].push(sample)
+              console.log('SAMPLE',role,JSON.stringify(sample))
+            }
+          }
+          for(const role of roles) {
+            const rows=results[role]
+            console.log('MEDIAN_MS',role,JSON.stringify(Object.fromEntries(Object.keys(rows[0]).map(k=>[k,median(rows.map(r=>r[k]))]))))
+          }
+          JS

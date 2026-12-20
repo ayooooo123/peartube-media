@@ -22,7 +22,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: eb860472ce10d4cc51944543ddff6e661a8ee690
+          ref: c102515d0462955b19288aa61cd3d483e360e2c1
           path: after
           persist-credentials: false
       - name: Build both software players with identical instrumentation
@@ -35,16 +35,25 @@ jobs:
           for role in before after; do
             pushd "$role"
             git rev-parse HEAD
-            cargo tree --locked -p deckard-bench -e normal,build --prefix none > "$RUNNER_TEMP/deps"
+            opts=()
+            pin=1371fd18
+            if [ "$role" = before ]; then
+              pin=f69f6857
+              opts=(--config 'patch.crates-io.oxideav-h264.git="https://github.com/ayooooo123/oxideav-h264"' --config 'patch.crates-io.oxideav-h264.rev="f69f6857c71f2982a1b1b0ac36b66e5dccb316dc"')
+              cargo "${opts[@]}" tree -p oxideav-h264 --depth 0
+            fi
+            cargo "${opts[@]}" tree --locked -p deckard-bench -e normal,build --prefix none > "$RUNNER_TEMP/deps"
+            grep -E "^oxideav-h264 .*#$pin" "$RUNNER_TEMP/deps"
             grep -E '^oxideav-(av1|h264|h265) ' "$RUNNER_TEMP/deps" | sort -u
             if grep -Ei '^(ffmpeg|dav1d|libav)' "$RUNNER_TEMP/deps"; then exit 1; fi
-            cargo build --locked --release --bin ptdrive -p deckard-bench --quiet
+            cargo "${opts[@]}" build --locked --release --bin ptdrive -p deckard-bench --quiet
             cp "$CARGO_TARGET_DIR/release/ptdrive" ./ptdrive
             sha256sum ./ptdrive
             ldd ./ptdrive | tee "$RUNNER_TEMP/links"
             if grep -Ei 'lib(avcodec|avformat|avutil|dav1d|swscale)' "$RUNNER_TEMP/links"; then exit 1; fi
             popd
           done
+          if cmp -s before/ptdrive after/ptdrive; then exit 1; fi
       - name: Exercise startup, seek, retained packets and decoded previews
         working-directory: after
         run: |
@@ -53,7 +62,7 @@ jobs:
           cargo test --locked --release --quiet -p player --test scrub -- --nocapture
       - name: Check each presentation timestamp and image before timing
         run: |
-          set -eu
+          set -euo pipefail
           export CLIP="$PWD/before/crates/player/examples/peartube_probe.mp4"
           sha256sum "$CLIP"
           for role in before after; do
@@ -63,7 +72,7 @@ jobs:
             sha256sum "$role/trace"
           done
           cmp before/trace after/trace
-          python3 - <<'PY'
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import statistics, subprocess, os
           clip = os.environ['CLIP']
           trace = [(int(ns)/1e9,h) for ns,h in (line.split() for line in open('before/trace'))]
