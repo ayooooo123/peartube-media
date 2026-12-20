@@ -1,0 +1,36 @@
+name: Apple audio
+
+on:
+  pull_request:
+    paths:
+      - crates/player/src/apple/audio.rs
+      - crates/player/src/apple/clock.rs
+      - .github/workflows/apple-audio.yml
+
+permissions:
+  contents: read
+
+jobs:
+  audio-recovery:
+    name: Apple audio recovery
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check late buffers, flush notifications and sample timing
+        run: >-
+          cargo test --locked -p player --lib -- --exact --test-threads=1
+          apple::audio::tests::overdue_audio_without_a_flush_notification_restarts_at_media_time
+          apple::audio::tests::delayed_non_realtime_write_preserves_every_sample
+          apple::audio::tests::expired_compressed_packet_does_not_reach_renderer
+          apple::audio::tests::overlapping_compressed_packet_keeps_all_bytes_and_pts
+          engine::passthrough_fallback_tests::passthrough_fallback_preserves_triggering_packet_into_pcm_decode
+          engine::passthrough_fallback_tests::passthrough_fallback_on_eof_drain_preserves_multi_packet_unplayed_tail_without_wedging
+          apple::audio::tests::auto_flush_notification_recovers_flush_time_and_caps_ahead_queue
+          apple::audio::tests::choose_recovery_time_prefers_recent_flush_time_and_clamps_stale
+          apple::audio::tests::sample_clock_anchor_erases_mkv_millisecond_jitter_and_honors_seeks
