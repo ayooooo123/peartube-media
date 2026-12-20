@@ -1647,7 +1647,8 @@ mod tests {
         params.channels = Some(2);
         params.sample_format = Some(SampleFormat::S16);
         params.bit_rate = Some(192_000);
-        let mut encoder = codecs::context().codecs.first_encoder(&params).unwrap();
+        // The playback registry deliberately omits encoder factories.
+        let mut encoder = oxideav_ac3::encoder::make_encoder(&params).unwrap();
         encoder.send_frame(&Frame::Audio(AudioFrame {
             samples: 1536,
             pts: Some(0),
