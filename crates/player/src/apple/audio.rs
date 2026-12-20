@@ -366,7 +366,18 @@ const DISCONTINUITY_SECS: f64 = 0.100;
 /// buffering many seconds ahead (which turns an unhandled flush or live-stream
 /// hiccup into a multi-second silent gap) while keeping a 10x cushion over
 /// 100 ms coalesced buffers.
-const MAX_AHEAD_SECS: f64 = 1.0;
+const MAX_AHEAD_SECS: i64 = 1;
+/// Allow an isolated late 100 ms buffer. Beyond two buffers plus 50 ms
+/// scheduling jitter, stop feeding expired samples to the renderer.
+const MAX_LAG_MS: i64 = 250;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Playout {
+    /// Elapsed frames to trim from PCM. Compressed units stay intact.
+    Ready(usize),
+    Wait,
+    Expired,
+}
 
 #[derive(Default)]
 struct AutoFlushState {
@@ -509,6 +520,7 @@ pub struct AppleAudioSink {
     pending_frames: usize,
     pending_start_ticks: i64,
     clock_anchor: SampleClockAnchor,
+    catching_up: bool,
     format_desc: Option<CFRetained<CMAudioFormatDescription>>,
     ready: ReadyFlag,
     ready_armed: Arc<AtomicBool>,
@@ -566,6 +578,7 @@ impl AppleAudioSink {
             pending_frames: 0,
             pending_start_ticks: 0,
             clock_anchor: SampleClockAnchor::default(),
+            catching_up: false,
             format_desc: None,
             ready,
             ready_armed: Arc::new(AtomicBool::new(false)),
@@ -589,32 +602,69 @@ impl AppleAudioSink {
         self.auto_flush.pending.load(Ordering::Acquire) || self.renderer_failed()
     }
 
-    fn ahead_exceeded(&self, emit_secs: f64) -> bool {
+    fn playout(&self, start: i64, frames: usize) -> Playout {
         if !self.anchored || !self.playing {
-            return false;
+            return Playout::Ready(0);
         }
-        self.clock
-            .now()
-            .is_some_and(|now| emit_secs > now.as_secs_f64() + MAX_AHEAD_SECS)
+        let Some(now) = self.clock.now() else { return Playout::Ready(0) };
+        let rate = i64::from(self.sample_rate);
+        let now = (now.as_secs_f64() * f64::from(self.sample_rate)).round() as i64;
+        let lead = start.saturating_sub(now);
+        if lead > rate * MAX_AHEAD_SECS {
+            return Playout::Wait;
+        }
+        if lead >= 0 || (!self.catching_up && lead >= -(rate * MAX_LAG_MS / 1000)) {
+            return Playout::Ready(0);
+        }
+        // With a moving clock every coalesced batch can start in the past
+        // and still contain sound that has not played yet.
+        let elapsed = lead.unsigned_abs();
+        if elapsed >= frames as u64 {
+            Playout::Expired
+        } else {
+            Playout::Ready(elapsed as usize)
+        }
     }
 
-    /// Waits briefly when our enqueued lead already exceeds `MAX_AHEAD_SECS`,
-    /// waking immediately on flush or automatic-flush recovery notifications.
-    fn wait_ahead(&self, emit_secs: f64) -> bool {
-        if !self.ahead_exceeded(emit_secs) {
-            return true;
+    fn discard_expired(&mut self) {
+        self.clear_pending();
+        self.catching_up = true;
+        self.clock_anchor.reset();
+    }
+
+    /// CoreAudio can resync without a flush notification. Bypass renderer
+    /// backpressure for obsolete buffers until input catches the live clock.
+    /// Do not seek (the source may be live), or retime stale samples.
+    fn wait_for_playout(&mut self, start: i64, frames: usize) -> Playout {
+        let mut state = self.playout(start, frames);
+        if state == Playout::Wait && !self.recovery_pending() {
+            let (lock, cvar) = &*self.ready;
+            let mut guard = lock.lock().expect("ready lock");
+            *guard = false;
+            if !self.recovery_pending() {
+                let _ = cvar.wait_timeout(guard, Duration::from_millis(20));
+            }
+            state = self.playout(start, frames);
         }
         if self.recovery_pending() {
-            return false;
+            return Playout::Wait;
         }
-        let (lock, cvar) = &*self.ready;
-        let mut guard = lock.lock().expect("ready lock");
-        *guard = false;
-        if self.recovery_pending() {
-            return false;
+        if matches!(state, Playout::Ready(_)) && !self.renderer_ready() {
+            if !self.playing {
+                return Playout::Wait;
+            }
+            self.wait_for_capacity();
+            // A flush can wake the wait. The last playable samples can
+            // also expire during it, even if capacity just became available.
+            if self.recovery_pending() {
+                return Playout::Wait;
+            }
+            state = self.playout(start, frames);
+            if matches!(state, Playout::Ready(_)) && !self.renderer_ready() {
+                return Playout::Wait;
+            }
         }
-        let _ = cvar.wait_timeout(guard, Duration::from_millis(20));
-        !self.recovery_pending() && !self.ahead_exceeded(emit_secs)
+        state
     }
 
     /// Ramps `AVSampleBufferAudioRenderer` volume to 0 before pausing, flushing,
@@ -721,21 +771,14 @@ impl AppleAudioSink {
         }
     }
 
-    fn wait_ready(&self) -> bool {
-        if self.recovery_pending() {
-            return false;
-        }
-        // Fast path: renderer is accepting data right now.
-        let ready_now: bool = unsafe {
+    fn renderer_ready(&self) -> bool {
+        unsafe {
             let renderer: &AVSampleBufferAudioRenderer = &self.audio_renderer;
             objc2::msg_send![renderer, isReadyForMoreMediaData]
-        };
-        if ready_now {
-            return true;
         }
-        if !self.playing {
-            return false;
-        }
+    }
+
+    fn wait_for_capacity(&self) {
         // Clear the flag before arming the one-shot callback so an immediate
         // wakeup cannot be missed between here and the condvar wait.
         {
@@ -785,11 +828,6 @@ impl AppleAudioSink {
                 break;
             }
         }
-        drop(guard);
-        unsafe {
-            let renderer: &AVSampleBufferAudioRenderer = &self.audio_renderer;
-            objc2::msg_send![renderer, isReadyForMoreMediaData]
-        }
     }
 
     fn clear_pending(&mut self) {
@@ -798,9 +836,25 @@ impl AppleAudioSink {
         self.pending_start_ticks = 0;
     }
 
-    /// Wraps `self.pending_pcm` into one `CMSampleBuffer` and hands it to
-    /// `AVSampleBufferAudioRenderer`, anchoring the synchronizer on first taste.
-    fn emit_pending(&mut self) -> Result<(), SinkError> {
+    // Reopening cannot retry the old format. Keep the existing synchronous
+    // handoff, but never enqueue a stale tail or end catch-up with it.
+    fn finish_pcm_format(&mut self) -> Result<(), SinkError> {
+        if self.pending_frames == 0 {
+            return Ok(());
+        }
+        let (ticks, _) = self.clock_anchor.resolve(self.pending_start_ticks, self.sample_rate);
+        match self.playout(ticks, self.pending_frames) {
+            Playout::Expired => {
+                self.discard_expired();
+                Ok(())
+            }
+            Playout::Ready(trim) => self.emit_pending(trim),
+            Playout::Wait => self.emit_pending(0),
+        }
+    }
+
+    /// Queue the playable suffix at its original media time.
+    fn emit_pending(&mut self, trim: usize) -> Result<(), SinkError> {
         if self.pending_frames == 0 || self.pending_bytes.is_empty() {
             return Ok(());
         }
@@ -808,18 +862,21 @@ impl AppleAudioSink {
             .format_desc
             .as_ref()
             .ok_or_else(|| SinkError::Fatal("audio sink not open".into()))?;
-        let frames = self.pending_frames;
+        let frames = self.pending_frames - trim;
         let sample_size = self.bytes_per_frame.max(1);
         let sample_rate = self.sample_rate;
+        let bytes = &self.pending_bytes[trim * sample_size..];
 
-        let block = unsafe { create_block_buffer_from_bytes(&self.pending_bytes)? };
+        let block = unsafe { create_block_buffer_from_bytes(bytes)? };
         // Measurement hook: the bytes below are the ones CoreAudio renders, so
         // they are the only honest boundary to compare with a reference decode.
         if let Some(file) = self.dump.as_mut() {
             use std::io::Write as _;
-            let _ = file.write_all(&self.pending_bytes);
+            let _ = file.write_all(bytes);
         }
-        let (out_ticks, reanchor) = self.clock_anchor.resolve(self.pending_start_ticks, sample_rate);
+        let (start, reset) = self.clock_anchor.resolve(self.pending_start_ticks, sample_rate);
+        let out_ticks = start.saturating_add(trim as i64);
+        let reanchor = reset || trim != 0;
         let pts_cm = CMTime {
             value: out_ticks,
             timescale: sample_rate as i32,
@@ -866,6 +923,7 @@ impl AppleAudioSink {
             let _: () = objc2::msg_send![renderer, enqueueSampleBuffer: &*sample];
         }
         self.clock_anchor.commit(out_ticks, reanchor, frames);
+        self.catching_up = false;
         self.anchor_synchronizer(pts_cm);
         Ok(())
     }
@@ -906,9 +964,7 @@ impl AudioSink for AppleAudioSink {
                 "invalid audio format: {sample_rate} Hz, {channels} channels"
             )));
         }
-        if self.pending_frames > 0 && self.format_desc.is_some() {
-            let _ = self.emit_pending();
-        }
+        self.finish_pcm_format()?;
         if self.sample_rate != sample_rate {
             self.clock_anchor.reset();
         }
@@ -1043,22 +1099,29 @@ impl AudioSink for AppleAudioSink {
         } else {
             false
         };
-        let will_emit = discontinuous || (self.pending_frames + frames >= min_frames);
-        if will_emit {
+        // Close the old batch first. A full incoming batch has a different
+        // timestamp and needs its own playout and capacity checks.
+        if discontinuous && !self.drain()? {
+            return Ok(0);
+        }
+        let trim = if self.pending_frames + frames >= min_frames {
             let emit_start_ticks = if self.pending_frames > 0 {
                 self.pending_start_ticks
             } else {
                 incoming_ticks
             };
             let (out_ticks, _) = self.clock_anchor.resolve(emit_start_ticks, self.sample_rate);
-            let emit_secs = out_ticks as f64 / f64::from(self.sample_rate.max(1));
-            if !self.wait_ahead(emit_secs) || !self.wait_ready() {
-                return Ok(0);
+            match self.wait_for_playout(out_ticks, self.pending_frames + frames) {
+                Playout::Wait => return Ok(0),
+                Playout::Expired => {
+                    self.discard_expired();
+                    return Ok(frames);
+                }
+                Playout::Ready(trim) => trim,
             }
-        }
-        if discontinuous {
-            self.emit_pending()?;
-        }
+        } else {
+            0
+        };
 
         if self.pending_frames == 0 {
             self.pending_start_ticks = incoming_ticks;
@@ -1091,7 +1154,7 @@ impl AudioSink for AppleAudioSink {
         self.pending_frames += frames;
 
         if self.pending_frames >= min_frames {
-            self.emit_pending()?;
+            self.emit_pending(trim)?;
         }
         Ok(frames)
     }
@@ -1125,9 +1188,7 @@ impl AudioSink for AppleAudioSink {
                 (AUDIO_FORMAT_AC3, b"dac3")
             }
         };
-        if self.pending_frames > 0 && self.format_desc.is_some() && !self.compressed {
-            let _ = self.emit_pending();
-        }
+        self.finish_pcm_format()?;
         if self.sample_rate != config.sample_rate {
             self.clock_anchor.reset();
         }
@@ -1177,9 +1238,14 @@ impl AudioSink for AppleAudioSink {
         let sample_rate = self.sample_rate;
         let ticks = (pts.as_secs_f64() * f64::from(sample_rate)).round() as i64;
         let (out_ticks, reanchor) = self.clock_anchor.resolve(ticks, sample_rate);
-        let emit_secs = out_ticks as f64 / f64::from(sample_rate.max(1));
-        if !self.wait_ahead(emit_secs) || !self.wait_ready() {
-            return Ok(false);
+        match self.wait_for_playout(out_ticks, frames as usize) {
+            Playout::Wait => return Ok(false),
+            Playout::Expired => {
+                self.discard_expired();
+                return Ok(true);
+            }
+            // Do not split an access unit that overlaps the playhead.
+            Playout::Ready(_) => {}
         }
         let format_desc = self.format_desc.as_ref().expect("compressed format");
         let pts_cm = CMTime { value: out_ticks, timescale: sample_rate as i32, flags: CMTimeFlags::Valid, epoch: 0 };
@@ -1211,6 +1277,7 @@ impl AudioSink for AppleAudioSink {
             let _: () = objc2::msg_send![renderer, enqueueSampleBuffer: &*sample];
         }
         self.clock_anchor.commit(out_ticks, reanchor, frames as usize);
+        self.catching_up = false;
         self.anchor_synchronizer(pts_cm);
         Ok(true)
     }
@@ -1219,10 +1286,12 @@ impl AudioSink for AppleAudioSink {
         if self.pending_frames == 0 {
             return Ok(true);
         }
-        if !self.wait_ready() {
-            return Ok(false);
+        let (ticks, _) = self.clock_anchor.resolve(self.pending_start_ticks, self.sample_rate);
+        match self.wait_for_playout(ticks, self.pending_frames) {
+            Playout::Wait => return Ok(false),
+            Playout::Expired => self.discard_expired(),
+            Playout::Ready(trim) => self.emit_pending(trim)?,
         }
-        self.emit_pending()?;
         Ok(true)
     }
 
@@ -1256,6 +1325,7 @@ impl AudioSink for AppleAudioSink {
         self.fade_out_if_playing();
         self.clear_pending();
         self.clock_anchor.reset();
+        self.catching_up = false;
         self.auto_flush.pending.store(false, Ordering::Release);
         if let Ok(mut slot) = self.auto_flush.flush_time.lock() {
             *slot = None;
