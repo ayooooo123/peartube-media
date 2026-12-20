@@ -480,6 +480,26 @@ fn t8_rgba_refused_three_frames_in_a_row_rejects_the_surface() {
     assert!(state.is_rejected(SwSurface::Rgba), "three refusals in a row reject RGBA");
 }
 
+/// T8: a format change can give the frames a new size on the same surface
+/// (a Frames transition without reset). Refusals at the old size must not
+/// count against the new size.
+#[test]
+fn t8_rgba_refusals_count_per_frame_size() {
+    let rgba = HAL_PIXEL_FORMAT_RGBA_8888;
+    let window = FakeWindow { refuse_geometry: Cell::new(true), ..FakeWindow::default() };
+    let mut state = SwSurfaceState::default();
+    let mut applied: SwApplied = None;
+    for _ in 0..2 {
+        assert!(!state.configure(&window, &mut applied, SwSurface::Rgba, (W, H), rgba, SRGB));
+    }
+    assert!(!state.configure(&window, &mut applied, SwSurface::Rgba, (W / 2, H / 2), rgba, SRGB));
+    assert!(!state.is_rejected(SwSurface::Rgba), "a refusal at a new size starts a new count");
+    for _ in 0..2 {
+        assert!(!state.configure(&window, &mut applied, SwSurface::Rgba, (W / 2, H / 2), rgba, SRGB));
+    }
+    assert!(state.is_rejected(SwSurface::Rgba), "three refusals in a row at one size reject RGBA");
+}
+
 /// T8: a refused geometry stops before the data space.
 #[test]
 fn t8_refused_geometry_skips_data_space() {
