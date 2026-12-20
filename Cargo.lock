@@ -1286,7 +1286,7 @@ dependencies = [
 [[package]]
 name = "oxideav-av1"
 version = "0.1.24"
-source = "git+https://github.com/ayooooo123/oxideav-av1?rev=70a8e3440fa3b5bf9f0b8a694b175ff2cc808670#70a8e3440fa3b5bf9f0b8a694b175ff2cc808670"
+source = "git+https://github.com/ayooooo123/oxideav-av1?rev=e22fcd925df5477d7786cafdd829f150e8b0bea3#e22fcd925df5477d7786cafdd829f150e8b0bea3"
 dependencies = [
  "oxideav-core",
 ]
@@ -1386,7 +1386,7 @@ dependencies = [
 [[package]]
 name = "oxideav-h264"
 version = "0.1.12"
-source = "git+https://github.com/ayooooo123/oxideav-h264?rev=1371fd1845fc9d9a71fe465543f66017afe35ab2#1371fd1845fc9d9a71fe465543f66017afe35ab2"
+source = "git+https://github.com/ayooooo123/oxideav-h264?rev=186306cafd1807465969e4d8c76a0c9dcfafeba7#186306cafd1807465969e4d8c76a0c9dcfafeba7"
 dependencies = [
  "oxideav-core",
  "thiserror 2.0.21",
@@ -1395,7 +1395,7 @@ dependencies = [
 [[package]]
 name = "oxideav-h265"
 version = "0.0.19"
-source = "git+https://github.com/ayooooo123/oxideav-h265?rev=31d3b493595e5769e45a6f36076e374f94289a2c#31d3b493595e5769e45a6f36076e374f94289a2c"
+source = "git+https://github.com/ayooooo123/oxideav-h265?rev=5a53acc98f203a42e09faaa32b229c885cd13f1e#5a53acc98f203a42e09faaa32b229c885cd13f1e"
 dependencies = [
  "oxideav-core",
 ]

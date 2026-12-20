@@ -1,18 +1,17 @@
-//! The player side of the Deckard A/B (`run.sh`; `ffdrive.c` is the FFmpeg
-//! side, with the same modes and output). Drives the engine as an app does,
-//! on the headless backend. Only `play` runs at the media clock's rate.
+//! Drive the Rust player as an app does, with a headless output.
+//! `play` and `resume` use the media clock. Other modes run unpaced.
 //!
 //!   ptdrive open   <url>             open to the first video frame shown
 //!   ptdrive seek   <url> <seconds>   exact seek on an open playback: request
 //!                                    to the first frame shown at or after it
+//!   ptdrive resume <url> <seconds>   paused seek, then play to the next frame
 //!   ptdrive decode <url> <frames>    playback rate and CPU over `frames`
 //!                                    frames after the warm-up
 //!   ptdrive play   <url>             first frame, CPU, drops and pacing to EOF
 //!   ptdrive verify <url>             PTS and hash of every frame, untimed
 //!
 //! `decoded` counts the frames the video decoder output in the measured span
-//! (a counting wrapper around the registered factory), the same count
-//! `ffdrive` reports: a seek's cost in decode work.
+//! (a counting wrapper around the registered factory).
 
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -119,14 +118,14 @@ struct Run {
 }
 
 impl Run {
-    fn open(url: &str, md5_frames: usize) -> Run {
+    fn open(url: &str, md5_frames: usize, realtime: bool) -> Run {
         let ctx = Arc::new(context());
         let backend = Headless::new();
         backend.set_frame_md5_limit(Some(md5_frames));
         let (tx, events) = std::sync::mpsc::channel();
         let opened_at = current_monotonic_ns();
         let player = Player::open(url, backend.clone(), ctx,
-            PlayerOptions { realtime: false, ..PlayerOptions::default() },
+            PlayerOptions { realtime, ..PlayerOptions::default() },
             move |event| {
                 // The receiver is gone only once the run is over; later events are moot.
                 if tx.send(event).is_err() {}
@@ -209,12 +208,12 @@ fn playback(url: &str, verify: bool) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or_else(|| fail("usage: ptdrive open|seek|decode|play|verify <url> [seconds|frames]"));
+    let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or_else(|| fail("usage: ptdrive open|seek|resume|decode|play|verify <url> [seconds|frames]"));
     let url = arg(2);
     match arg(1) {
         "play" | "verify" => playback(url, arg(1) == "verify"),
         "open" => {
-            let run = Run::open(url, 1);
+            let run = Run::open(url, 1, false);
             if !run.wait(|frames, _, _| frames >= 1) {
                 fail("no_video_frame");
             }
@@ -225,9 +224,10 @@ fn main() {
                 (shown - run.opened_at) as f64 / 1e6, decoded_between(run.opened_at, shown),
                 video.pts[0].as_secs_f64(), video.frame_md5[0]);
         }
-        "seek" => {
+        "seek" | "resume" => {
+            let resume = arg(1) == "resume";
             let target = Duration::from_secs_f64(arg(3).parse().unwrap_or_else(|_| fail("bad seconds")));
-            let run = Run::open(url, 1);
+            let run = Run::open(url, if resume { 2 } else { 1 }, resume);
             if !run.wait(|frames, _, _| frames >= 1) {
                 fail("no_video_frame");
             }
@@ -238,9 +238,33 @@ fn main() {
             let (_, flushes, _) = run.backend.video_progress();
             let asked_at = current_monotonic_ns();
             run.player.seek(target);
-            run.player.play();
+            if !resume {
+                run.player.play();
+            }
             if !run.wait(|frames, now_flushes, at_flush| now_flushes > flushes && frames > at_flush) {
                 fail("no_frame_after_seek");
+            }
+            if resume {
+                let (frames, _, at_flush) = run.backend.video_progress();
+                if frames != at_flush + 1 {
+                    fail("advanced_while_paused");
+                }
+                let play_at = current_monotonic_ns();
+                run.player.play();
+                if !run.wait(|n, _, _| n > frames) {
+                    fail("no_frame_after_resume");
+                }
+                let capture = run.backend.capture();
+                let video = &capture.video[0];
+                let shown = video.shown_at[frames];
+                if shown < play_at {
+                    fail("resumed_before_play");
+                }
+                println!("RESULT seek_ms={:.3} resume_ms={:.3} pts={:.6} md5={} next_pts={:.6} next_md5={}",
+                    (video.shown_at[at_flush] - asked_at) as f64 / 1e6, (shown - play_at) as f64 / 1e6,
+                    video.pts[at_flush].as_secs_f64(), video.frame_md5[at_flush],
+                    video.pts[frames].as_secs_f64(), video.frame_md5[frames]);
+                return;
             }
             let capture = run.backend.capture();
             let video = &capture.video[0];
@@ -252,9 +276,9 @@ fn main() {
         }
         "decode" => {
             let want: usize = arg(3).parse().unwrap_or_else(|_| fail("bad frames"));
-            let run = Run::open(url, 16);
-            // shown_at is taken *before* hashing. Start on the first un-hashed
-            // frame, just as ffdrive does, so neither clock includes a hash.
+            let run = Run::open(url, 16, false);
+            // shown_at is taken before hashing. Start on the first un-hashed
+            // frame so neither clock includes a hash.
             if !run.wait(|frames, _, _| frames > 16) {
                 fail("incomplete_warmup");
             }

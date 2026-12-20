@@ -1468,6 +1468,7 @@ fn make_decoder(ctx: &RuntimeContext, params: &CodecParameters) -> oxideav_core:
 ///
 /// | pixel rate (luma samples/s) | threads |
 /// |-----------------------------|---------|
+/// | ≤ 320×240 and ≤ QVGA @ 60   | 1       |
 /// | ≤ 1280×720 @ 30             | 2       |
 /// | ≤ 1920×1088 @ 60            | 4       |
 /// | ≤ 3840×2160 @ 30            | 6       |
@@ -1503,7 +1504,11 @@ fn decoder_threads(
     // w·h·num ≤ limit·den.
     let rate = w * h * num;
     let tier = |limit: u128| rate <= limit * den;
-    let threads = if tier(1280 * 720 * 30) {
+    // For preview-size frames the cost of waking workers dominates.
+    // Bound the picture size too: a low-rate HD stream still needs fast seeks.
+    let threads = if w * h <= 320 * 240 && tier(320 * 240 * 60) {
+        1
+    } else if tier(1280 * 720 * 30) {
         2
     } else if tier(1920 * 1088 * 60) {
         4
@@ -1577,7 +1582,10 @@ mod decoder_threads_tests {
         // Past the coded 1080p60 size moves up a tier.
         assert_eq!(threads(1921, 1081, fps(60, 1)), 6);
         assert_eq!(threads(1281, 721, fps(30, 1)), 4);
-        assert_eq!(threads(1, 1, fps(30, 1)), 2);
+        assert_eq!(threads(1, 1, fps(30, 1)), 1);
+        assert_eq!(threads(320, 240, fps(60, 1)), 1);
+        assert_eq!(threads(320, 240, fps(61, 1)), 2);
+        assert_eq!(threads(321, 240, fps(12, 1)), 2);
     }
 
     #[test]
