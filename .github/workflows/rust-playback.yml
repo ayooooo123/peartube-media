@@ -19,12 +19,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: a47436678a3617909d55dbfd9b0d599e2508d2b8
+          ref: f259e32a85e7e4e41bac9928cd35173732c0ae06
           path: before
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: f259e32a85e7e4e41bac9928cd35173732c0ae06
+          ref: 6af85af498bfbebd79492abb537eb7a77575d44d
           path: after
           persist-credentials: false
       - name: Build both software players with identical instrumentation
@@ -37,8 +37,8 @@ jobs:
             export CARGO_TARGET_DIR="$RUNNER_TEMP/target-$role"
             pushd "$role"
             git rev-parse HEAD
-            pin=b241b2b0
-            if [ "$role" = before ]; then pin=e22fcd92; fi
+            pin=18eee191
+            if [ "$role" = before ]; then pin=b241b2b0; fi
             cargo tree --locked -p deckard-bench -e normal,build --prefix none > "$RUNNER_TEMP/deps"
             grep -E "^oxideav-av1 .*#$pin" "$RUNNER_TEMP/deps"
             grep -E '^oxideav-(av1|h264|h265) ' "$RUNNER_TEMP/deps" | sort -u

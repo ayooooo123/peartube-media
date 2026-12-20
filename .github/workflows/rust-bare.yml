@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ayooooo123/bare-player
-          ref: 32276ead85947e9ac9b500b04dece158450ea96c
+          ref: 2944bcfb47ec3d55eea5cb14676e4ad530186a39
           path: after
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -33,6 +33,48 @@ jobs:
           path: fixtures
           sparse-checkout: crates/player/examples
           persist-credentials: false
+      - name: Compare the two standalone row packers on identical 10-bit samples
+        run: |
+          set -euo pipefail
+          cat > rows.rs <<'RS'
+          #[path = "before/native/src/ffi.rs"] mod before;
+          #[path = "after/native/src/ffi.rs"] mod after;
+          use std::{hint::black_box, time::Instant};
+          fn main() {
+              let mut src = vec![0u8; 1 + 1920 * 1080 * 3];
+              for (i, p) in src[1..].chunks_exact_mut(2).enumerate() {
+                  p.copy_from_slice(&((i % 1024) as u16).to_le_bytes());
+              }
+              let mut dst = vec![0; 1920 * 1080 * 3 / 2];
+              let mut reference = Vec::new();
+              let variants: [fn(&[u8], &mut [u8], usize); 2] =
+                  [before::pack_u16_to_u8, after::pack_u16_to_u8];
+              for i in 0..9 {
+                  for j in 0..2 {
+                      let role = (i + j) % 2;
+                      let pack = black_box(variants[role]);
+                      let start = Instant::now();
+                      for _ in 0..16 {
+                          let mut at = 0;
+                          for (w,h) in [(1920,1080), (960,540), (960,540)] {
+                              for y in 0..h {
+                                  pack(&src[1+2*at..1+2*(at+w)], &mut dst[at..at+w], y);
+                                  at += w;
+                              }
+                          }
+                          black_box(&dst);
+                      }
+                      let ms = start.elapsed().as_secs_f64() * 1000.0 / 16.0;
+                      if reference.is_empty() { reference = dst.clone(); }
+                      assert_eq!(dst, reference);
+                      if i > 0 { println!("PACK_MS {role} {ms:.5}"); }
+                      dst.fill(0xff);
+                  }
+              }
+          }
+          RS
+          rustc --edition 2024 -O -A dead-code rows.rs -o rows
+          ./rows
       - name: Build software addons with matched settings and independent random access
         id: addons
         run: |
@@ -41,7 +83,7 @@ jobs:
           for role in before after; do
             export CARGO_TARGET_DIR="$RUNNER_TEMP/target-$role"
             pushd "$role/native"
-            pin=b241b2b0
+            pin=18eee191
             if [ "$role" = before ]; then pin=e22fcd92; fi
             flags=(--locked --no-default-features --features full)
             cargo tree "${flags[@]}" --prefix none -e normal,build > "$RUNNER_TEMP/deps"
@@ -131,7 +173,10 @@ jobs:
                 await player.seek(target,{snapKeyframe:false})
                 const f = await player.nextSegment()
                 const dt = performance.now()-t
-                if (verify) assert.deepEqual(sig(f),truth[i])
+                if (verify) {
+                  assert.deepEqual(sig(f),truth[i])
+                  f.data[0] ^= 0xff
+                }
                 return dt
               }
               const atSeek = process.cpuUsage()
@@ -152,7 +197,12 @@ jobs:
                   }
                 }
               }
-              metrics={first,wall,cpu:(use.user+use.system)/1000,step_p95:elapsed.sort((a,b)=>a-b)[Math.ceil(elapsed.length*0.95)-1],seek,seek_cpu:(seekCpu.user+seekCpu.system)/1000,repeat,back,resume}
+              const hits=[]
+              if (!verify) {
+                await land(158)
+                for(let i=0;i<16;i++) hits.push(await land(158))
+              }
+              metrics={first,wall,cpu:(use.user+use.system)/1000,step_p95:elapsed.sort((a,b)=>a-b)[Math.ceil(elapsed.length*0.95)-1],seek,seek_cpu:(seekCpu.user+seekCpu.system)/1000,repeat,back,resume,repeat_series:verify?null:median(hits)}
             } finally { await player.destroy() }
             if(verify) assert.deepEqual(sig(held), truth[0])
             return metrics
