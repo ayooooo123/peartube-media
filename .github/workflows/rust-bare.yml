@@ -72,8 +72,14 @@ jobs:
           set -euo pipefail
           sha256sum fixtures/crates/player/examples/peartube_probe.mp4
           cmp before/package-lock.json after/package-lock.json
-          (cd after && npm ci --omit=dev --omit=optional --ignore-scripts --no-audit --no-fund)
-          ln -s ../after/node_modules before/node_modules
+          # The direct Node entry points use b4a, not the Android/iOS workspaces.
+          mkdir runtime
+          jq '{name,version,dependencies:{b4a:.dependencies.b4a}}' after/package.json > runtime/package.json
+          jq --slurpfile root runtime/package.json \
+            '{name,version,lockfileVersion,packages:{"":$root[0],"node_modules/b4a":.packages["node_modules/b4a"]}}' \
+            after/package-lock.json > runtime/package-lock.json
+          (cd runtime && npm ci --ignore-scripts --no-audit --no-fund)
+          ln -s runtime/node_modules node_modules
           node --input-type=module - <<'JS' | tee -a "$GITHUB_STEP_SUMMARY"
           import assert from 'node:assert/strict'
           import {readFileSync} from 'node:fs'
@@ -135,7 +141,8 @@ jobs:
               const resume = performance.now()-t
               if (verify) {
                 assert.deepEqual(sig(resumed), truth[158])
-                for(let i=159;i<165;i++) assert.deepEqual(sig(await player.nextSegment()),truth[i])
+                for(let i=159;i<truth.length;i++) assert.deepEqual(sig(await player.nextSegment()),truth[i])
+                assert.ok(!(await player.nextSegment()))
               }
               metrics={first,wall,cpu:(use.user+use.system)/1000,step_p95:elapsed.sort((a,b)=>a-b)[Math.ceil(elapsed.length*0.95)-1],seek,repeat,back,resume}
             } finally { await player.destroy() }
