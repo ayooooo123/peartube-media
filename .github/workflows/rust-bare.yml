@@ -24,12 +24,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ayooooo123/bare-player
-          ref: f75e710438f96ba9ab5f17dc68b0d1e58499c98f
+          ref: e6d56175de536c0c548cfcbe383ba164ca5112b5
           path: after
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: c102515d0462955b19288aa61cd3d483e360e2c1
+          ref: 3524f24746c602b1e04c15e2b3529642206f119a
           path: fixtures
           sparse-checkout: crates/player/examples
           persist-credentials: false
@@ -42,8 +42,9 @@ jobs:
           for role in before after; do
             pushd "$role/native"
             opts=()
-            pin=aa185b0b
+            pin=186306ca
             if [ "$role" = before ]; then
+              pin=aa185b0b
               opts=(--config 'patch.crates-io.oxideav-h264.git="https://github.com/ayooooo123/oxideav-h264"' --config 'patch.crates-io.oxideav-h264.rev="aa185b0b2965da52ee0548258f62199a3a429810"')
               cargo "${opts[@]}" tree -p oxideav-h264 --depth 0
             fi
