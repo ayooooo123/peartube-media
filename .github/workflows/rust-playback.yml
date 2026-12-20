@@ -1,0 +1,91 @@
+name: Rust paced playback
+on:
+  push:
+    branches: [perf/playback-evidence]
+    paths: [.github/workflows/rust-playback.yml]
+permissions:
+  contents: read
+jobs:
+  playback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_BUILD_JOBS: 3
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bc0bc675125a3c9e85a63ec1d9c4de6ad3bbfd6f
+          path: before
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: eb860472ce10d4cc51944543ddff6e661a8ee690
+          path: after
+          persist-credentials: false
+      - name: Build both software players with identical instrumentation
+        run: |
+          set -euo pipefail
+          lscpu | grep -E 'Model name|^CPU\(s\)'; rustc -Vv; uptime
+          driver=crates/deckard-bench/src/main.rs
+          cp after/$driver before/$driver
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          for role in before after; do
+            pushd "$role"
+            git rev-parse HEAD
+            cargo tree --locked -p deckard-bench -e normal,build --prefix none > "$RUNNER_TEMP/deps"
+            grep -E '^oxideav-(av1|h264|h265) ' "$RUNNER_TEMP/deps" | sort -u
+            if grep -Ei '^(ffmpeg|dav1d|libav)' "$RUNNER_TEMP/deps"; then exit 1; fi
+            cargo build --locked --release --bin ptdrive -p deckard-bench --quiet
+            cp "$CARGO_TARGET_DIR/release/ptdrive" ./ptdrive
+            sha256sum ./ptdrive
+            ldd ./ptdrive | tee "$RUNNER_TEMP/links"
+            if grep -Ei 'lib(avcodec|avformat|avutil|dav1d|swscale)' "$RUNNER_TEMP/links"; then exit 1; fi
+            popd
+          done
+      - name: Exercise startup, seek, retained packets and decoded previews
+        working-directory: after
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          cargo test --locked --release --quiet -p player --lib -- probe_tests software_seek_deadline software_seek_only_credits gop_cache_records pip_surface_swap_replays_active_gop --nocapture
+          cargo test --locked --release --quiet -p player --test scrub -- --nocapture
+      - name: Check each presentation timestamp and image before timing
+        run: |
+          set -eu
+          export CLIP="$PWD/before/crates/player/examples/peartube_probe.mp4"
+          sha256sum "$CLIP"
+          for role in before after; do
+            timeout 40 "$role/ptdrive" verify "$CLIP" > "$role/trace"
+            test "$(wc -l < "$role/trace")" = 192
+            test "$(grep -Ec '^[0-9]+ [a-f0-9]{32}$' "$role/trace")" = 192
+            sha256sum "$role/trace"
+          done
+          cmp before/trace after/trace
+          python3 - <<'PY'
+          import statistics, subprocess, os
+          clip = os.environ['CLIP']
+          trace = [(int(ns)/1e9,h) for ns,h in (line.split() for line in open('before/trace'))]
+          def run(role, mode, *args):
+              out = subprocess.run([f'{role}/ptdrive',mode,clip,*args],capture_output=True,text=True,timeout=45)
+              assert out.returncode==0, (out.stdout,out.stderr[-900:])
+              measured = next(s for s in out.stdout.splitlines() if s.startswith('RESULT '))
+              fields = dict(f.split('=',1) for f in measured.split()[1:])
+              if mode == 'play':
+                  assert int(fields['frames'])+int(fields['dropped']) == len(trace), fields
+              if mode in ('open','seek'):
+                  target = float(args[0]) if args else 0
+                  wanted = next((s,h) for s,h in trace if s >= target)
+                  assert abs(float(fields['pts'])-wanted[0]) < 1e-6 and fields['md5']==wanted[1], (wanted,fields)
+              return {k:float(v) for k,v in fields.items() if k not in ('pts','md5')}
+          for args in [('play',),('open',),('seek','1.180'),('seek','2.875'),('decode','145')]:
+              timings={'before':[],'after':[]}
+              for i in range(6):
+                  for role in (('before','after') if i%2==0 else ('after','before')):
+                      sample = run(role,*args)
+                      timings[role].append(sample)
+                      print('SAMPLE',args,role,sample,flush=True)
+              for role,rows in timings.items():
+                  print('MEDIAN',args,role,{k:round(statistics.median(r[k] for r in rows),4) for k in rows[0]},flush=True)
+          PY
