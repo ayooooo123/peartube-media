@@ -108,6 +108,7 @@ use crate::apple::util::{
     annex_b_to_length_prefixed, create_block_buffer_from_bytes, find_atom, parse_avcc,
     parse_hvcc, SendSync,
 };
+use crate::apple::trace::{self, ptrace};
 use crate::backend::{
     Clock, PictureReady, ProducerId, SinkError, VideoControl, VideoError, VideoMode,
     VideoOutput, VideoRequest, VideoSink, VideoTarget,
@@ -1011,9 +1012,11 @@ unsafe impl objc2::RefEncode for OpaqueFigVideoQueue {
 /// `PhotosensitiveMitigation = 1` plist never washes lightning or HDR scenes into `#262626` grey.
 unsafe fn disable_pse_mitigation_on_layer(layer: &AVSampleBufferDisplayLayer) -> bool {
     let Some(syms) = PSE_SYMS.as_ref() else {
+        ptrace!(None, "pse_skip reason=no_private_symbols");
         return true;
     };
     if renderer_path(layer) != RendererPath::Modern {
+        ptrace!(None, "pse_skip reason=legacy_renderer");
         return true;
     }
     objc2::exception::catch(std::panic::AssertUnwindSafe(|| unsafe {
@@ -1021,11 +1024,13 @@ unsafe fn disable_pse_mitigation_on_layer(layer: &AVSampleBufferDisplayLayer) ->
         let sel = objc2::sel!(_copyVideoQueue);
         let responds: bool = objc2::msg_send![&*renderer, respondsToSelector: sel];
         if !responds {
+            ptrace!(None, "pse_skip reason=no_copyVideoQueue");
             return true;
         }
         let vq_raw: *const OpaqueFigVideoQueue = objc2::msg_send![&*renderer, _copyVideoQueue];
         let vq = vq_raw.cast::<CFType>();
         if vq.is_null() {
+            ptrace!(None, "pse_attempt result=no_video_queue");
             return false;
         }
         let mut done = false;
@@ -1062,6 +1067,7 @@ unsafe fn disable_pse_mitigation_on_layer(layer: &AVSampleBufferDisplayLayer) ->
                                             ptr::from_ref(no).cast(),
                                         );
                                         CFRelease(arr);
+                                        ptrace!(None, "pse_attempt result=set_status st={st}");
                                         done = st == 0;
                                     }
                                 }
@@ -1073,9 +1079,15 @@ unsafe fn disable_pse_mitigation_on_layer(layer: &AVSampleBufferDisplayLayer) ->
             }
         }
         CFRelease(vq);
+        if !done {
+            ptrace!(None, "pse_attempt result=not_disabled");
+        }
         done
     }))
-    .unwrap_or(true)
+    .unwrap_or_else(|_| {
+        ptrace!(None, "pse_skip reason=objc_exception");
+        true
+    })
 }
 
 /// Materializes `layer`'s `FigImageQueue` with a 16x16 non-`IOSurface` `DoNotDisplay` prime
@@ -1343,6 +1355,10 @@ impl NativeDecoder {
         if status == 0 {
             Ok(())
         } else {
+            ptrace!(
+                trace::cm_pts(unsafe { sample.presentation_time_stamp() }),
+                "vt_decode_error status={status}"
+            );
             Err(SinkError::Fallback(format!(
                 "VTDecompressionSessionDecodeFrame: {status}"
             )))
@@ -1352,6 +1368,7 @@ impl NativeDecoder {
     fn finish(&self) -> Result<(), SinkError> {
         let status = unsafe { VTDecompressionSessionWaitForAsynchronousFrames(&*self.session) };
         if status != 0 {
+            ptrace!(None, "vt_finish_error status={status}");
             return Err(SinkError::Fallback(format!(
                 "VTDecompressionSessionWaitForAsynchronousFrames: {status}"
             )));
@@ -1363,6 +1380,7 @@ impl NativeDecoder {
     fn retire(mut self) -> Result<(), String> {
         let status = unsafe { VTDecompressionSessionWaitForAsynchronousFrames(&*self.session) };
         unsafe { VTDecompressionSessionInvalidate(&*self.session) };
+        ptrace!(None, "vt_invalidate via=retire wait_status={status}");
         self.retired = true;
         if status != 0 {
             return Err(format!(
@@ -1384,8 +1402,9 @@ impl Drop for NativeDecoder {
         }
         // Best-effort last resort; not proof of successful cleanup.
         unsafe {
-            let _ = VTDecompressionSessionWaitForAsynchronousFrames(&*self.session);
+            let status = VTDecompressionSessionWaitForAsynchronousFrames(&*self.session);
             VTDecompressionSessionInvalidate(&*self.session);
+            ptrace!(None, "vt_invalidate via=drop wait_status={status}");
         }
     }
 }
@@ -1457,6 +1476,7 @@ impl DecodedOutput {
     }
 
     fn publish_failure(&self, msg: String) {
+        ptrace!(None, "decode_failure msg={msg:?}");
         *self.failed.lock() = Some(msg.clone());
         let producer = ProducerId(self.producer.load(Ordering::Acquire));
         let control = self.control.lock().clone();
@@ -1492,6 +1512,7 @@ unsafe extern "C" fn decoded_picture(
     }
     if status != 0 {
         drop(current);
+        ptrace!(trace::cm_pts(timestamp), "vt_callback_error status={status}");
         output.publish_failure(format!("VideoToolbox decoded-picture callback: {status}"));
         return;
     }
@@ -1702,7 +1723,9 @@ impl AppleMain {
     }
 
     pub(crate) fn set_stream_edr(&self, enabled: bool) {
-        self.stream_edr.store(enabled, Ordering::Release);
+        if self.stream_edr.swap(enabled, Ordering::AcqRel) != enabled {
+            ptrace!(None, "stream_edr on={}", u8::from(enabled));
+        }
     }
 
     pub(crate) fn is_renderer_ready(&self) -> bool {
@@ -2064,6 +2087,7 @@ impl AppleMain {
                 return;
             }
             this.pse_disabled.store(false, Ordering::Release);
+            ptrace!(None, "layer_flush remove_image={}", u8::from(remove_displayed_image));
             let res = objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
             let disarm_ready = this.media_ready_armed.swap(false, Ordering::AcqRel);
             this.renderer_ready.store(true, Ordering::Release);
@@ -2236,10 +2260,30 @@ impl AppleMain {
             }
             this.renderer_ready.store(true, Ordering::Release);
 
-            let want_edr =
-                this.stream_edr.load(Ordering::Acquire) || unsafe { sample_needs_edr(&sample) };
+            let tracing = trace::enabled();
+            let stream_edr = this.stream_edr.load(Ordering::Acquire);
+            let want_edr = stream_edr || unsafe { sample_needs_edr(&sample) };
             if this.edr_applied.swap(want_edr, Ordering::AcqRel) != want_edr {
                 unsafe { super::set_layer_edr(&layer_for_enqueue.0, want_edr) };
+                if tracing {
+                    // Recomputed only here so the untraced path keeps its short-circuit.
+                    let sample_edr = unsafe { sample_needs_edr(&sample) };
+                    let cause = match (stream_edr, sample_edr) {
+                        (true, true) => "stream+sample",
+                        (true, false) => "stream",
+                        (false, true) => "sample",
+                        (false, false) => "neither",
+                    };
+                    trace::emit(
+                        Some(pts),
+                        format_args!(
+                            "edr_set on={} cause={cause} stream_edr={} sample_edr={}",
+                            u8::from(want_edr),
+                            u8::from(stream_edr),
+                            u8::from(sample_edr)
+                        ),
+                    );
+                }
             }
 
             if !this.pse_disabled.load(Ordering::Acquire) {
@@ -2251,6 +2295,12 @@ impl AppleMain {
                         prime_and_disable_pse_mitigation_on_layer(&layer_for_enqueue.0)
                     }
                 };
+                ptrace!(
+                    Some(pts),
+                    "pse_result ok={} stage={}",
+                    u8::from(ok),
+                    if already_enqueued { "pre_enqueue" } else { "prime" }
+                );
                 if ok {
                     this.pse_disabled.store(true, Ordering::Release);
                 }
@@ -2263,10 +2313,15 @@ impl AppleMain {
             }));
 
             if enqueued.is_ok() {
-                if !this.pse_disabled.load(Ordering::Acquire)
-                    && unsafe { disable_pse_mitigation_on_layer(&layer_for_enqueue.0) }
-                {
-                    this.pse_disabled.store(true, Ordering::Release);
+                if tracing {
+                    trace::note_enqueued(pts);
+                }
+                if !this.pse_disabled.load(Ordering::Acquire) {
+                    let ok = unsafe { disable_pse_mitigation_on_layer(&layer_for_enqueue.0) };
+                    ptrace!(Some(pts), "pse_result ok={} stage=post_enqueue", u8::from(ok));
+                    if ok {
+                        this.pse_disabled.store(true, Ordering::Release);
+                    }
                 }
                 {
                     let mut state = mailbox_cb.lock();
@@ -2367,6 +2422,7 @@ impl AppleMain {
         }
 
         self.layer_lease.lock().start_unbind(self.sink_id);
+        ptrace!(None, "unbind_start sink={}", self.sink_id);
         let ticket = self.acquire_cleanup_slot();
 
         let layer_for_unbind = SendSync(self.layer.0.clone());
@@ -2387,9 +2443,16 @@ impl AppleMain {
             this.renderer_ready.store(true, Ordering::Release);
             let res = objc2::exception::catch(std::panic::AssertUnwindSafe(|| unsafe {
                 this.pse_disabled.store(false, Ordering::Release);
-                if this.edr_applied.swap(false, Ordering::AcqRel) {
+                let edr_was = this.edr_applied.swap(false, Ordering::AcqRel);
+                if edr_was {
                     super::set_layer_edr(&layer_for_unbind.0, false);
                 }
+                ptrace!(
+                    None,
+                    "unbind_layer sink={} edr_was={} edr=0",
+                    this.sink_id,
+                    u8::from(edr_was)
+                );
                 if let Some(obs) = observer {
                     NSNotificationCenter::defaultCenter().removeObserver(obs.0.as_ref());
                 }
@@ -2442,6 +2505,7 @@ impl AppleMain {
                 }
             }));
             if res.is_err() {
+                ptrace!(None, "unbind_error sink={} reason=objc_exception", this.sink_id);
                 this.layer_lease.lock().finish_unbind(this.sink_id, false);
                 this.complete_ticket(ticket, Err("Obj-C exception during unbind".into()));
             }
