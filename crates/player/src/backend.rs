@@ -228,6 +228,9 @@ impl<'a> PcmSlice<'a> {
 /// Audio output. Native sinks consume [`PcmSlice`] directly at full integer or
 /// float precision; legacy callers may still push normalized `f32`.
 pub trait AudioSink: Send {
+    /// Set before either PCM or compressed output opens. Only real-time
+    /// playback may skip samples that the output clock has passed.
+    fn set_realtime(&mut self, _realtime: bool) {}
     /// Configures the output for `f32` PCM. Called by legacy callers or
     /// the default [`Self::open_pcm`] delegation.
     fn open(&mut self, sample_rate: u32, layout: ChannelLayout) -> Result<(), SinkError>;

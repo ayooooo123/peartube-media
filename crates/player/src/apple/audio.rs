@@ -520,7 +520,10 @@ pub struct AppleAudioSink {
     pending_frames: usize,
     pending_start_ticks: i64,
     clock_anchor: SampleClockAnchor,
+    realtime: bool,
     catching_up: bool,
+    #[cfg(test)]
+    last_enqueued: Option<CFRetained<CMSampleBuffer>>,
     format_desc: Option<CFRetained<CMAudioFormatDescription>>,
     ready: ReadyFlag,
     ready_armed: Arc<AtomicBool>,
@@ -578,7 +581,10 @@ impl AppleAudioSink {
             pending_frames: 0,
             pending_start_ticks: 0,
             clock_anchor: SampleClockAnchor::default(),
+            realtime: false,
             catching_up: false,
+            #[cfg(test)]
+            last_enqueued: None,
             format_desc: None,
             ready,
             ready_armed: Arc::new(AtomicBool::new(false)),
@@ -613,7 +619,7 @@ impl AppleAudioSink {
         if lead > rate * MAX_AHEAD_SECS {
             return Playout::Wait;
         }
-        if lead >= 0 || (!self.catching_up && lead >= -(rate * MAX_LAG_MS / 1000)) {
+        if !self.realtime || lead >= 0 || (!self.catching_up && lead >= -(rate * MAX_LAG_MS / 1000)) {
             return Playout::Ready(0);
         }
         // With a moving clock every coalesced batch can start in the past
@@ -853,6 +859,17 @@ impl AppleAudioSink {
         }
     }
 
+    fn enqueue(&mut self, sample: CFRetained<CMSampleBuffer>) {
+        unsafe {
+            let renderer: &AVSampleBufferAudioRenderer = &self.audio_renderer;
+            let _: () = objc2::msg_send![renderer, enqueueSampleBuffer: &*sample];
+        }
+        #[cfg(test)]
+        {
+            self.last_enqueued = Some(sample);
+        }
+    }
+
     /// Queue the playable suffix at its original media time.
     fn emit_pending(&mut self, trim: usize) -> Result<(), SinkError> {
         if self.pending_frames == 0 || self.pending_bytes.is_empty() {
@@ -917,11 +934,7 @@ impl AppleAudioSink {
         // SAFETY: Create-rule function returned +1; the sample buffer holds
         // its own retain on `block` and `format_desc`.
         let sample = unsafe { CFRetained::from_raw(NonNull::new_unchecked(raw)) };
-
-        unsafe {
-            let renderer: &AVSampleBufferAudioRenderer = &self.audio_renderer;
-            let _: () = objc2::msg_send![renderer, enqueueSampleBuffer: &*sample];
-        }
+        self.enqueue(sample);
         self.clock_anchor.commit(out_ticks, reanchor, frames);
         self.catching_up = false;
         self.anchor_synchronizer(pts_cm);
@@ -947,6 +960,10 @@ impl AppleAudioSink {
 }
 
 impl AudioSink for AppleAudioSink {
+    fn set_realtime(&mut self, realtime: bool) {
+        self.realtime = realtime;
+    }
+
     fn open(&mut self, sample_rate: u32, layout: ChannelLayout) -> Result<(), SinkError> {
         self.open_pcm(sample_rate, layout, PcmFormat::F32, AudioOutputMode::Auto)
     }
@@ -1272,10 +1289,7 @@ impl AudioSink for AppleAudioSink {
         }
         // SAFETY: Create-rule function returned +1.
         let sample = unsafe { CFRetained::from_raw(NonNull::new_unchecked(raw)) };
-        unsafe {
-            let renderer: &AVSampleBufferAudioRenderer = &self.audio_renderer;
-            let _: () = objc2::msg_send![renderer, enqueueSampleBuffer: &*sample];
-        }
+        self.enqueue(sample);
         self.clock_anchor.commit(out_ticks, reanchor, frames as usize);
         self.catching_up = false;
         self.anchor_synchronizer(pts_cm);
@@ -1570,8 +1584,7 @@ mod tests {
         assert_eq!(clock.now(), expected, "synchronizer did not reach the requested media time");
     }
 
-    #[test]
-    fn overdue_audio_without_a_flush_notification_restarts_at_media_time() {
+    fn stereo_sink(realtime: bool) -> AppleAudioSink {
         let sync = unsafe { AVSampleBufferRenderSynchronizer::new() };
         let renderer = unsafe { AVSampleBufferAudioRenderer::new() };
         let proto: Retained<ProtocolObject<dyn objc2_av_foundation::AVQueuedSampleBufferRendering>> =
@@ -1584,9 +1597,99 @@ mod tests {
             CFRetained::from_raw(NonNull::new_unchecked(Retained::into_raw(tb)))
         };
         let clock = Arc::new(AppleClock::from_timebase(timebase));
-        let mut sink = AppleAudioSink::new(sync.clone(), renderer, clock.clone(), Arc::new(Mutex::new(None)));
+        let mut sink = AppleAudioSink::new(sync, renderer, clock, Arc::new(Mutex::new(None)));
+        sink.set_realtime(realtime);
         sink.open(48_000, ChannelLayout::Stereo).unwrap();
+        sink
+    }
 
+    // Inspect the same CoreMedia object handed to the renderer, not the
+    // input slice or the sink's accounting of how much it submitted.
+    fn submitted(sink: &AppleAudioSink) -> (i64, Vec<u8>) {
+        let sample = sink.last_enqueued.as_ref().expect("no buffer submitted");
+        // SAFETY: the retained sample owns its block. Copy exactly the
+        // reported byte count to a live, equally sized destination.
+        unsafe {
+            let pts = sample.presentation_time_stamp();
+            let block = sample.data_buffer().unwrap();
+            let mut bytes = vec![0u8; block.data_length()];
+            let dst = NonNull::new(bytes.as_mut_ptr()).unwrap().cast();
+            assert_eq!(block.copy_data_bytes(0, bytes.len(), dst), 0);
+            (pts.value * 48_000 / i64::from(pts.timescale), bytes)
+        }
+    }
+
+    fn delayed_sink(realtime: bool) -> AppleAudioSink {
+        let mut sink = stereo_sink(realtime);
+        assert_eq!(sink.write(&[0.0; 4800 * 2], Duration::ZERO).unwrap(), 4800);
+        sink.playing = true;
+        hold_renderer_at(&sink.synchronizer, &sink.clock, 1000);
+        sink.last_enqueued = None;
+        sink
+    }
+
+    #[test]
+    fn delayed_non_realtime_write_preserves_every_sample() {
+        let mut sink = delayed_sink(false);
+        let pcm = [0.25f32; 4800 * 2];
+        assert_eq!(sink.write(&pcm, Duration::from_millis(100)).unwrap(), 4800);
+        assert!(sink.last_enqueued.is_some(), "discarded delayed non-realtime audio");
+        let (ticks, bytes) = submitted(&sink);
+        assert_eq!(ticks, 4800);
+        assert!(bytes.iter().copied().eq(pcm.into_iter().flat_map(f32::to_ne_bytes)));
+    }
+
+    fn open_ac3(sink: &mut AppleAudioSink) -> Vec<u8> {
+        use oxideav_core::{AudioFrame, CodecId, CodecParameters, Frame, SampleFormat};
+
+        let mut params = CodecParameters::audio(CodecId::new("ac3"));
+        params.sample_rate = Some(48_000);
+        params.channels = Some(2);
+        params.sample_format = Some(SampleFormat::S16);
+        params.bit_rate = Some(192_000);
+        let mut encoder = codecs::context().codecs.first_encoder(&params).unwrap();
+        encoder.send_frame(&Frame::Audio(AudioFrame {
+            samples: 1536,
+            pts: Some(0),
+            data: vec![vec![0; 1536 * 2 * 2]],
+        })).unwrap();
+        let packet = encoder.receive_packet().unwrap().data;
+        assert!(sink.open_compressed_with_mode(&params, &packet, AudioOutputMode::Passthrough).unwrap());
+        packet
+    }
+
+    #[test]
+    fn expired_compressed_packet_does_not_reach_renderer() {
+        let mut sink = delayed_sink(true);
+        let packet = open_ac3(&mut sink);
+        assert!(sink.write_packet(&packet, Duration::from_millis(100), 1536).unwrap());
+        assert!(sink.last_enqueued.is_none(), "submitted expired compressed packet");
+        assert_eq!(sink.clock_anchor.emitted_frames, 0);
+        assert!(sink.catching_up);
+    }
+
+    #[test]
+    fn overlapping_compressed_packet_keeps_all_bytes_and_pts() {
+        let mut sink = delayed_sink(true);
+        // Enter catch-up independently of how the compressed path discards.
+        assert_eq!(sink.write(&[0.0; 4800 * 2], Duration::from_millis(100)).unwrap(), 4800);
+        assert!(sink.catching_up && sink.last_enqueued.is_none());
+        let packet = open_ac3(&mut sink);
+        // A 32 ms access unit straddles the playhead by 16 ms on each side.
+        assert!(sink.write_packet(&packet, Duration::from_millis(984), 1536).unwrap());
+        assert!(sink.last_enqueued.is_some(), "discarded overlapping compressed packet");
+        let (ticks, bytes) = submitted(&sink);
+        assert_eq!(ticks, 984 * 48);
+        assert_eq!(bytes, packet);
+        assert_eq!(sink.clock_anchor.emitted_frames, 1536);
+        assert!(!sink.catching_up);
+    }
+
+    #[test]
+    fn overdue_audio_without_a_flush_notification_restarts_at_media_time() {
+        let mut sink = stereo_sink(true);
+        let sync = sink.synchronizer.clone();
+        let clock = sink.clock.clone();
         let set_time = |ms| hold_renderer_at(&sync, &clock, ms);
         let pcm = [0.0f32; 4800 * 2];
         let ms = Duration::from_millis;
@@ -1637,12 +1740,19 @@ mod tests {
         assert_eq!(sink.write(chunk, ms(507_219)).unwrap(), 960);
         sink.open(48_000, ChannelLayout::Stereo).unwrap();
         assert_eq!(sink.clock_anchor.emitted_frames, 0);
-        for i in 0..5 {
-            set_time(510_000 + i * 20);
-            assert_eq!(sink.write(chunk, ms(510_010 + i as u64 * 20)).unwrap(), 960);
+        let ramp: Vec<f32> = (0..4800 * 2).map(|i| i as f32 / 16384.0).collect();
+        for (i, part) in ramp.chunks_exact(960 * 2).enumerate() {
+            set_time(510_000 + i as i64 * 20);
+            assert_eq!(sink.write(part, ms(510_010 + i as u64 * 20)).unwrap(), 960);
         }
         assert_eq!(sink.clock_anchor.anchor_ticks, Some(510_080 * 48));
         assert_eq!(sink.clock_anchor.emitted_frames, 1440);
+        let (ticks, bytes) = submitted(&sink);
+        assert_eq!(ticks, 510_080 * 48);
+        assert!(
+            bytes.into_iter().eq(ramp[3360 * 2..].iter().copied().flat_map(f32::to_ne_bytes)),
+            "trimmed the wrong PCM samples"
+        );
         assert_eq!(sink.clock.now(), Some(ms(510_080)));
         assert!(sink.take_recovery_position().is_none());
     }
@@ -1666,7 +1776,7 @@ mod tests {
         let clock = Arc::new(AppleClock::from_timebase(tb_cf));
         let slot: super::super::PlaybackSlot = Arc::new(Mutex::new(None));
         let mut sink = AppleAudioSink::new(sync.clone(), renderer.clone(), clock.clone(), slot);
-
+        sink.set_realtime(true);
         sink.open(48_000, ChannelLayout::Stereo).unwrap();
         sink.play();
         #[cfg(target_os = "macos")]

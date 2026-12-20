@@ -2383,6 +2383,7 @@ fn run_audio_thread(
     retired: Arc<AtomicBool>,
     start_at: Option<Duration>,
 ) {
+    sink.set_realtime(realtime);
     let mut decoder_params = stream.params.clone();
     if decoder_params.codec_id.as_str() == "midi" {
         if let Some(path) = &shared.soundfont {
