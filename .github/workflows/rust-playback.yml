@@ -14,15 +14,17 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
       CARGO_PROFILE_RELEASE_LTO: 'off'
       CARGO_PROFILE_RELEASE_DEBUG: 0
+      CARGO_PROFILE_RELEASE_STRIP: 'false'
+      STREAMS: av1-hd av1-4k
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: bc0bc675125a3c9e85a63ec1d9c4de6ad3bbfd6f
+          ref: a47436678a3617909d55dbfd9b0d599e2508d2b8
           path: before
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: 3524f24746c602b1e04c15e2b3529642206f119a
+          ref: 6190e55534ed06b2784af3367a40afed79f0b348
           path: after
           persist-credentials: false
       - name: Build both software players with identical instrumentation
@@ -30,23 +32,18 @@ jobs:
           set -euo pipefail
           lscpu | grep -E 'Model name|^CPU\(s\)'; rustc -Vv; uptime
           driver=crates/deckard-bench/src/main.rs
-          cp after/$driver before/$driver
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          cmp after/$driver before/$driver
           for role in before after; do
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/target-$role"
             pushd "$role"
             git rev-parse HEAD
-            opts=()
-            pin=186306ca
-            if [ "$role" = before ]; then
-              pin=aa185b0b
-              opts=(--config 'patch.crates-io.oxideav-h264.git="https://github.com/ayooooo123/oxideav-h264"' --config 'patch.crates-io.oxideav-h264.rev="aa185b0b2965da52ee0548258f62199a3a429810"')
-              cargo "${opts[@]}" tree -p oxideav-h264 --depth 0
-            fi
-            cargo "${opts[@]}" tree --locked -p deckard-bench -e normal,build --prefix none > "$RUNNER_TEMP/deps"
-            grep -E "^oxideav-h264 .*#$pin" "$RUNNER_TEMP/deps"
+            pin=d05d38a2
+            if [ "$role" = before ]; then pin=e22fcd92; fi
+            cargo tree --locked -p deckard-bench -e normal,build --prefix none > "$RUNNER_TEMP/deps"
+            grep -E "^oxideav-av1 .*#$pin" "$RUNNER_TEMP/deps"
             grep -E '^oxideav-(av1|h264|h265) ' "$RUNNER_TEMP/deps" | sort -u
             if grep -Ei '^(ffmpeg|dav1d|libav)' "$RUNNER_TEMP/deps"; then exit 1; fi
-            cargo "${opts[@]}" build --locked --release --bin ptdrive -p deckard-bench --quiet
+            cargo build --locked --release --bin ptdrive -p deckard-bench --quiet
             cp "$CARGO_TARGET_DIR/release/ptdrive" ./ptdrive
             sha256sum ./ptdrive
             ldd ./ptdrive | tee "$RUNNER_TEMP/links"
@@ -57,7 +54,7 @@ jobs:
       - name: Exercise startup, seek, retained packets and decoded previews
         working-directory: after
         run: |
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target-after"
           cargo test --locked --release --quiet -p player --lib -- decoder_threads_tests probe_tests software_seek_deadline software_seek_only_credits gop_cache_records pip_surface_swap_replays_active_gop --nocapture
           cargo test --locked --release --quiet -p player --test scrub -- --nocapture
       - name: Check each presentation timestamp and image before timing
@@ -85,7 +82,7 @@ jobs:
               identity = None
               for rep in range(repeats):
                   for role in roles if rep%2==0 else roles[::-1]:
-                      out = subprocess.run([f'{role}/ptdrive',*args[:1],clip,*args[1:]],capture_output=True,text=True,timeout=240)
+                      out = subprocess.run(['/usr/bin/time','-f','%M','-o','rss',f'{role}/ptdrive',*args[:1],clip,*args[1:]],capture_output=True,text=True,timeout=240)
                       assert out.returncode==0, (name,role,args,out.stdout,out.stderr[-900:])
                       measured = next(s for s in out.stdout.splitlines() if s.startswith('RESULT '))
                       fields = dict(f.split('=',1) for f in measured.split()[1:])
@@ -111,12 +108,15 @@ jobs:
                           print('CHECK',name,args,identity,flush=True)
                       assert identity==signature, (name,role,args,identity,signature)
                       sample = {k:float(v) for k,v in fields.items()}
+                      sample['peak_mib'] = int(Path('rss').read_text()) / 1024
                       timings[role].append(sample)
                       print('SAMPLE',name,args,role,sample,flush=True)
               for role,rows in timings.items():
                   print('MEDIAN',name,args,role,{k:round(statistics.median(r[k] for r in rows),4) for k in rows[0]},flush=True)
-          for args in [('play',),('open',),('seek','1.180'),('seek','2.875'),('decode','145'),('resume','1.180')]:
-              measure('preview',os.environ['CLIP'],trace_for(Path('before/trace')),args,6)
+          streams = os.environ['STREAMS'].split()
+          if 'preview' in streams:
+              for args in [('play',),('open',),('seek','1.180'),('seek','2.875'),('decode','145'),('resume','1.180')]:
+                  measure('preview',os.environ['CLIP'],trace_for(Path('before/trace')),args,6)
           # Gnattu, Jellyfin Test Videos (CC BY-SA 4.0). Download the originals, no re-encode.
           sources = {
               'avc-hd': ('SDR/AVC/Test Jellyfin 1080p AVC 3M.mp4','30f19d65b19f606f5352deb956843692cb6cee9a5bcfb43fce549f94e3bd29ce'),
@@ -127,7 +127,10 @@ jobs:
               'av1-4k': ('HDR/HDR10/AV1/Test Jellyfin 4K AV1 HDR10 40M.mp4','b103cb6d6bd86750a7c8d79d1b8f1632618ba5c53a82a49d659f81f176f8b55a')
           }
           failures = []
+          assert streams and set(streams) <= {*sources,'preview'}
           for name,(filename,expected) in sources.items():
+              if name not in streams:
+                  continue
               try:
                   url = 'https://repo.jellyfin.org/test-videos/'+quote(filename)
                   clip = Path(name+'.mp4').resolve()
@@ -135,23 +138,33 @@ jobs:
                   with clip.open('rb') as src:
                       assert hashlib.file_digest(src,'sha256').hexdigest()==expected, url
                   print('SOURCE',name,url,expected,flush=True)
-                  trace = None
-                  if name.endswith('-hd'):
-                      for role in roles:
-                          with Path(role,'trace').open('wb') as f:
-                              subprocess.run([f'{role}/ptdrive','verify',clip],check=True,stdout=f,timeout=300)
-                      data = Path('before/trace').read_bytes()
-                      assert data==Path('after/trace').read_bytes()
-                      trace = trace_for(Path('before/trace'))
-                      assert trace[-1][0]>29 and all(re.fullmatch('[a-f0-9]{32}',h) for _,h in trace)
-                      print('TRACE',name,len(trace),trace[0][0],trace[-1][0],hashlib.sha256(data).hexdigest(),flush=True)
-                  for args in [('decode','180' if trace else '60'),('open',),('seek','5.391')]:
+                  for role in roles:
+                      with Path(role,'trace').open('wb') as f:
+                          subprocess.run([f'{role}/ptdrive','verify',clip],check=True,stdout=f,timeout=420)
+                  data = Path('before/trace').read_bytes()
+                  assert data==Path('after/trace').read_bytes()
+                  trace = trace_for(Path('before/trace'))
+                  assert trace[-1][0]>29 and all(re.fullmatch('[a-f0-9]{32}',h) for _,h in trace)
+                  print('TRACE',name,len(trace),trace[0][0],trace[-1][0],hashlib.sha256(data).hexdigest(),flush=True)
+                  hd = name.endswith('-hd')
+                  for args in [('decode','180' if hd else '60'),('open',),('seek','5.391'),('resume','5.391')]:
                       measure(name,clip,trace,args,4)
-                  if trace:
-                      measure(name,clip,trace,('resume','5.391'),4)
+                  if hd:
                       measure(name,clip,trace,('play',),4)
               except Exception:
                   traceback.print_exc()
                   failures.append(name)
           assert not failures, failures
           PY
+      - name: Sample CPU on a separate untimed pass
+        run: |
+          set -euo pipefail
+          gprofng --version
+          for stream in $STREAMS; do
+            if [ "$stream" = preview ]; then continue; fi
+            n=180
+            if [[ "$stream" == *-4k ]]; then n=60; fi
+            gprofng collect app -p 3 -o "$stream.er" ./after/ptdrive decode "$PWD/$stream.mp4" "$n"
+            echo "PROFILE $stream"
+            gprofng display text -limit 45 -functions "$stream.er" | c++filt
+          done
