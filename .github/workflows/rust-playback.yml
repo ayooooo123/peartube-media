@@ -22,7 +22,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: c102515d0462955b19288aa61cd3d483e360e2c1
+          ref: 3524f24746c602b1e04c15e2b3529642206f119a
           path: after
           persist-credentials: false
       - name: Build both software players with identical instrumentation
@@ -36,10 +36,10 @@ jobs:
             pushd "$role"
             git rev-parse HEAD
             opts=()
-            pin=1371fd18
+            pin=186306ca
             if [ "$role" = before ]; then
-              pin=f69f6857
-              opts=(--config 'patch.crates-io.oxideav-h264.git="https://github.com/ayooooo123/oxideav-h264"' --config 'patch.crates-io.oxideav-h264.rev="f69f6857c71f2982a1b1b0ac36b66e5dccb316dc"')
+              pin=aa185b0b
+              opts=(--config 'patch.crates-io.oxideav-h264.git="https://github.com/ayooooo123/oxideav-h264"' --config 'patch.crates-io.oxideav-h264.rev="aa185b0b2965da52ee0548258f62199a3a429810"')
               cargo "${opts[@]}" tree -p oxideav-h264 --depth 0
             fi
             cargo "${opts[@]}" tree --locked -p deckard-bench -e normal,build --prefix none > "$RUNNER_TEMP/deps"
@@ -58,7 +58,7 @@ jobs:
         working-directory: after
         run: |
           export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
-          cargo test --locked --release --quiet -p player --lib -- probe_tests software_seek_deadline software_seek_only_credits gop_cache_records pip_surface_swap_replays_active_gop --nocapture
+          cargo test --locked --release --quiet -p player --lib -- decoder_threads_tests probe_tests software_seek_deadline software_seek_only_credits gop_cache_records pip_surface_swap_replays_active_gop --nocapture
           cargo test --locked --release --quiet -p player --test scrub -- --nocapture
       - name: Check each presentation timestamp and image before timing
         run: |
@@ -83,12 +83,15 @@ jobs:
               fields = dict(f.split('=',1) for f in measured.split()[1:])
               if mode == 'play':
                   assert int(fields['frames'])+int(fields['dropped']) == len(trace), fields
-              if mode in ('open','seek'):
+              if mode in ('open','seek','resume'):
                   target = float(args[0]) if args else 0
-                  wanted = next((s,h) for s,h in trace if s >= target)
-                  assert abs(float(fields['pts'])-wanted[0]) < 1e-6 and fields['md5']==wanted[1], (wanted,fields)
-              return {k:float(v) for k,v in fields.items() if k not in ('pts','md5')}
-          for args in [('play',),('open',),('seek','1.180'),('seek','2.875'),('decode','145')]:
+                  i = next(i for i,(s,h) in enumerate(trace) if s >= target)
+                  for offset in range(2 if mode == 'resume' else 1):
+                      prefix = 'next_' if offset else ''
+                      s,h = trace[i+offset]
+                      assert abs(float(fields[prefix+'pts'])-s) < 1e-6 and fields[prefix+'md5']==h, (s,h,fields)
+              return {k:float(v) for k,v in fields.items() if k not in ('pts','md5','next_pts','next_md5')}
+          for args in [('play',),('open',),('seek','1.180'),('seek','2.875'),('decode','145'),('resume','1.180')]:
               timings={'before':[],'after':[]}
               for i in range(6):
                   for role in (('before','after') if i%2==0 else ('after','before')):
