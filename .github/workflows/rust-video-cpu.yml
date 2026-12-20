@@ -14,8 +14,8 @@ jobs:
       matrix:
         include:
           - codec: av1
-            before: d05d38a22862107377cfb8629670f172bc40a8ad
-            after: b241b2b0a3a4e127290d7eada6642f8c71ef96b2
+            before: b241b2b0a3a4e127290d7eada6642f8c71ef96b2
+            after: 18eee19159ed03f7aa2d53693b68f6bfdfdc733e
     env:
       CODEC: ${{ matrix.codec }}
       CARGO_BUILD_JOBS: 3
@@ -75,6 +75,8 @@ jobs:
             av1)
               cargo build -q --locked --release --example gop_bench
               check --lib -- ref_planes::tests
+              check --lib -- cdef::tests::
+              check --lib -- cdef::simd_tests::
               check --test fixture_conformance -- profile_2_yuv422_10bit profile_2_yuv422_12bit cfl_tu_overhang_10bit bottom_overhang_inter film_grain_gop
               check --lib -- inter_pred::tests
               check --lib -- walker_reconstructs_ encoder::inter_predict::tests
