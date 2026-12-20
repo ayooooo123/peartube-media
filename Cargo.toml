@@ -207,7 +207,7 @@ oxideav-flv = { git = "https://github.com/ayooooo123/oxideav-flv", rev = "a24c4b
 oxideav-g711 = { git = "https://github.com/OxideAV/oxideav-g711", rev = "494244ea491257a2a120394d0a2022a0cb14bb98" }
 oxideav-h261 = { git = "https://github.com/ayooooo123/oxideav-h261", rev = "833e178aac89b6db78cbc52de13f99229a76cdd6" }
 oxideav-h263 = { git = "https://github.com/ayooooo123/oxideav-h263", rev = "a8652597d2c6b41fe17988ebd07ffa251ed4155c" }
-oxideav-h264 = { git = "https://github.com/ayooooo123/oxideav-h264", rev = "58d8d037ae470b2d056be053433c343699cb2e39" }
+oxideav-h264 = { git = "https://github.com/ayooooo123/oxideav-h264", rev = "1371fd1845fc9d9a71fe465543f66017afe35ab2" }
 oxideav-h265 = { git = "https://github.com/ayooooo123/oxideav-h265", rev = "31d3b493595e5769e45a6f36076e374f94289a2c" }
 oxideav-http = { git = "https://github.com/ayooooo123/oxideav-http", rev = "047f76161cbd960e5cff918df59c28d2224ba795" }
 oxideav-iff = { git = "https://github.com/ayooooo123/oxideav-iff", rev = "fa6119eb5c3478208fdef52821b367e5082192f0" }

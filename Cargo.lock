@@ -1386,7 +1386,7 @@ dependencies = [
 [[package]]
 name = "oxideav-h264"
 version = "0.1.12"
-source = "git+https://github.com/ayooooo123/oxideav-h264?rev=58d8d037ae470b2d056be053433c343699cb2e39#58d8d037ae470b2d056be053433c343699cb2e39"
+source = "git+https://github.com/ayooooo123/oxideav-h264?rev=1371fd1845fc9d9a71fe465543f66017afe35ab2#1371fd1845fc9d9a71fe465543f66017afe35ab2"
 dependencies = [
  "oxideav-core",
  "thiserror 2.0.21",
