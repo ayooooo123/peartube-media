@@ -1,0 +1,105 @@
+name: Rust H264 motion and recovery
+on:
+  push:
+    branches: [perf/playback-evidence]
+    paths: [.github/workflows/rust-h264.yml]
+permissions:
+  contents: read
+jobs:
+  motion:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_BUILD_JOBS: 3
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ayooooo123/oxideav-h264
+          ref: f69f6857c71f2982a1b1b0ac36b66e5dccb316dc
+          path: before
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ayooooo123/oxideav-h264
+          ref: 1371fd1845fc9d9a71fe465543f66017afe35ab2
+          path: after
+          persist-credentials: false
+      - name: Match the core and encoder, test random access and motion prediction
+        run: |
+          set -euo pipefail
+          lscpu | grep -E 'Model name|^CPU\(s\)'; rustc -Vv; uptime
+          mkdir -p .cargo
+          cat > .cargo/config.toml <<'TOML'
+          [patch.crates-io]
+          oxideav-core = { git = "https://github.com/ayooooo123/oxideav-core", rev = "d6a7bbe05e08f05888d395995da9ec724e08d1dc" }
+          TOML
+          cd after
+          cargo generate-lockfile
+          if cargo tree -p oxideav-core --depth 0 | grep -qv d6a7bbe0; then
+            cargo update -p 'registry+https://github.com/rust-lang/crates.io-index#oxideav-core' --precise 0.1.43
+          fi
+          cargo tree --locked -p oxideav-core --depth 0 | grep d6a7bbe0
+          cp Cargo.lock ../before/Cargo.lock
+          check() {
+            cargo test -q --locked --release "$@" | tee "$RUNNER_TEMP/test-output"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/test-output"
+          }
+          check --lib -- recovery::tests random_access_ separate_planes_inherit failed_or_incomplete_entry a_complementary_pair bottom_crop_preserves luma_and_chroma_match_reference_interpolators b_pyramid_emits p_skip_with_empty p_8x8_with_b_direct b_skip_with_two inter_mb_records_mv
+          check --test integration_random_access --test output_format
+          check --test integration_threads -- budget_change_and_reset_mid_stream x264_p_b_stream_is_thread_invariant mbaff_stream_is_thread_invariant corrupted_streams_are_thread_invariant
+          check --test integration_b_partitions --test integration_b_partitions_cabac --test integration_b_8x8_mixed -- self_roundtrip mixed_path_exercised
+          cargo build --quiet --locked --release --example decode_bench --example encode_bench
+          cd ../before
+          cargo build --quiet --locked --release --example decode_bench
+      - name: Compare all planes, CPU and elapsed time for motion and residuals
+        run: |
+          set -euo pipefail
+          sha256sum {before,after}/target/release/examples/decode_bench
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import hashlib, os, re, resource, statistics, subprocess, time
+          from pathlib import Path
+          driver = 'target/release/examples/decode_bench'
+          def cpu():
+              r = resource.getrusage(resource.RUSAGE_CHILDREN)
+              return r.ru_utime + r.ru_stime
+          def decode(role, nthreads, n, verify=False):
+              args = [f'{role}/{driver}', 'video.h264', str(nthreads)]
+              if verify: args.append('all.yuv')
+              start, t = cpu(), time.perf_counter()
+              result = subprocess.run(args, capture_output=True, text=True, timeout=90)
+              seconds, cost = time.perf_counter()-t, cpu()-start
+              assert result.returncode == 0 and f'frames={n} ' in result.stderr, result.stderr[-1200:]
+              if verify:
+                  with open('all.yuv','rb') as f:
+                      assert os.fstat(f.fileno()).st_size == w*h*3*n//2
+                      return hashlib.file_digest(f,'sha256').hexdigest()
+              return (cost*1000/n, seconds*1000/n)
+          for w,h,n,reps in [(1920,1080,16,2),(3840,2160,10,1)]:
+              with open('move.yuv','wb') as f:
+                  image = [bytes(18+((x*11+y*7+(x//9^y//5)*37)%216) for x in range(256)) for y in range(256)]
+                  for frame in range(n):
+                      for scale in [1,2,2]:
+                          for y in range(h//scale):
+                              x = (frame * (2+(y//64)%3) + scale) % 256
+                              row = image[(y+frame//2)%256]
+                              f.write((row * (2+w//scale//256))[x:x+w//scale])
+              subprocess.run(['after/target/release/examples/encode_bench','move.yuv',str(w),str(h),'qp=26','effort=0','cabac=true','bframes=2','threads=3','gop=60','group.h264'], check=True, timeout=240)
+              raw = Path('group.h264').read_bytes()*reps
+              Path('video.h264').write_bytes(raw)
+              count = n*reps
+              print('INPUT',w,h,count,hashlib.sha256(raw).hexdigest(),flush=True)
+              truth = decode('before', 1, count, True)
+              for workers in (1,4):
+                  for role in ('before','after'):
+                      assert decode(role,workers,count,True) == truth
+                  print('VERIFIED', w,h,workers,truth,flush=True)
+                  times = {'before':[], 'after':[]}
+                  for i in range(6):
+                      for role in (('before','after') if i%2==0 else ('after','before')):
+                          times[role].append(decode(role, workers, count))
+                  for role,values in times.items():
+                      med = [statistics.median(column) for column in zip(*values)]
+                      print('RESULT',w,h,workers,role,'cpu_ms/frame %.4f wall_ms/frame %.4f fps %.2f'%(*med,1000/med[1]),'samples',[[round(v,3) for v in row] for row in values],flush=True)
+          PY
