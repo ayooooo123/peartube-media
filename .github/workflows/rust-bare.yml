@@ -71,6 +71,9 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum fixtures/crates/player/examples/peartube_probe.mp4
+          cmp before/package-lock.json after/package-lock.json
+          (cd after && npm ci --omit=dev --omit=optional --ignore-scripts --no-audit --no-fund)
+          ln -s ../after/node_modules before/node_modules
           node --input-type=module - <<'JS' | tee -a "$GITHUB_STEP_SUMMARY"
           import assert from 'node:assert/strict'
           import {readFileSync} from 'node:fs'
