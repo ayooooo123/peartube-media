@@ -1467,6 +1467,70 @@ mod tests {
         assert_eq!(next, [1, 2]);
     }
 
+    fn sparse_file() -> (std::path::PathBuf, std::fs::File) {
+        use std::sync::atomic::AtomicUsize;
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("source-{}-{n}.bin", std::process::id()));
+        let file = std::fs::File::create_new(&path).unwrap();
+        file.set_len(64 * 1024 * 1024).unwrap();
+        (path, file)
+    }
+
+    fn local_bytes(file_uri: bool) -> ReadAheadSource {
+        let (path, mut file) = sparse_file();
+        file.write_all(b"head").unwrap();
+        file.seek(SeekFrom::Start(16 * 1024 * 1024)).unwrap();
+        file.write_all(b"jump").unwrap();
+        drop(file);
+        let prefix = if file_uri { "file://" } else { "" };
+        let reader = open_source(&format!("{prefix}{}", path.display()));
+        std::fs::remove_file(path).unwrap();
+        reader.unwrap()
+    }
+
+    #[test]
+    fn local_file_reads_only_the_requested_prefix_after_open_and_seek() {
+        let mut source = local_bytes(true);
+        for (pos, size, marker) in [(0, 96 * 1024, b"head"), (16 * 1024 * 1024, 160 * 1024, b"jump")] {
+            if pos != 0 {
+                assert_eq!(source.seek(SeekFrom::Start(pos)).unwrap(), pos);
+            }
+            let mut prefix = vec![0; size];
+            source.read_exact(&mut prefix).unwrap();
+            assert_eq!(&prefix[..4], marker);
+            let head = source.shared.state.lock().head_pos;
+            assert_eq!(head - pos, size as u64, "file read beyond the requested prefix");
+        }
+    }
+
+    fn parked_file_head(source: &ReadAheadSource, min_head: u64) -> u64 {
+        const MIB: u64 = 1024 * 1024;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut state = source.shared.state.lock();
+        // While filling, the worker only unlocks the ring with `io` set.
+        while state.io || state.head_pos < min_head {
+            assert!(Instant::now() < deadline, "file refill stalled at {}", state.head_pos);
+            source.shared.consumer_cv.wait_until(&mut state, deadline);
+        }
+        let ahead = state.head_pos - state.cur_pos;
+        assert!(ahead <= 24 * MIB, "file prefetched {ahead} bytes ahead of the reader");
+        assert!(ahead >= 23 * MIB, "refill left only {ahead} bytes ahead of the reader");
+        state.head_pos
+    }
+
+    #[test]
+    fn local_file_bounds_prefetch_and_refills_before_the_window_runs_dry() {
+        const MIB: u64 = 1024 * 1024;
+        let mut source = local_bytes(false);
+        let mut block = vec![0; MIB as usize];
+        source.read_exact(&mut block).unwrap();
+        assert_eq!(&block[..4], b"head");
+        let head = parked_file_head(&source, 24 * MIB);
+        source.read_exact(&mut block).unwrap();
+        parked_file_head(&source, head + MIB);
+    }
+
     #[test]
     fn ring_resumes_reading_after_refill_hysteresis_while_preserving_tail_keep() {
         let keep = RING_CAPACITY / 8;
