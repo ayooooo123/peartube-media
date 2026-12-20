@@ -13,12 +13,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - codec: h265
-            before: ea42a02242c4b12a2533d675272fb6a5cc4e4f66
-            after: 5a53acc98f203a42e09faaa32b229c885cd13f1e
           - codec: av1
-            before: 2962a72ac0e70a79c02bf4937293db549906eea0
-            after: e22fcd925df5477d7786cafdd829f150e8b0bea3
+            before: e22fcd925df5477d7786cafdd829f150e8b0bea3
+            after: d05d38a22862107377cfb8629670f172bc40a8ad
     env:
       CODEC: ${{ matrix.codec }}
       CARGO_BUILD_JOBS: 3
@@ -77,6 +74,8 @@ jobs:
               ;;
             av1)
               cargo build -q --locked --release --example gop_bench
+              check --lib -- ref_planes::tests
+              check --test fixture_conformance -- profile_2_yuv422_10bit profile_2_yuv422_12bit cfl_tu_overhang_10bit bottom_overhang_inter film_grain_gop
               check --lib -- symbol_decoder::tests inter_pred::tests::block_inter_prediction inter_pred::tests::whole_sample_chroma
               check --lib -- dequantize_step1 coefficients_gate_open coefficients_tx
               check --test decode_inter_tiles --test decode_frame_parallel
