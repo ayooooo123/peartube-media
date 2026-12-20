@@ -6,7 +6,12 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+video-fixture = ["dep:oxideav-h264", "dep:oxideav-mkv"]
+
 [dependencies]
 audio-trim = { path = "../audio-trim" }
 oxideav-core.workspace = true
+oxideav-h264 = { workspace = true, optional = true }
+oxideav-mkv = { workspace = true, optional = true }
 md5 = "0.7"

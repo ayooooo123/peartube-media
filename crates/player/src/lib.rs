@@ -24,8 +24,6 @@ mod declick;
 mod pixpack;
 
 pub mod clock;
-#[cfg(feature = "ffmpeg")]
-pub mod ffmpeg;
 #[forbid(unsafe_code)]
 pub mod engine;
 #[forbid(unsafe_code)]

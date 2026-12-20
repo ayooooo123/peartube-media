@@ -12,15 +12,6 @@ use player::{Headless, Player, PlayerOptions};
 
 pub struct PtPlayer(Player);
 
-/// Keep the timed player and the shipped-size library on the same backend.
-pub fn decoder_context() -> oxideav_core::RuntimeContext {
-    let mut ctx = oxideav_core::RuntimeContext::new();
-    #[cfg(feature = "ffmpeg")]
-    player::ffmpeg::register(&mut ctx);
-    codecs::register_all(&mut ctx);
-    ctx
-}
-
 /// Opens `url` (a path, `file://` or `http://`) and starts playing.
 ///
 /// # Safety
@@ -28,7 +19,7 @@ pub fn decoder_context() -> oxideav_core::RuntimeContext {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pt_open(url: *const c_char) -> *mut PtPlayer {
     let Ok(url) = unsafe { CStr::from_ptr(url) }.to_str() else { return std::ptr::null_mut() };
-    let player = Player::open(url, Headless::new(), Arc::new(decoder_context()), PlayerOptions::default(), |_| {});
+    let player = Player::open(url, Headless::new(), Arc::new(codecs::context()), PlayerOptions::default(), |_| {});
     Box::into_raw(Box::new(PtPlayer(player)))
 }
 

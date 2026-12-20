@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::panic::AssertUnwindSafe;
@@ -13,7 +14,7 @@ use parking_lot::{Condvar, Mutex, MutexGuard};
 use oxideav_core::{
     ChannelLayout, CodecParameters, DecodedFrame, Decoder, Demuxer, Frame, MediaType, Packet, PacketMetadata,
     ProbeData, RuntimeContext, OutputParamsWatch, SampleFormat, StreamInfo, TimeBase, VideoFrame, VideoPicture,
-    PROBE_SCORE_EXTENSION,
+    MAX_PROBE_SCORE, PROBE_SCORE_EXTENSION,
 };
 
 mod aspect;
@@ -1106,7 +1107,7 @@ fn run_player_pipeline(
             }
         }
     } else {
-        let container = match probe_container(ext_hint.as_deref(), &mut source, &shared) {
+        let container = match probe_container(ext_hint.as_deref(), &mut source, ctx, &shared.stopped) {
             Ok(c) => c,
             Err(e) => {
                 if !shared.stopped.load(Ordering::SeqCst) {
@@ -1776,45 +1777,93 @@ fn extension_from_url(url: &str) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
-/// Probes the first 256 KiB of `source` and rewinds it to the start (the
-/// read-ahead ring still holds those bytes, so the demuxer re-reads them
-/// without another request).
+/// Do not wait for a quarter MiB of a slow stream when just its header
+/// identifies the container. Weak or conflicting probes need the full window.
 fn probe_container(
     ext: Option<&str>,
-    source: &mut ReadAheadSource,
-    shared: &SharedState,
+    source: &mut (impl std::io::Read + std::io::Seek),
+    ctx: &RuntimeContext,
+    stopped: &AtomicBool,
 ) -> Result<String, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let ctx = &*shared.ctx;
-    // One read returns what has arrived so far, which over a P2P stream can
-    // be a few bytes: fill the buffer (or reach the end) before probing.
-    let mut probe_buf = vec![0u8; 256 * 1024];
+    const FULL: usize = 256 * 1024;
+    let mut buf = vec![0; 4096];
     let mut n = 0;
-    while n < probe_buf.len() {
-        if shared.stopped.load(Ordering::SeqCst) {
-            return Err("stopped".into());
+    let candidates = loop {
+        // A peer can deliver a few bytes at a time. A short read isn't EOF.
+        while n < buf.len() {
+            if stopped.load(Ordering::SeqCst) {
+                return Err("stopped".into());
+            }
+            match source.read(&mut buf[n..]) {
+                Ok(0) => break,
+                Ok(read) => n += read,
+                Err(e) => return Err(format!("failed to read for probe: {e}")),
+            }
         }
-        match source.read(&mut probe_buf[n..]) {
-            Ok(0) => break,
-            Ok(read) => n += read,
-            Err(e) => return Err(format!("failed to read for probe: {e}")),
+        let ranked = ctx.containers.probe_candidates(&ProbeData { buf: &buf[..n], ext });
+        if n < buf.len() || n == FULL
+            || (ranked.first().is_some_and(|c| c.score == MAX_PROBE_SCORE)
+                && ranked.get(1).is_none_or(|c| c.score < MAX_PROBE_SCORE))
+        {
+            break ranked;
+        }
+        buf.resize(FULL, 0);
+    };
+    source.rewind().map_err(|e| format!("failed to rewind after probing: {e}"))?;
+    candidates.first().filter(|c| c.score >= PROBE_SCORE_EXTENSION).map(|c| c.name)
+        .or_else(|| ext.and_then(|e| ctx.containers.container_for_extension(e)))
+        .map(str::to_owned)
+        .ok_or_else(|| "no container claims this input".into())
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    use std::io::{Cursor, Read, Seek, SeekFrom};
+
+    // No EOF at the boundary: asking for more than the available header
+    // would wait for the next network delivery.
+    struct Header(Cursor<Vec<u8>>);
+
+    impl std::io::Read for Header {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(37);
+            match self.0.read(&mut buf[..n])? {
+                0 => Err(std::io::ErrorKind::WouldBlock.into()),
+                read => Ok(read),
+            }
         }
     }
-    source
-        .seek(SeekFrom::Start(0))
-        .map_err(|e| format!("failed to rewind after probing: {e}"))?;
-    probe_buf.truncate(n);
 
-    let probe_data = ProbeData {
-        buf: &probe_buf,
-        ext,
-    };
-    let candidates = ctx.containers.probe_candidates(&probe_data);
-    let by_extension = ext.and_then(|e| ctx.containers.container_for_extension(e));
-    match (candidates.first(), by_extension) {
-        (Some(c), _) if c.score >= PROBE_SCORE_EXTENSION => Ok(c.name.to_string()),
-        (_, Some(name)) => Ok(name.to_string()),
-        _ => Err("no container claims this input".into()),
+    impl Seek for Header {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+
+    #[test]
+    fn decisive_header_does_not_wait_for_the_body() {
+        let mut header = b"\0\0\0\x18ftypisom".to_vec();
+        header.resize(4096, 0);
+        let mut input = Header(Cursor::new(header));
+        let ctx = codecs::context();
+        let format = probe_container(Some("mkv"), &mut input, &ctx, &AtomicBool::new(false)).unwrap();
+        assert_eq!(format, "mp4");
+        let mut bytes = [0; 8];
+        input.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes[4..], b"ftyp");
+    }
+
+    #[test]
+    fn inconclusive_prefix_waits_for_late_signature_and_rewinds() {
+        let mut ctx = RuntimeContext::new();
+        ctx.containers.register_probe("weak", |_| PROBE_SCORE_EXTENSION);
+        ctx.containers.register_probe("late", |p| if p.buf.last() == Some(&42) { MAX_PROBE_SCORE } else { 0 });
+        let mut bytes = vec![0; 8193];
+        bytes[8192] = 42;
+        let mut input = Cursor::new(bytes);
+        assert_eq!(probe_container(None, &mut input, &ctx, &AtomicBool::new(false)).unwrap(), "late");
+        assert_eq!(input.position(), 0);
     }
 }
 
@@ -1888,6 +1937,10 @@ fn run_demux_loop(run: &mut Run<'_>) {
     let mut eof = false;
     let mut full = false;
     let mut captions = captions::Captions::new(run);
+    // Only a change to an audio stream can start a refresh. In particular
+    // a video-only source never needs a hash of every compressed packet.
+    let can_refresh_audio = run.current_video.is_some()
+        && run.streams.iter().any(|s| s.params.media_type == MediaType::Audio);
     // The pixel's shape, when the setup bytes did not carry it: streams that
     // send their headers inline have it in the first video packets.
     let mut shape = find_stream(run.streams, run.current_video)
@@ -2039,8 +2092,8 @@ fn run_demux_loop(run: &mut Run<'_>) {
                         }
                     }
                 }
-                if pipe == Some(Pipe::Video)
-                    || run.subtitle_read_ahead.iter().any(|(index, _)| *index == stream_id)
+                if can_refresh_audio && (pipe == Some(Pipe::Video)
+                    || run.subtitle_read_ahead.iter().any(|(index, _)| *index == stream_id))
                 {
                     run.last_non_audio = Some(packet_fence(&packet.packet));
                 }
@@ -4097,7 +4150,7 @@ impl ActiveGopCache {
         }
     }
 
-    fn record(&mut self, queued: &QueuedPacket, time_base: TimeBase) {
+    fn record(&mut self, queued: Cow<'_, QueuedPacket>, time_base: TimeBase) {
         let random_access = queued.packet.flags.keyframe || queued.metadata.container_keyframe;
         let charge = packet_charge(&queued.packet, &queued.metadata);
         let pts = queued
@@ -4109,7 +4162,7 @@ impl ActiveGopCache {
         if random_access {
             if charge <= GOP_CACHE_MAX_BYTES {
                 self.state = GopCacheState::Active {
-                    packets: vec![queued.clone()],
+                    packets: vec![queued.into_owned()],
                     bytes: charge,
                     last_pts: pts,
                 };
@@ -4120,7 +4173,7 @@ impl ActiveGopCache {
         }
         if let GopCacheState::Active { packets, bytes, last_pts } = &mut self.state {
             if packets.len() < GOP_CACHE_MAX_PACKETS && *bytes + charge <= GOP_CACHE_MAX_BYTES {
-                packets.push(queued.clone());
+                packets.push(queued.into_owned());
                 *bytes += charge;
                 if let Some(p) = pts {
                     *last_pts = Some(last_pts.map_or(p, |prev| prev.max(p)));
@@ -5385,7 +5438,7 @@ fn run_video_thread(
                         let report = |dry| shared.pipe_starved(Pipe::Video, dry);
                         match lane.pop(seen_seek, &demux_cv, woken, &mut starved, report) {
                             Pop::Packet(p) => {
-                                session.gop_cache.record(&p, stream.time_base);
+                                session.gop_cache.record(Cow::Borrowed(&p), stream.time_base);
                                 p
                             }
                             Pop::Wake => continue,
@@ -5762,6 +5815,10 @@ fn step_video_phase(
                 }
             }
 
+            // Platform sinks take ownership and a restart packet may be
+            // retained across a preview. Otherwise software only borrows
+            // the input, so give the original allocation to the GOP cache.
+            let mut cache_after_send = false;
             let QueuedPacket { packet, metadata } =
                 if let Some(queued) = session.retained_packet.take() {
                     queued
@@ -5785,7 +5842,11 @@ fn step_video_phase(
                     let report = |dry| shared.pipe_starved(Pipe::Video, dry);
                     match lane.pop(seen_seek, demux_cv, woken, starved, report) {
                         Pop::Packet(p) => {
-                            session.gop_cache.record(&p, stream.time_base);
+                            if session.target_compressed || session.need_keyframe {
+                                session.gop_cache.record(Cow::Borrowed(&p), stream.time_base);
+                            } else {
+                                cache_after_send = true;
+                            }
                             p
                         }
                         Pop::Wake => return PhaseStep::Continue(VideoPhase::Feeding(feeding)),
@@ -6041,6 +6102,9 @@ fn step_video_phase(
                     if let Some(pts) = packet.pts {
                         session.scrub.skipped(stream.time_base.seconds_of(pts));
                     }
+                    if cache_after_send {
+                        session.gop_cache.record(Cow::Owned(QueuedPacket { packet, metadata }), stream.time_base);
+                    }
                     return PhaseStep::Continue(VideoPhase::Feeding(feeding));
                 }
                 // Carry packet PTS for untimed decoded pictures.
@@ -6053,6 +6117,9 @@ fn step_video_phase(
                     let decoder = session.sw_decoder.as_mut().unwrap();
                     std::panic::catch_unwind(AssertUnwindSafe(|| decoder.send_packet(&packet)))
                 };
+                if cache_after_send {
+                    session.gop_cache.record(Cow::Owned(QueuedPacket { packet, metadata }), stream.time_base);
+                }
                 match send_res {
                     Ok(Ok(())) => {
                         session.need_keyframe = false;
@@ -8914,7 +8981,7 @@ mod platform_sw_fallback_tests {
         // Non-keyframe before first keyframe is ignored.
         let mut p0 = make_keyframe_packet(0);
         p0.packet.flags.keyframe = false;
-        cache.record(&p0, tb);
+        cache.record(Cow::Borrowed(&p0), tb);
         assert!(!cache.drain_into_replay(&mut replay));
 
         // Keyframe + dependent frames are retained in decode order.
@@ -8923,9 +8990,9 @@ mod platform_sw_fallback_tests {
         p1.packet.flags.keyframe = false;
         let mut p2 = make_keyframe_packet(166);
         p2.packet.flags.keyframe = false;
-        cache.record(&k1, tb);
-        cache.record(&p1, tb);
-        cache.record(&p2, tb);
+        cache.record(Cow::Borrowed(&k1), tb);
+        cache.record(Cow::Owned(p1), tb);
+        cache.record(Cow::Owned(p2), tb);
         assert_eq!(cache.last_pts(), Some(Duration::from_millis(166)));
         assert!(cache.drain_into_replay(&mut replay));
         assert_eq!(replay.len(), 3);
@@ -8935,7 +9002,7 @@ mod platform_sw_fallback_tests {
 
         // Next keyframe starts a fresh GOP.
         let k2 = make_keyframe_packet(200);
-        cache.record(&k2, tb);
+        cache.record(Cow::Owned(k2), tb);
         assert!(cache.drain_into_replay(&mut replay));
         assert_eq!(replay.len(), 1);
         assert_eq!(replay[0].packet.pts, Some(200));
@@ -8944,13 +9011,13 @@ mod platform_sw_fallback_tests {
         for i in 1..=GOP_CACHE_MAX_PACKETS {
             let mut dep = make_keyframe_packet(200 + i as i64);
             dep.packet.flags.keyframe = false;
-            cache.record(&dep, tb);
+            cache.record(Cow::Owned(dep), tb);
         }
         assert!(!cache.drain_into_replay(&mut replay));
 
         // Subsequent keyframe restores active caching.
         let k3 = make_keyframe_packet(5_000);
-        cache.record(&k3, tb);
+        cache.record(Cow::Borrowed(&k3), tb);
         assert!(cache.drain_into_replay(&mut replay));
         assert_eq!(replay.len(), 1);
         assert_eq!(replay[0].packet.pts, Some(5_000));

@@ -1,13 +1,14 @@
 //! The player side of the Deckard A/B (`run.sh`; `ffdrive.c` is the FFmpeg
 //! side, with the same modes and output). Drives the engine as an app does,
-//! on the headless backend, unpaced (`realtime: false`), and prints one
-//! `RESULT key=value ...` line.
+//! on the headless backend. Only `play` runs at the media clock's rate.
 //!
 //!   ptdrive open   <url>             open to the first video frame shown
 //!   ptdrive seek   <url> <seconds>   exact seek on an open playback: request
 //!                                    to the first frame shown at or after it
 //!   ptdrive decode <url> <frames>    playback rate and CPU over `frames`
 //!                                    frames after the warm-up
+//!   ptdrive play   <url>             first frame, CPU, drops and pacing to EOF
+//!   ptdrive verify <url>             PTS and hash of every frame, untimed
 //!
 //! `decoded` counts the frames the video decoder output in the measured span
 //! (a counting wrapper around the registered factory), the same count
@@ -29,7 +30,7 @@ use player::{Event, Headless, Player, PlayerOptions};
 const COUNTED: [&str; 4] = ["av1", "h264", "h265", "hevc"];
 /// Their factories in the player's own registry.
 static ORIGINAL: LazyLock<[Option<DecoderFactory>; 4]> = LazyLock::new(|| {
-    let stock = pt_engine::decoder_context();
+    let stock = codecs::context();
     COUNTED.map(|id| stock.codecs.implementations(&CodecId::new(id)).iter().find_map(|imp| imp.make_decoder))
 });
 /// When each counted decoder output a video frame (CLOCK_MONOTONIC ns, the
@@ -161,11 +162,57 @@ fn fail(why: &str) -> ! {
     std::process::exit(1)
 }
 
+/// No polling or frame hashing in the paced measurement. Include opening,
+/// drain and shutdown in CPU time; check pixels in a separate pass.
+fn playback(url: &str, verify: bool) {
+    let ctx = Arc::new(codecs::context());
+    let backend = Headless::new();
+    if !verify {
+        backend.set_frame_md5_limit(Some(0));
+    }
+    let cpu = cpu_ms();
+    let start = current_monotonic_ns();
+    let player = Player::open(url, backend.clone(), ctx,
+        PlayerOptions { realtime: !verify, ..PlayerOptions::default() }, |_| {});
+    let state = player.wait();
+    drop(player);
+    let wall_ms = (current_monotonic_ns() - start) as f64 / 1e6;
+    let cpu_ms = cpu_ms() - cpu;
+    if let Some(e) = state.error {
+        fail(&e);
+    }
+    if !state.ended {
+        fail("incomplete_playback");
+    }
+    let capture = backend.capture();
+    let v = capture.video.first().filter(|v| !v.pts.is_empty()).unwrap_or_else(|| fail("no_video_frame"));
+    if verify {
+        for (pts, hash) in v.pts.iter().zip(&v.frame_md5) {
+            println!("{} {hash}", pts.as_nanos());
+        }
+        return;
+    }
+    // Compare with each actual PTS interval, including variable frame rates.
+    let mut errors: Vec<_> = v.shown_at.windows(2).zip(v.pts.windows(2)).map(|(wall, pts)| {
+        let expected = pts[1].as_nanos() as i128 - pts[0].as_nanos() as i128;
+        (i128::from(wall[1] - wall[0]) - expected).unsigned_abs()
+    }).collect();
+    if errors.is_empty() {
+        fail("need_two_frames");
+    }
+    errors.sort_unstable();
+    let p95 = errors[(errors.len() * 95).div_ceil(100) - 1];
+    println!("RESULT first_ms={:.3} wall_ms={wall_ms:.3} cpu_ms={cpu_ms:.3} frames={} dropped={} jitter_p95_ms={:.3} jitter_max_ms={:.3}",
+        (v.shown_at[0] - start) as f64 / 1e6, v.pts.len(), state.dropped_frames,
+        p95 as f64 / 1e6, *errors.last().unwrap() as f64 / 1e6);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or_else(|| fail("usage: ptdrive open|seek|decode <url> [seconds|frames]"));
+    let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or_else(|| fail("usage: ptdrive open|seek|decode|play|verify <url> [seconds|frames]"));
     let url = arg(2);
     match arg(1) {
+        "play" | "verify" => playback(url, arg(1) == "verify"),
         "open" => {
             let run = Run::open(url, 1);
             if !run.wait(|frames, _, _| frames >= 1) {

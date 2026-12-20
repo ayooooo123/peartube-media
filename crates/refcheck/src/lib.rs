@@ -20,6 +20,8 @@ use std::process::Command;
 use std::sync::Mutex;
 
 pub mod trim_fixture;
+#[cfg(feature = "video-fixture")]
+pub mod video_fixture;
 
 /// Registers codecs and containers into a context, e.g. `oxideav_mkv::register`.
 pub type Registrar = fn(&mut RuntimeContext);

@@ -74,10 +74,7 @@ def run_one(work, side, mode, url, arg, memory, log):
     load = os.getloadavg()[0]
     with open(log, "w") as err, open(log + ".out", "w+") as out:
         t0 = time.monotonic()
-        env = None
-        if side == "pt" and os.environ.get("PT_FFMPEG") == "1":
-            env = dict(os.environ, LD_LIBRARY_PATH=os.path.join(work, "stock", "lib"))
-        p = subprocess.Popen(cmd, stdout=out, stderr=err, env=env)
+        p = subprocess.Popen(cmd, stdout=out, stderr=err)
         rss = pss = 0
         status = rusage = None
         deadline = t0 + 1800
@@ -168,7 +165,7 @@ def run_all(work, n, only):
     server, port = start_server(work, here)
     path = os.path.join(work, "results.json")
     db = {"runs": {}, "meta": {}}
-    backend = "stock libavcodec" if os.environ.get("PT_FFMPEG") == "1" else "Rust"
+    backend = "Rust"
     if only and os.path.exists(path):
         previous = json.load(open(path))
         if previous["meta"].get("backend") == backend and previous["meta"].get("n") == n:
@@ -340,8 +337,7 @@ def report(work):
         "",
     ]
     if native:
-        out.append("Opt-in build: the engine uses stock libavcodec for H.264 and HEVC, and libdav1d for AV1. "
-                   "Linux size includes the engine and its linked FFmpeg libraries.")
+        out.append("Archived external-decoder experiment. These results do not measure the Rust decoders.")
         out.append("")
     out.append(f"Machine: {meta.get('cpu')} ({meta.get('nproc')} threads), software decode on both sides. "
                f"n = {meta.get('n')} per side per case, alternating order, medians.")
