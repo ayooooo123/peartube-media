@@ -1,0 +1,145 @@
+name: Rust video CPU comparison
+on:
+  push:
+    branches: [perf/playback-evidence]
+    paths: [.github/workflows/rust-video-cpu.yml]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - codec: h264
+            before: 6b7b7c447b3e79bc2e0cc81bb1b7635240ac4054
+            after: 58d8d037ae470b2d056be053433c343699cb2e39
+          - codec: h265
+            before: 9d3748154579bfd72d9b6f949ff3dcbdfed90e0a
+            after: 31d3b493595e5769e45a6f36076e374f94289a2c
+          - codec: av1
+            before: 687a4cfc27c6a2229cb2a2d59b09c50d8b8a0aa7
+            after: 70a8e3440fa3b5bf9f0b8a694b175ff2cc808670
+    env:
+      CODEC: ${{ matrix.codec }}
+      CARGO_BUILD_JOBS: 3
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      CARGO_PROFILE_RELEASE_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ayooooo123/oxideav-${{ matrix.codec }}
+          ref: ${{ matrix.before }}
+          path: before
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ayooooo123/oxideav-${{ matrix.codec }}
+          ref: ${{ matrix.after }}
+          path: after
+          persist-credentials: false
+      - name: Build matching release drivers and test the candidate
+        run: |
+          set -euo pipefail
+          lscpu | grep -E 'Model name|^CPU\(s\)'; rustc -Vv; uptime
+          mkdir -p .cargo
+          cat > .cargo/config.toml <<'TOML'
+          [patch.crates-io]
+          oxideav-core = { git = "https://github.com/ayooooo123/oxideav-core", rev = "d6a7bbe05e08f05888d395995da9ec724e08d1dc" }
+          TOML
+          for role in before after; do
+            pushd "$role"
+            git rev-parse HEAD
+            if [ "$role" = before ]; then
+              cargo generate-lockfile
+              if cargo tree -p oxideav-core --depth 0 | grep -qv d6a7bbe0; then
+                cargo update -p 'registry+https://github.com/rust-lang/crates.io-index#oxideav-core' --precise 0.1.43
+              fi
+            else
+              cp ../before/Cargo.lock Cargo.lock
+            fi
+            cargo tree --locked -p oxideav-core --depth 0 | grep d6a7bbe0
+            cargo build -q --locked --release --example decode_bench
+            popd
+          done
+          cd after
+          check() {
+            cargo test -q --release --locked "$@" | tee "$RUNNER_TEMP/test-output"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/test-output"
+          }
+          case "$CODEC" in
+            h264)
+              check --lib -- bottom_crop_preserves_reference_rows_and_transfers_disposable_samples cropping_keeps_wide_samples_little_endian output_frame_is_the_cropping_rectangle field_output_applies_frame_and_field_cropping
+              check --test output_format
+              check --test integration_threads -- budget_change_and_reset_mid_stream x264_p_b_stream_is_thread_invariant mbaff_stream_is_thread_invariant corrupted_streams_are_thread_invariant
+              ;;
+            h265)
+              check --lib -- merge
+              check --test annexb_intra_fixtures --test annexb_tool_axes
+              check --test threaded_decode -- staged_fixtures_decode_identically_under_any_budget registry_pyramid_stream_decodes_identically_per_packet
+              ;;
+            av1)
+              check --lib -- inter_pred::tests::block_inter_prediction inter_pred::tests::whole_sample_chroma
+              check --test fixture_conformance -- ext_444_10bit_inter_decodes_byte_exact self_encoded_segmented_10bit_gop_decodes_byte_exact self_encoded_10bit_film_grain_gop_decodes_byte_exact show_existing_frame_decodes_byte_exact scaled_reference_gop_decodes_byte_exact superres_inter_gop_decodes_byte_exact
+              check --test stream_params -- every_size_change_is_announced_once_for_every_worker_budget
+              ;;
+          esac
+      - name: Compare complete output and process CPU on alternating runs
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, re, resource, statistics, subprocess, time
+          from pathlib import Path
+          codec = os.environ['CODEC']
+          base = Path('before/tests')
+          exe = {role: f'{role}/target/release/examples/decode_bench' for role in ['before', 'after']}
+          if codec == 'h264':
+              source = base/'fixtures/x264_testsrc_128x96_25f.h264'
+              stream = Path('closed.h264')
+              stream.write_bytes(source.read_bytes()*24)
+              inputs = [stream]
+          elif codec == 'h265':
+              inputs = [base/'fixture_bytes'/f'{s}.hevc' for s in ['r453-tree-pyramid-refs3-tmvp-qp29','r453-lowdelay-b-refs4-tmvp-qp29','r456-pyramid-rdoq-sdh-tu2-wp-wpp-qp30']]
+          else:
+              inputs = sorted((base/'fixtures/stream_params').glob('*.ivf'))
+          assert inputs
+          for p in inputs: print(p, hashlib.sha256(p.read_bytes()).hexdigest())
+          def cpu():
+              r = resource.getrusage(resource.RUSAGE_CHILDREN)
+              return r.ru_utime + r.ru_stime
+          def run(role, threads, reps, verify=False):
+              args = [exe[role], *map(str, inputs)]
+              if codec == 'h264':
+                  args += [str(threads)]
+                  if verify: args += ['output.yuv']
+              else:
+                  args += ['au' if codec == 'h265' else 'stream=1', f'threads={threads}', f'repeat={reps}']
+              c0, t0 = cpu(), time.perf_counter()
+              out = subprocess.run(args, capture_output=True, text=True, timeout=60)
+              wall, used = time.perf_counter()-t0, cpu()-c0
+              text = out.stderr + out.stdout
+              assert out.returncode == 0, text[-1000:]
+              if codec == 'h264':
+                  frames = int(re.search(r'frames=(\d+)', text)[1]); assert frames == 600, text
+                  digest = hashlib.sha256(Path('output.yuv').read_bytes()).hexdigest() if verify else None
+                  identity = [(frames, digest)]
+              else:
+                  identity = re.findall(r'(\d+) frame\(s\) (\d+x\d+).*?digest ([0-9a-f]+)', text)
+                  assert len(identity) == len(inputs) and all(int(x[0]) for x in identity), text[-2000:]
+              return identity, used*1000, wall*1000
+          for threads in (1, 4):
+              truth = run('before', threads, 1, True)[0]
+              assert run('after', threads, 1, True)[0] == truth
+              print('verified', codec, threads, truth, flush=True)
+              reps = {'av1': 10, 'h265': 20, 'h264': 1}[codec]
+              observations = {'before': [], 'after': []}
+              for n in range(8):
+                  for role in (['before','after'] if n%2 == 0 else ['after','before']):
+                      identity, cpu_ms, wall_ms = run(role, threads, reps)
+                      if codec != 'h264': assert identity == truth
+                      observations[role].append((cpu_ms,wall_ms))
+              for role, rows in observations.items():
+                  print('RESULT',codec,threads,role,'reps',reps,'cpu_ms %.3f wall_ms %.3f'%tuple(map(statistics.median,zip(*rows))), 'runs', [[round(x,2) for x in row] for row in rows],flush=True)
+          PY
