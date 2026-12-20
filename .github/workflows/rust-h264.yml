@@ -17,13 +17,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ayooooo123/oxideav-h264
-          ref: aa185b0b2965da52ee0548258f62199a3a429810
+          ref: c6d0089e0d871c5aa94014a016ecbbc52f56c3e0
           path: before
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: ayooooo123/oxideav-h264
-          ref: c6d0089e0d871c5aa94014a016ecbbc52f56c3e0
+          ref: 186306cafd1807465969e4d8c76a0c9dcfafeba7
           path: after
           persist-credentials: false
       - name: Match the core and encoder, test random access and motion prediction
@@ -47,6 +47,9 @@ jobs:
             grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/test-output"
           }
           check --lib -- h264_decoder::tests recovery::tests ref_list::tests ref_store::tests mc::tests reconstruct::tests bitstream::tests cabac::tests cabac_ctx::tests
+          check --lib -- macroblock_layer::tests
+          check --test integration_cabac_422 --test integration_cabac_444_8x8 -- self_roundtrip_bit_exact
+          check --test integration_cabac_ipcm
           check --test integration_random_access --test output_format --test fuzz_oracle_regressions
           check --test integration_threads -- budget_change_and_reset_mid_stream x264_p_b_stream_is_thread_invariant mbaff_stream_is_thread_invariant corrupted_streams_are_thread_invariant fuzz_regressions_are_thread_invariant
           check --test integration_b_partitions --test integration_b_partitions_cabac --test integration_b_8x8_mixed -- self_roundtrip mixed_path_exercised
