@@ -17,9 +17,9 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use objc2_core_media::{CMTime, CMTimeFlags};
@@ -32,6 +32,8 @@ static LAST_PTS_NS: AtomicU64 = AtomicU64::new(u64::MAX);
 /// CLOCK_MONOTONIC ms of the last heartbeat line; 0 = none yet.
 static LAST_HB_MS: AtomicU64 = AtomicU64::new(0);
 const HEARTBEAT_MS: u64 = 1000;
+/// Set after the first failed append, so a full disk reports once, not per frame.
+static WRITE_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Appends one trace line when `PEARTUBE_PLAYER_TRACE` is set; arguments are
 /// not evaluated otherwise. First argument: the event's frame PTS (`Option<Duration>`).
@@ -46,7 +48,16 @@ pub(crate) use ptrace;
 
 fn resolve(var: Option<OsString>) -> Option<File> {
     let path = var.filter(|p| !p.is_empty())?;
-    OpenOptions::new().create(true).append(true).open(path).ok()
+    match OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(file) => Some(file),
+        Err(e) => {
+            eprintln!(
+                "[peartube-apple] {ENV}={}: cannot open trace file, tracing off: {e}",
+                path.to_string_lossy()
+            );
+            None
+        }
+    }
 }
 
 fn sink() -> Option<&'static File> {
@@ -102,7 +113,11 @@ pub(crate) fn emit(pts: Option<Duration>, event: fmt::Arguments<'_>) {
             u64::MAX => None,
             ns => Some(Duration::from_nanos(ns)),
         };
-        write_line(file, mono_ms(), unix_ms(), is_main(), pts, last, event);
+        if let Err(e) = write_line(file, mono_ms(), unix_ms(), is_main(), pts, last, event)
+            && !WRITE_FAILED.swap(true, Ordering::Relaxed)
+        {
+            eprintln!("[peartube-apple] {ENV}: trace append failed, later lines may be missing: {e}");
+        }
     }
 }
 
@@ -148,14 +163,14 @@ fn write_line(
     pts: Option<Duration>,
     last_pts: Option<Duration>,
     event: fmt::Arguments<'_>,
-) {
+) -> io::Result<()> {
     let line = format!(
         "mono_ms={mono_ms:.3} unix_ms={unix_ms:.3} thr={} pts={} last_pts={} ev={event}\n",
         if main { "main" } else { "bg" },
         Secs(pts),
         Secs(last_pts),
     );
-    let _ = file.write_all(line.as_bytes());
+    file.write_all(line.as_bytes())
 }
 
 #[cfg(test)]
@@ -172,7 +187,9 @@ mod tests {
             std::process::id(),
             unix_ms() as u64
         ));
-        let _ = std::fs::remove_file(&path);
+        if let Err(e) = std::fs::remove_file(&path) {
+            assert_eq!(e.kind(), io::ErrorKind::NotFound, "stale trace file: {e}");
+        }
         for (i, pts) in [(1, Some(Duration::from_millis(1500))), (2, None)] {
             let file = resolve(Some(path.clone().into_os_string())).expect("trace file");
             write_line(
@@ -183,10 +200,11 @@ mod tests {
                 pts,
                 None,
                 format_args!("edr_set on={i}"),
-            );
+            )
+            .expect("append trace line");
         }
         let text = std::fs::read_to_string(&path).expect("read trace");
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).expect("remove trace file");
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines,
