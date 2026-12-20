@@ -35,11 +35,11 @@ jobs:
           set -euo pipefail
           lscpu | grep -E 'Model name|^CPU\(s\)'; rustc -Vv; uptime
           test "$(nproc)" -ge 2
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
           driver=crates/deckard-bench/src/main.rs
           cp after/$driver before/$driver
           cmp serial/$driver after/$driver
           for role in before serial after; do
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/target-$role"
             pushd "$role"
             opts=()
             pin=186306ca
@@ -62,6 +62,7 @@ jobs:
           sha256sum {before,serial,after}/ptdrive | tee "$RUNNER_TEMP/bins"
           test "$(cut -d' ' -f1 "$RUNNER_TEMP/bins" | sort -u | wc -l)" -eq 3
           cd after
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target-after"
           cargo test --locked --quiet --release -p player --lib -- decoder_threads_tests software_seek_deadline software_seek_only_credits gop_cache_records pip_surface_swap_replays_active_gop
           cargo test --locked --quiet --release -p player --test scrub -- --nocapture
       - name: Balance all six orders and check both sides of every seek
