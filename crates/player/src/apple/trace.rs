@@ -7,6 +7,9 @@
 //!
 //! `mono_ms=<CLOCK_MONOTONIC> unix_ms=<wall> thr=<main|bg> pts=<s|-> last_pts=<s|-> ev=<name> ...`
 //!
+//! While set, each enqueued frame may also add `ev=hb edr=<0|1> stream_edr=<0|1>`
+//! at most once per second, so a steady stretch still proves the trace was live.
+//!
 //! `pts` is the event's own frame time when it has one; `last_pts` is the most
 //! recently enqueued frame. The variable is read once; when it is unset every
 //! call site costs one atomic load and never allocates.
@@ -26,6 +29,9 @@ pub(crate) const ENV: &str = "PEARTUBE_PLAYER_TRACE";
 static SINK: LazyLock<Option<File>> = LazyLock::new(|| resolve(std::env::var_os(ENV)));
 /// Last enqueued frame PTS in ns; `u64::MAX` = none yet. Written only while tracing.
 static LAST_PTS_NS: AtomicU64 = AtomicU64::new(u64::MAX);
+/// CLOCK_MONOTONIC ms of the last heartbeat line; 0 = none yet.
+static LAST_HB_MS: AtomicU64 = AtomicU64::new(0);
+const HEARTBEAT_MS: u64 = 1000;
 
 /// Appends one trace line when `PEARTUBE_PLAYER_TRACE` is set; arguments are
 /// not evaluated otherwise. First argument: the event's frame PTS (`Option<Duration>`).
@@ -59,6 +65,25 @@ pub(crate) fn note_enqueued(pts: Duration) {
         u64::try_from(pts.as_nanos()).unwrap_or(u64::MAX - 1),
         Ordering::Relaxed,
     );
+}
+
+/// Writes `ev=hb` with the layer's current EDR request at most once per second.
+/// Called from the per-frame enqueue path only while tracing.
+pub(crate) fn heartbeat(pts: Duration, edr: bool, stream_edr: bool) {
+    let now = mono_ms() as u64;
+    let last = LAST_HB_MS.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < HEARTBEAT_MS {
+        return;
+    }
+    if LAST_HB_MS
+        .compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        emit(
+            Some(pts),
+            format_args!("hb edr={} stream_edr={}", u8::from(edr), u8::from(stream_edr)),
+        );
+    }
 }
 
 pub(crate) fn cm_pts(t: CMTime) -> Option<Duration> {

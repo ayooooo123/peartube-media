@@ -2315,6 +2315,7 @@ impl AppleMain {
             if enqueued.is_ok() {
                 if tracing {
                     trace::note_enqueued(pts);
+                    trace::heartbeat(pts, want_edr, stream_edr);
                 }
                 if !this.pse_disabled.load(Ordering::Acquire) {
                     let ok = unsafe { disable_pse_mitigation_on_layer(&layer_for_enqueue.0) };
