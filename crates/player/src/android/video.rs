@@ -7,7 +7,7 @@ use super::backend::{BackendShared, BackendView};
 use super::surface::{SurfaceBinding, SurfaceBindingLease, SurfaceId};
 use super::vsync::{VsyncPacer, release_lead_ns};
 use crate::android_hdr::{SwColor, SwFrameShape, SwStandard, SwSurface, SwSurfaceState, HdrTransfer};
-use crate::android_paused_frame::PaintedSurface;
+use crate::android_paused_frame::{PaintedSurface, PausedHold};
 use crate::annexb::convert_packet_to_annex_b;
 use crate::backend::{
     Clock, FrameDecision, FrameRateMode, PictureReady, PreparedFrameId, ProducerId, SinkError, VideoControl,
@@ -1258,6 +1258,7 @@ fn run_codec_session(
     // Split codec/meta so OutputBuffer can borrow codec while meta mutates (C1).
     let CodecSession { codec, meta } = session;
     let mut held_output: Option<HeldOutput<'_>> = None;
+    let mut paused_hold = PausedHold::default();
     let mut vsync_pacer = VsyncPacer::new();
 
     loop {
@@ -1392,7 +1393,8 @@ fn run_codec_session(
         let mut next_release_wait: Option<Duration> = None;
         for _ in 0..4 {
             let mut dequeued_any = false;
-            if held_output.is_none() {
+            if held_output.is_none() && !paused_hold.blocks_output(playing, meta.current_producer.0)
+            {
                 if let Some(req) = &req_opt {
                     if !request_still_valid(
                         backend,
@@ -1512,14 +1514,13 @@ fn run_codec_session(
                 let now = current_monotonic_ns();
                 if !playing {
                     vsync_pacer.reset();
-                    if !painted.show_held_while_paused(meta.bound_surface_id.0, is_eos) {
+                    if !painted.claim_paused_render(meta.bound_surface_id.0, is_eos) {
                         break;
                     }
                     // A replacement surface has no picture yet, and the paused
                     // clock never reaches this frame: show it now, not black until Play.
-                    // Record the try first, so after a failed render later frames
-                    // still wait for the clock and the paused picture never advances.
-                    painted.record(meta.bound_surface_id.0);
+                    // Until Play, take no more output, as if this frame were still held.
+                    paused_hold.rendered(producer.0);
                     let held_buf = held_output.take().unwrap();
                     if let Err(e) = codec.release_output_buffer_at_time(held_buf.buffer, now) {
                         mailbox.set_async_error(
@@ -1529,7 +1530,7 @@ fn run_codec_session(
                             ))),
                         );
                     }
-                    continue;
+                    break;
                 }
                 let Some(target) = clock.monotonic_ns_at(pts) else {
                     break;
