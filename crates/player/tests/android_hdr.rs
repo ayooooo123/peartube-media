@@ -455,6 +455,31 @@ fn t8_refused_srgb_is_retried_on_the_next_frame() {
     assert_eq!(applied, Some((W, H, rgba, SRGB)));
 }
 
+/// T8: RGBA is the last route. A surface that keeps refusing it must be
+/// rejected, so the player reports an error instead of dropping every frame
+/// while the audio plays on. One or two refusals in a row are retried, and an
+/// accepted frame starts the count again.
+#[test]
+fn t8_rgba_refused_three_frames_in_a_row_rejects_the_surface() {
+    let rgba = HAL_PIXEL_FORMAT_RGBA_8888;
+    let window = FakeWindow { refuse_geometry: Cell::new(true), ..FakeWindow::default() };
+    let mut state = SwSurfaceState::default();
+    let mut applied: SwApplied = None;
+    for _ in 0..2 {
+        assert!(!state.configure(&window, &mut applied, SwSurface::Rgba, (W, H), rgba, SRGB));
+        assert!(!state.is_rejected(SwSurface::Rgba), "a refused frame is retried");
+    }
+    window.refuse_geometry.set(false);
+    assert!(state.configure(&window, &mut applied, SwSurface::Rgba, (W, H), rgba, SRGB));
+    window.refuse_data_space.set(true);
+    for _ in 0..2 {
+        assert!(!state.configure(&window, &mut applied, SwSurface::Rgba, (W, H), rgba, SRGB));
+    }
+    assert!(!state.is_rejected(SwSurface::Rgba), "an accepted frame starts the count again");
+    assert!(!state.configure(&window, &mut applied, SwSurface::Rgba, (W, H), rgba, SRGB));
+    assert!(state.is_rejected(SwSurface::Rgba), "three refusals in a row reject RGBA");
+}
+
 /// T8: a refused geometry stops before the data space.
 #[test]
 fn t8_refused_geometry_skips_data_space() {
