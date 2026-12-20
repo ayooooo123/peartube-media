@@ -14,11 +14,11 @@ jobs:
       matrix:
         include:
           - codec: h265
-            before: 9d3748154579bfd72d9b6f949ff3dcbdfed90e0a
-            after: ea42a02242c4b12a2533d675272fb6a5cc4e4f66
+            before: ea42a02242c4b12a2533d675272fb6a5cc4e4f66
+            after: 5a53acc98f203a42e09faaa32b229c885cd13f1e
           - codec: av1
-            before: 687a4cfc27c6a2229cb2a2d59b09c50d8b8a0aa7
-            after: 2962a72ac0e70a79c02bf4937293db549906eea0
+            before: 2962a72ac0e70a79c02bf4937293db549906eea0
+            after: e22fcd925df5477d7786cafdd829f150e8b0bea3
     env:
       CODEC: ${{ matrix.codec }}
       CARGO_BUILD_JOBS: 3
@@ -78,6 +78,8 @@ jobs:
             av1)
               cargo build -q --locked --release --example gop_bench
               check --lib -- symbol_decoder::tests inter_pred::tests::block_inter_prediction inter_pred::tests::whole_sample_chroma
+              check --lib -- dequantize_step1 coefficients_gate_open coefficients_tx
+              check --test decode_inter_tiles --test decode_frame_parallel
               check --test fixture_conformance -- ext_444_10bit_inter_decodes_byte_exact self_encoded_segmented_10bit_gop_decodes_byte_exact self_encoded_10bit_film_grain_gop_decodes_byte_exact show_existing_frame_decodes_byte_exact scaled_reference_gop_decodes_byte_exact superres_inter_gop_decodes_byte_exact
               check --test stream_params -- every_size_change_is_announced_once_for_every_worker_budget
               ;;
