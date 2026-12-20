@@ -4534,8 +4534,15 @@ impl VideoSession {
             return PresentOutcome::Admitted;
         };
         let pts = retained.pts;
+        let paced = realtime && self.first_picture_reported;
+        let unprepared = matches!(retained.payload, RetainedFramePayload::Frame(_));
+        // An expired raw frame owns no sink credit. Never wait for one
+        // just to discard it. Prepared frames still require a decision.
+        let expired = unprepared && paced && shared.expired_before_prepare(
+            pts, self.sink_running, self.seek_generation, retired,
+        );
 
-        if matches!(retained.payload, RetainedFramePayload::Frame(_)) {
+        if unprepared && !expired {
             let mut retained_val = self.retained_frame.take().unwrap();
             let RetainedFramePayload::Frame(frame) = retained_val.payload else { unreachable!() };
             let mut frame_opt = Some(frame);
@@ -4578,9 +4585,9 @@ impl VideoSession {
         #[cfg(target_os = "macos")]
         let timing = if realtime { crate::clock::timing::Guard::enter() } else { None };
 
-        let mut due_late = already_discarding;
+        let mut due_late = expired || already_discarding;
 
-        if !due_late && realtime && self.first_picture_reported {
+        if !due_late && paced {
             let lead = if is_prepared { Duration::ZERO } else { sink.frame_lead() };
             let running = self.sink_running;
             match shared.wait_due(pts, lead, running, self.seek_generation, retired) {
@@ -7991,6 +7998,8 @@ mod platform_sw_fallback_tests {
         frames_transitions: Arc<Mutex<Vec<ProducerId>>>,
         pushed_packets: Arc<AtomicUsize>,
         pushed_frames: Arc<AtomicUsize>,
+        blocked_prepares: Option<usize>,
+        decisions: Vec<(PreparedFrameId, FrameDecision)>,
         hw_behavior: FailurePoint,
         sw_also_fails: bool,
         finishing: bool,
@@ -8008,6 +8017,8 @@ mod platform_sw_fallback_tests {
                 frames_transitions: Arc::new(Mutex::new(Vec::new())),
                 pushed_packets: Arc::new(AtomicUsize::new(0)),
                 pushed_frames: Arc::new(AtomicUsize::new(0)),
+                blocked_prepares: None,
+                decisions: Vec::new(),
                 hw_behavior,
                 sw_also_fails,
                 finishing: false,
@@ -8149,6 +8160,31 @@ mod platform_sw_fallback_tests {
             Ok(())
         }
 
+        fn prepare_frame(
+            &mut self,
+            producer: ProducerId,
+            _: &mut Option<VideoFrame>,
+            _: Duration,
+        ) -> Result<PreparedFrameId, VideoError> {
+            let Some(count) = &mut self.blocked_prepares else {
+                return Err(VideoError::Unsupported);
+            };
+            assert_eq!(self.active_producer, Some(producer));
+            *count += 1;
+            Err(VideoError::Sink(SinkError::WouldBlock))
+        }
+
+        fn decide_frame(
+            &mut self,
+            producer: ProducerId,
+            token: PreparedFrameId,
+            decision: FrameDecision,
+        ) -> Result<(), VideoError> {
+            assert_eq!(self.active_producer, Some(producer));
+            self.decisions.push((token, decision));
+            Ok(())
+        }
+
         fn push_frame(
             &mut self,
             producer: ProducerId,
@@ -8276,6 +8312,64 @@ mod platform_sw_fallback_tests {
         });
         shared.pipelines_started();
         (stream, shared)
+    }
+
+    #[test]
+    fn full_output_releases_expired_input_without_waiting_for_preparation() {
+        let (stream, shared) = make_video_stream_and_shared(false);
+        shared.master.set_running(false);
+        let retired = Arc::new(AtomicBool::new(false));
+        let mut session = VideoSession::new(
+            &stream, &shared, &retired, 0, 1, Instant::now() + READY_TIMEOUT, false,
+        );
+        session.sink_running = Some(shared.running());
+        let mut sink = MockPlatformSink::new(FailurePoint::Healthy, false);
+        sink.active_producer = Some(session.producer);
+        sink.blocked_prepares = Some(0);
+        let pts = Duration::from_secs(1);
+        session.retained_frame = Some(RetainedFrame {
+            payload: RetainedFramePayload::Frame(VideoFrame { pts: Some(1000), planes: Vec::new() }),
+            pts,
+        });
+
+        // The first picture, unpaced output, and exactly 100 ms late
+        // all still need credit. No sleep or moving clock in this test.
+        for (ready, realtime, late_ms) in [(false, true, 101), (true, false, 101), (true, true, 100)] {
+            session.first_picture_reported = ready;
+            shared.master.seek(pts + Duration::from_millis(late_ms), 0);
+            assert!(matches!(
+                session.try_present_retained_frame(&mut sink, &shared, realtime, &retired),
+                PresentOutcome::NeedsPump
+            ));
+            assert!(session.retained_frame.is_some());
+            assert_eq!(shared.state.lock().dropped_frames, 0);
+        }
+        assert_eq!(sink.blocked_prepares, Some(3));
+
+        shared.master.seek(pts + Duration::from_millis(101), 0);
+        assert!(matches!(
+            session.try_present_retained_frame(&mut sink, &shared, true, &retired),
+            PresentOutcome::Admitted
+        ), "expired input stalled behind full preparation queue");
+        assert_eq!(sink.blocked_prepares, Some(3));
+        assert!(session.retained_frame.is_none());
+        assert_eq!(shared.state.lock().dropped_frames, 1);
+        assert_eq!(sink.pushed_frames.load(Ordering::SeqCst), 0);
+        assert!(sink.decisions.is_empty());
+
+        // A prepared input still owns a credit at the same timestamp.
+        let token = PreparedFrameId(83);
+        session.retained_frame = Some(RetainedFrame {
+            payload: RetainedFramePayload::Prepared { token, latched_discard: false },
+            pts,
+        });
+        assert!(matches!(
+            session.try_present_retained_frame(&mut sink, &shared, true, &retired),
+            PresentOutcome::Admitted
+        ));
+        assert_eq!(sink.decisions, [(token, FrameDecision::Discard)]);
+        assert_eq!(shared.state.lock().dropped_frames, 2);
+        assert!(session.retained_frame.is_none());
     }
 
     fn make_keyframe_packet(pts_ms: i64) -> QueuedPacket {
