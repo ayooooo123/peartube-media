@@ -1,0 +1,98 @@
+name: Rust H264 preview preroll
+on:
+  push:
+    branches: [perf/playback-evidence]
+    paths: [.github/workflows/rust-preroll.yml]
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_BUILD_JOBS: 3
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bc0bc675125a3c9e85a63ec1d9c4de6ad3bbfd6f
+          path: before
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 3524f24746c602b1e04c15e2b3529642206f119a
+          path: serial
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: a47436678a3617909d55dbfd9b0d599e2508d2b8
+          path: after
+          persist-credentials: false
+      - name: Compare the same driver with three worker policies
+        run: |
+          set -euo pipefail
+          lscpu | grep -E 'Model name|^CPU\(s\)'; rustc -Vv; uptime
+          test "$(nproc)" -ge 2
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          driver=crates/deckard-bench/src/main.rs
+          cp after/$driver before/$driver
+          cmp serial/$driver after/$driver
+          for role in before serial after; do
+            pushd "$role"
+            opts=()
+            pin=186306ca
+            if [ "$role" = before ]; then
+              pin=aa185b0b
+              opts=(--config 'patch.crates-io.oxideav-h264.git="https://github.com/ayooooo123/oxideav-h264"' --config 'patch.crates-io.oxideav-h264.rev="aa185b0b2965da52ee0548258f62199a3a429810"')
+              cargo "${opts[@]}" tree -p oxideav-h264 --depth 0
+            fi
+            cargo "${opts[@]}" tree --locked -p deckard-bench -e normal,build --prefix none > "$RUNNER_TEMP/deps"
+            grep -E "^oxideav-h264 .*#$pin" "$RUNNER_TEMP/deps"
+            if grep -Ei '^(ffmpeg|dav1d|libav)' "$RUNNER_TEMP/deps"; then exit 1; fi
+            cargo "${opts[@]}" build --locked --quiet --release --bin ptdrive -p deckard-bench
+            cp "$CARGO_TARGET_DIR/release/ptdrive" ./ptdrive
+            ldd ./ptdrive | tee "$RUNNER_TEMP/links"
+            if grep -Ei 'lib(avcodec|avformat|avutil|dav1d|swscale)' "$RUNNER_TEMP/links"; then exit 1; fi
+            popd
+            "$role/ptdrive" verify before/crates/player/examples/peartube_probe.mp4 > "$role/trace"
+            echo "a4638f5868511ba4fb9a328d340a9e109a4ef1a20d8900975c7aadbae2de48ab  $role/trace" | sha256sum -c -
+          done
+          sha256sum {before,serial,after}/ptdrive | tee "$RUNNER_TEMP/bins"
+          test "$(cut -d' ' -f1 "$RUNNER_TEMP/bins" | sort -u | wc -l)" -eq 3
+          cd after
+          cargo test --locked --quiet --release -p player --lib -- decoder_threads_tests software_seek_deadline software_seek_only_credits gop_cache_records pip_surface_swap_replays_active_gop
+          cargo test --locked --quiet --release -p player --test scrub -- --nocapture
+      - name: Balance all six orders and check both sides of every seek
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import itertools, statistics, subprocess
+          clip = 'before/crates/player/examples/peartube_probe.mp4'
+          trace = [(int(ns)/1e9,h) for ns,h in (line.split() for line in open('before/trace'))]
+          assert len(trace) == 192
+          for args in [('play',),('open',),('seek','1.180'),('seek','2.875'),('resume','1.180'),('resume','2.875')]:
+              rows = {r:[] for r in ('before','serial','after')}
+              mode = args[0]
+              for order in itertools.permutations(rows):
+                  for r in order:
+                      proc = subprocess.run([r+'/ptdrive',mode,clip,*args[1:]],text=True,capture_output=True,timeout=40)
+                      assert not proc.returncode, (args,r,proc.stdout,proc.stderr[-600:])
+                      line = next(s for s in proc.stdout.splitlines() if s.startswith('RESULT '))
+                      v = dict(s.split('=',1) for s in line.split()[1:])
+                      if mode=='play':
+                          assert int(v['frames'])==192 and int(v['dropped'])==0, v
+                      else:
+                          target = float(args[1]) if len(args)>1 else 0
+                          i = next(i for i,(pts,h) in enumerate(trace) if pts>=target)
+                          for j in range(2 if mode=='resume' else 1):
+                              prefix = 'next_' if j else ''
+                              pts,h = trace[i+j]
+                              assert abs(float(v.pop(prefix+'pts'))-pts)<1e-6 and v.pop(prefix+'md5')==h, (r,args,j,v)
+                      sample = {k:float(x) for k,x in v.items()}
+                      print('SAMPLE',args,r,sample)
+                      rows[r].append(sample)
+              for r,batch in rows.items():
+                  print('MEDIAN',args,r,{k:round(statistics.median(x[k] for x in batch),4) for k in batch[0]})
+          PY
