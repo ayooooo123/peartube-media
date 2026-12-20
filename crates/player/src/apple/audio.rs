@@ -1569,18 +1569,27 @@ mod tests {
             CFRetained::from_raw(NonNull::new_unchecked(Retained::into_raw(tb)))
         };
         let clock = Arc::new(AppleClock::from_timebase(timebase));
-        let mut sink = AppleAudioSink::new(sync.clone(), renderer, clock, Arc::new(Mutex::new(None)));
+        let mut sink = AppleAudioSink::new(sync.clone(), renderer, clock.clone(), Arc::new(Mutex::new(None)));
         sink.open(48_000, ChannelLayout::Stereo).unwrap();
 
-        // Hold the real synchronizer at a precise media time between writes.
-        // No sleeps or device changes; the sink still has playback intent.
-        let set_time = |ms| unsafe {
+        // Check the timebase the sink actually reads, not just the request
+        // to move it. Keep playback intent while the renderer holds still.
+        let set_time = |ms| {
             let at = CMTime { value: ms, timescale: 1000, flags: CMTimeFlags::Valid, epoch: 0 };
-            let _: () = objc2::msg_send![&*sync, setRate: 0.0f32, time: at];
+            unsafe {
+                let _: () = objc2::msg_send![&*sync, setRate: 0.0f32, time: at];
+            }
+            let expected = Some(Duration::from_millis(ms as u64));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while clock.now() != expected && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(clock.now(), expected, "synchronizer did not reach the requested media time");
         };
         let pcm = [0.0f32; 4800 * 2];
         let ms = Duration::from_millis;
         assert_eq!(sink.write(&pcm, ms(505_219)).unwrap(), 4800);
+        assert!(sink.anchored);
         sink.playing = true;
         set_time(505_422);
         assert_eq!(sink.write(&pcm, ms(505_319)).unwrap(), 4800);
@@ -1594,6 +1603,7 @@ mod tests {
         }
         set_time(505_800);
         assert!(!sink.recovery_pending());
+        assert_eq!(sink.pending_frames, 3840);
         assert_eq!(sink.write(chunk, ms(505_499)).unwrap(), 960);
         assert_eq!(sink.pending_frames, 0);
         assert_eq!(sink.clock_anchor.emitted_frames, 0, "submitted stale audio");
