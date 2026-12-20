@@ -2748,7 +2748,7 @@ fn run_video_owner(
                                         let configured = if rgba_held.is_some() {
                                             // The held buffer already has this size; the next frame
                                             // sets the RGBA geometry.
-                                            crate::android_hdr::SwWindow::set_data_space(window, srgb_ds_id)
+                                            sw_surfaces.configure_held_rgba(window, (w, h), srgb_ds_id)
                                         } else {
                                             sw_surfaces.configure(
                                                 window,
@@ -2764,6 +2764,16 @@ fn run_video_owner(
                                             // HDR) data space. Drop the frame: the next one sets both again.
                                             if let Some(guard) = rgba_held.take() {
                                                 post_black_rgba(guard);
+                                            }
+                                            // RGBA is the last route: a surface that keeps refusing it shows
+                                            // no video, so playback stops with an error.
+                                            if sw_surfaces.is_rejected(SwSurface::Rgba) {
+                                                mailbox.set_async_error(
+                                                    producer,
+                                                    VideoError::Sink(SinkError::Fatal(
+                                                        "geometry: the surface refused RGBA buffers".into(),
+                                                    )),
+                                                );
                                             }
                                             mailbox.release_input_credit();
                                         } else {

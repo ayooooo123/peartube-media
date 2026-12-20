@@ -455,6 +455,80 @@ fn t8_refused_srgb_is_retried_on_the_next_frame() {
     assert_eq!(applied, Some((W, H, rgba, SRGB)));
 }
 
+/// T8: RGBA is the last route. A surface that keeps refusing it must be
+/// rejected, so the player reports an error instead of dropping every frame
+/// while the audio plays on. One or two refusals in a row are retried, and an
+/// accepted frame starts the count again.
+#[test]
+fn t8_rgba_refused_three_frames_in_a_row_rejects_the_surface() {
+    let rgba = HAL_PIXEL_FORMAT_RGBA_8888;
+    let window = FakeWindow { refuse_geometry: Cell::new(true), ..FakeWindow::default() };
+    let mut state = SwSurfaceState::default();
+    let mut applied: SwApplied = None;
+    for _ in 0..2 {
+        assert!(!state.configure(&window, &mut applied, SwSurface::Rgba, (W, H), rgba, SRGB));
+        assert!(!state.is_rejected(SwSurface::Rgba), "a refused frame is retried");
+    }
+    window.refuse_geometry.set(false);
+    assert!(state.configure(&window, &mut applied, SwSurface::Rgba, (W, H), rgba, SRGB));
+    window.refuse_data_space.set(true);
+    for _ in 0..2 {
+        assert!(!state.configure(&window, &mut applied, SwSurface::Rgba, (W, H), rgba, SRGB));
+    }
+    assert!(!state.is_rejected(SwSurface::Rgba), "an accepted frame starts the count again");
+    assert!(!state.configure(&window, &mut applied, SwSurface::Rgba, (W, H), rgba, SRGB));
+    assert!(state.is_rejected(SwSurface::Rgba), "three refusals in a row reject RGBA");
+}
+
+/// T8: a format change can give the frames a new size on the same surface
+/// (a Frames transition without reset). Refusals at the old size must not
+/// count against the new size.
+#[test]
+fn t8_rgba_refusals_count_per_frame_size() {
+    let rgba = HAL_PIXEL_FORMAT_RGBA_8888;
+    let window = FakeWindow { refuse_geometry: Cell::new(true), ..FakeWindow::default() };
+    let mut state = SwSurfaceState::default();
+    let mut applied: SwApplied = None;
+    for _ in 0..2 {
+        assert!(!state.configure(&window, &mut applied, SwSurface::Rgba, (W, H), rgba, SRGB));
+    }
+    assert!(!state.configure(&window, &mut applied, SwSurface::Rgba, (W / 2, H / 2), rgba, SRGB));
+    assert!(!state.is_rejected(SwSurface::Rgba), "a refusal at a new size starts a new count");
+    for _ in 0..2 {
+        assert!(!state.configure(&window, &mut applied, SwSurface::Rgba, (W / 2, H / 2), rgba, SRGB));
+    }
+    assert!(state.is_rejected(SwSurface::Rgba), "three refusals in a row at one size reject RGBA");
+}
+
+/// T8: a YV12 lock can give an RGBA buffer of the frame's size. The frame then
+/// sets only the sRGB data space ([`SwSurfaceState::configure_held_rgba`]).
+/// That refusal counts toward rejecting RGBA, and its success starts the
+/// count again.
+#[test]
+fn t8_held_rgba_buffer_counts_like_a_configure() {
+    let rgba = HAL_PIXEL_FORMAT_RGBA_8888;
+    let window = FakeWindow { refuse_data_space: Cell::new(true), ..FakeWindow::default() };
+    let mut state = SwSurfaceState::default();
+    let mut applied: SwApplied = None;
+    assert!(!state.configure_held_rgba(&window, (W, H), SRGB));
+    assert_eq!(window.geometry_calls.get(), 0, "the held buffer keeps its geometry");
+    assert_eq!(*window.data_spaces.borrow(), [SRGB]);
+    for _ in 0..2 {
+        assert!(!state.configure(&window, &mut applied, SwSurface::Rgba, (W, H), rgba, SRGB));
+    }
+    assert!(state.is_rejected(SwSurface::Rgba), "a refused held buffer counts");
+
+    let mut state = SwSurfaceState::default();
+    for _ in 0..2 {
+        assert!(!state.configure(&window, &mut applied, SwSurface::Rgba, (W, H), rgba, SRGB));
+    }
+    window.refuse_data_space.set(false);
+    assert!(state.configure_held_rgba(&window, (W, H), SRGB));
+    window.refuse_data_space.set(true);
+    assert!(!state.configure(&window, &mut applied, SwSurface::Rgba, (W, H), rgba, SRGB));
+    assert!(!state.is_rejected(SwSurface::Rgba), "an accepted held buffer starts the count again");
+}
+
 /// T8: a refused geometry stops before the data space.
 #[test]
 fn t8_refused_geometry_skips_data_space() {
