@@ -2760,18 +2760,11 @@ fn run_video_owner(
                                             )
                                         };
                                         if !configured {
-                                            // The SDR pixels must not reach a buffer under the
-                                            // older (possibly HDR) data space.
+                                            // The SDR pixels must not reach a buffer under the older (possibly
+                                            // HDR) data space. Drop the frame: the next one sets both again.
                                             if let Some(guard) = rgba_held.take() {
                                                 post_black_rgba(guard);
                                             }
-                                            mailbox.set_async_error(
-                                                producer,
-                                                VideoError::Sink(SinkError::Fatal(
-                                                    "software RGBA surface refused its geometry or sRGB data space"
-                                                        .into(),
-                                                )),
-                                            );
                                             mailbox.release_input_credit();
                                         } else {
                                             match rgba_held.take().map_or_else(|| window.lock(None), Ok) {
