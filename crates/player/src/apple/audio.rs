@@ -619,7 +619,7 @@ impl AppleAudioSink {
         if lead > rate * MAX_AHEAD_SECS {
             return Playout::Wait;
         }
-        if !self.realtime || lead >= 0 || (!self.catching_up && lead >= -(rate * MAX_LAG_MS / 1000)) {
+        if lead >= 0 || (!self.catching_up && lead >= -(rate * MAX_LAG_MS / 1000)) {
             return Playout::Ready(0);
         }
         // With a moving clock every coalesced batch can start in the past
@@ -882,7 +882,7 @@ impl AppleAudioSink {
         let frames = self.pending_frames - trim;
         let sample_size = self.bytes_per_frame.max(1);
         let sample_rate = self.sample_rate;
-        let bytes = &self.pending_bytes[trim * sample_size..];
+        let bytes = &self.pending_bytes[..frames * sample_size];
 
         let block = unsafe { create_block_buffer_from_bytes(bytes)? };
         // Measurement hook: the bytes below are the ones CoreAudio renders, so
@@ -1257,12 +1257,11 @@ impl AudioSink for AppleAudioSink {
         let (out_ticks, reanchor) = self.clock_anchor.resolve(ticks, sample_rate);
         match self.wait_for_playout(out_ticks, frames as usize) {
             Playout::Wait => return Ok(false),
-            Playout::Expired => {
+            Playout::Expired | Playout::Ready(0) => {}
+            Playout::Ready(_) => {
                 self.discard_expired();
                 return Ok(true);
             }
-            // Do not split an access unit that overlaps the playhead.
-            Playout::Ready(_) => {}
         }
         let format_desc = self.format_desc.as_ref().expect("compressed format");
         let pts_cm = CMTime { value: out_ticks, timescale: sample_rate as i32, flags: CMTimeFlags::Valid, epoch: 0 };
