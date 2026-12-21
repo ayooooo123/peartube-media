@@ -11,7 +11,7 @@
 - **Host:** Intel Atom C3758 (8 cores, SSE4.2, **no AVX/AVX2**), 62 GB RAM, Debian. The FFmpeg/dav1d AVX2 paths are off here, so FFmpeg runs on its SSSE3/SSE4 asm. On an AVX2 machine, FFmpeg's side gets faster. [INFERENCE] The gaps below are likely smaller than on a desktop CPU.
 - **Runs:** n = 3 per side per case, side order rotated each repetition, medians. Load figures are in the table header. The bench itself is most of that load; the host was otherwise idle.
 - **Network rows:** `rtt_server.py` adds 80 ms before every response and shares one 5 MB/s link across all bodies (the same model as `crates/player/tests/open_seek_rtt.rs`). Both sides read the same server over plain HTTP.
-- **Fixtures:** 10 s cut from Jellyfin's 4K test masters (HEVC 8-bit SDR, HEVC HDR10), re-encoded at 1080p/4K × 8/10-bit with x264, x265 and SVT-AV1, keyint 240, no scene-cut keyframes, 60 fps, MKV. Plus MP4 remuxes with the index at the end, Deckard CI's own `Test Jellyfin 4K AV1 HDR10 40M.mp4` @ 13.7 s, and two small corpus files.
+- **Fixtures:** 10 s cut from Jellyfin's 4K test masters (HEVC 8-bit SDR, HEVC HDR10), re-encoded at 1080p/4K × 8/10-bit with x264, x265 and SVT-AV1, keyint 240, no scene-cut keyframes, 60 fps, MKV. Plus MP4 remuxes with the index at the end, the 4K AV1 HDR10 source file unchanged (`jf_4k_av1_hdr10_40m.mp4`) @ 13.7 s, and two small corpus files.
 - **Rerun:** `crates/deckard-bench/run.sh` (or `run.sh ffmpeg pt fixtures bench size report`).
 
 ## Where each gap comes from, and what would close it
