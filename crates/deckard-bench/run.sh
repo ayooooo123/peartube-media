@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # PearTube player vs Deckard's FFmpeg fork (and stock FFmpeg 9.1), software
 # decode on the same files and machine. One command rebuilds every side,
-# makes the fixtures, runs the A/B and writes WORK/scoreboard.md:
+# makes the fixtures from local source files, runs the A/B and writes
+# WORK/scoreboard.md. It downloads no video:
 #
 #   crates/deckard-bench/run.sh [all|deps|ffmpeg|pt|fixtures|bench|size|report]...
 #
@@ -11,6 +12,8 @@
 #   JOBS              build jobs (default 3)
 #   RUN               prefix for the heavy steps, e.g. a lock wrapper
 #   ONLY              regex of case ids for `bench`
+#   MEDIA_DIR         required by `fixtures`: the local folder that holds the
+#                     source files named in MEDIA; a missing file is an error
 #   CORPUS_DIR        holds av1_opus.mkv / hevc10_eac3.mkv from corpus/generate.sh
 #   ANDROID_NDK_HOME  adds the android-arm64 size rows
 set -euo pipefail
@@ -32,12 +35,9 @@ FFMPEG_REV=7b146437302f8fa39c94e26a088cc1b9ca0483fc
 DAV1D_REPO=https://code.videolan.org/videolan/dav1d.git
 DAV1D_REV=12da134
 
-JELLYFIN=https://repo.jellyfin.org/test-videos
-MEDIA=(
-  "SDR/HEVC%208bit/Test%20Jellyfin%204K%20HEVC%208bit%2040M.mp4 jf_4k_hevc_8bit_40m.mp4"
-  "HDR/HDR10/HEVC/Test%20Jellyfin%204K%20HEVC%20HDR10%2040M.mp4 jf_4k_hevc_hdr10_40m.mp4"
-  "HDR/HDR10/AV1/Test%20Jellyfin%204K%20AV1%20HDR10%2040M.mp4 jf_4k_av1_hdr10_40m.mp4"
-)
+# Source files that `fixtures` reads from MEDIA_DIR: 4K HEVC 8-bit, 4K HEVC
+# HDR10 and 4K AV1 HDR10.
+MEDIA=(jf_4k_hevc_8bit_40m.mp4 jf_4k_hevc_hdr10_40m.mp4 jf_4k_av1_hdr10_40m.mp4)
 
 # Deckard's shipping "Core" decode set, minus Windows hardware, libdav2d,
 # the hardware-only native av1 decoder, and avfilter; http/tcp so both
@@ -65,7 +65,7 @@ fetch() { # dir repo rev
 
 step_deps() {
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-    build-essential nasm meson ninja-build pkg-config zlib1g-dev ffmpeg python3 curl git
+    build-essential nasm meson ninja-build pkg-config zlib1g-dev ffmpeg python3 git
 }
 
 build_dav1d() { # src prefix [meson args...]
@@ -120,13 +120,17 @@ encode() { # out args...
 }
 
 step_fixtures() {
-  mkdir -p "$WORK/media" "$WORK/fixtures"
-  for m in "${MEDIA[@]}"; do
-    set -- $m
-    [ -s "$WORK/media/$2" ] || curl -fsSL --retry 3 -o "$WORK/media/$2" "$JELLYFIN/$1"
-  done
-  # Deckard CI's own exact-seek file, as published.
-  ln -sf "$WORK/media/jf_4k_av1_hdr10_40m.mp4" "$WORK/fixtures/jf_4k_av1_hdr10_40m.mp4"
+  : "${MEDIA_DIR:?set MEDIA_DIR to the local folder that holds: ${MEDIA[*]}}"
+  local media f missing=()
+  media=$(cd "$MEDIA_DIR" && pwd)
+  for f in "${MEDIA[@]}"; do [ -s "$media/$f" ] || missing+=("$f"); done
+  if [ ${#missing[@]} -gt 0 ]; then
+    echo "run.sh: $media lacks: ${missing[*]}" >&2
+    return 1
+  fi
+  mkdir -p "$WORK/fixtures"
+  # The exact-seek case uses this source file unchanged.
+  ln -sf "$media/jf_4k_av1_hdr10_40m.mp4" "$WORK/fixtures/jf_4k_av1_hdr10_40m.mp4"
   for f in av1_opus.mkv hevc10_eac3.mkv; do
     [ -f "$CORPUS_DIR/$f" ] && cp "$CORPUS_DIR/$f" "$WORK/fixtures/"
   done
@@ -136,7 +140,7 @@ step_fixtures() {
     if [ $depth = 8 ]; then src=jf_4k_hevc_8bit_40m.mp4 pix=yuv420p; else src=jf_4k_hevc_hdr10_40m.mp4 pix=yuv420p10le; fi
     for res in 1080p 4k; do
       if [ $res = 1080p ]; then scale=(-vf scale=1920:-2:flags=bicubic); else scale=(); fi
-      local in=(-i "$WORK/media/$src" -t 10 -map 0:v:0 -an -sn "${scale[@]}" -pix_fmt $pix)
+      local in=(-i "$media/$src" -t 10 -map 0:v:0 -an -sn "${scale[@]}" -pix_fmt $pix)
       encode "h264_${res}${depth}.mkv" "${in[@]}" -c:v libx264 -preset fast -crf 20 \
         -x264-params keyint=240:min-keyint=240:scenecut=0
       encode "hevc_${res}${depth}.mkv" "${in[@]}" -c:v libx265 -preset fast -crf 22 \
