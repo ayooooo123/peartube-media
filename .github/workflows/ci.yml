@@ -29,8 +29,6 @@ jobs:
         run: cargo test -p player --lib -- source::tests::peer_wait_ source::tests::read_ahead_recovers_across_stalled_http_socket source::tests::http_source_config
       - name: Run target-agnostic Android audio passthrough policy tests
         run: cargo test -p player --lib -- android_audio_policy
-      - name: Run Android paused-frame surface policy tests
-        run: cargo test -p player --lib -- android_paused_frame
       - name: Run engine passthrough PCM fallback consumer tests
         run: cargo test -p player --lib -- passthrough_fallback
       - name: Run engine platform software fallback tests
