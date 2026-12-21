@@ -1599,7 +1599,7 @@ mod tests {
 
         impl Read for Requests {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                self.seen.send((self.pos, buf.len())).unwrap();
+                let _ = self.seen.send((self.pos, buf.len()));
                 buf.fill((self.pos >> 15) as u8);
                 self.pos += buf.len() as u64;
                 Ok(buf.len())
@@ -1821,6 +1821,56 @@ mod tests {
         assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
             "unexpected extra GET after HTTP {status}: {result:?}");
         result
+    }
+
+    #[test]
+    fn http_length_probe_preserves_buffered_bytes_without_starvation() {
+        for timeouts in [None, Some(FirstByteTimeouts {
+            per_read: Duration::from_secs(1),
+            total: Duration::from_secs(3),
+        })] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/bytes", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut head, _) = listener.accept().unwrap();
+                assert!(peer_request(&head).starts_with("HEAD "));
+                head.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n").unwrap();
+                drop(head);
+                let (mut get, _) = listener.accept().unwrap();
+                assert!(peer_request(&get).to_ascii_lowercase().contains("range: bytes=0-"));
+                get.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789").unwrap();
+                listener
+            });
+            let mut src = open_source_with(&url, timeouts).unwrap();
+            let mut bytes = [0; 10];
+            src.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, b"0123456789");
+            let listener = server.join().unwrap();
+            src.seek(SeekFrom::Start(3)).unwrap();
+            let (tx, rx) = mpsc::channel();
+            src.monitor().on_starved(move |waiting| tx.send(waiting).unwrap());
+            assert_eq!(src.seek(SeekFrom::End(0)).unwrap(), 10);
+            assert_eq!(src.read(&mut bytes).unwrap(), 0);
+            assert!(src.seek(SeekFrom::End(1)).is_err());
+            assert!(src.seek(SeekFrom::Current(-11)).is_err());
+            assert_eq!(src.stream_position().unwrap(), 10);
+            assert_eq!(src.seek(SeekFrom::Current(-3)).unwrap(), 7);
+            assert!(rx.try_recv().is_err(), "length probe reported starvation despite buffered bytes");
+            src.read_exact(&mut bytes[..3]).unwrap();
+            assert_eq!(&bytes[..3], b"789");
+            src.seek(SeekFrom::Start(10)).unwrap();
+            src.seek(SeekFrom::Start(3)).unwrap();
+            src.read_exact(&mut bytes[..3]).unwrap();
+            assert_eq!(&bytes[..3], b"345");
+            listener.set_nonblocking(true).unwrap();
+            assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+            src.seek(SeekFrom::End(0)).unwrap();
+            src.monitor().stop();
+            assert!(src.read(&mut bytes).is_err());
+            for pos in [SeekFrom::Current(0), SeekFrom::End(-11), SeekFrom::Start(0)] {
+                assert_eq!(src.seek(pos).unwrap_err().to_string(), stopped_error().to_string());
+            }
+        }
     }
 
     #[test]
