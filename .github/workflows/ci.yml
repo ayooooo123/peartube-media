@@ -27,12 +27,16 @@ jobs:
         run: cargo test -p player --lib -- suspend_scope
       - name: Check first-byte deadlines and HTTP recovery
         run: cargo test -p player --lib -- source::tests::peer_wait_ source::tests::read_ahead_recovers_across_stalled_http_socket source::tests::http_source_config
+      # `cargo test` passes when a filter matches no test. The two steps below
+      # also fail in that case, and when a test fails or the build breaks.
       - name: Check HTTP length probes and end queries
-        run: cargo test -p player --lib -- source::tests::http_length_probe source::tests::http_end_query
+        run: |
+          cargo test -p player --lib -- source::tests::http_length_probe source::tests::http_end_query 2>&1 | tee /dev/stderr | grep -E '^test result: ok\. [1-9][0-9]* passed'
       - name: Run target-agnostic Android audio passthrough policy tests
         run: cargo test -p player --lib -- android_audio_policy
       - name: Run Android paused-frame surface policy tests
-        run: cargo test -p player --lib -- android_paused_frame
+        run: |
+          cargo test -p player --lib -- android_paused_frame 2>&1 | tee /dev/stderr | grep -E '^test result: ok\. [1-9][0-9]* passed'
       - name: Run engine passthrough PCM fallback consumer tests
         run: cargo test -p player --lib -- passthrough_fallback
       - name: Run engine platform software fallback tests
