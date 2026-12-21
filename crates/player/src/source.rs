@@ -1934,6 +1934,69 @@ mod tests {
         }
     }
 
+    fn read_after_http_length_probe(target: u64) {
+        const PREFIX: usize = 1024 * 1024;
+        let len = target + 4;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, hold) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut head, _) = listener.accept().unwrap();
+            assert!(peer_request(&head).starts_with("HEAD "));
+            write!(head, "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n").unwrap();
+            drop(head);
+
+            let (mut first, _) = listener.accept().unwrap();
+            assert!(peer_request(&first).to_ascii_lowercase().contains("range: bytes=0-"));
+            write!(first, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{len}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n", len - 1).unwrap();
+            first.write_all(&vec![0; PREFIX]).unwrap();
+            // Hold the body at the prefix until the seek is waiting. A short
+            // forward drain can now get the marker from this response. A
+            // worker seek can discard it and request the new range instead.
+            hold.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut next = vec![0; 32 * 1024];
+            if target == (PREFIX + next.len()) as u64 {
+                next.extend_from_slice(b"next");
+            }
+            let _ = first.write_all(&next);
+            drop(first);
+
+            let (mut range, _) = listener.accept().unwrap();
+            if range.peek(&mut [0]).unwrap() != 0 {
+                assert!(peer_request(&range).to_ascii_lowercase().contains(&format!("range: bytes={target}-")));
+                write!(range, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {target}-{}/{len}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnext", len - 1).unwrap();
+            }
+        });
+
+        let mut src = open_source(&format!("http://{addr}/bytes")).unwrap();
+        src.read_exact(&mut vec![0; PREFIX]).unwrap();
+        assert_eq!(src.seek(SeekFrom::End(0)).unwrap(), len);
+        assert_eq!(src.read(&mut [0]).unwrap(), 0);
+        src.monitor().on_starved(move |waiting| {
+            if waiting {
+                let _ = release.send(());
+            }
+        });
+        assert_eq!(src.seek(SeekFrom::Start(target)).unwrap(), target);
+        let mut bytes = [0; 4];
+        let read = src.read_exact(&mut bytes);
+        // Wake accept if the first response was sufficient.
+        drop(TcpStream::connect(addr));
+        server.join().unwrap();
+        assert!(read.is_ok(), "read at {target} after length probe: {read:?}");
+        assert_eq!(&bytes, b"next");
+    }
+
+    #[test]
+    fn http_length_probe_then_worker_seek_reads_new_range() {
+        read_after_http_length_probe(95 * 1024 * 1024 + 77);
+    }
+
+    #[test]
+    fn http_length_probe_then_short_forward_seek_reads_past_prefix() {
+        read_after_http_length_probe(1024 * 1024 + 32 * 1024);
+    }
+
     #[test]
     fn peer_wait_surfaces_first_get_forbidden_without_retry() {
         let err = first_range_after_head(403).unwrap_err();
