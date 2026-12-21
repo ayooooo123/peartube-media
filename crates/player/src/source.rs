@@ -1524,19 +1524,42 @@ mod tests {
         reader.unwrap()
     }
 
+    // An idle file worker waits indefinitely for demand. Stop the actual
+    // source if a wake is lost, and join the watchdog even on a test panic.
+    fn check_file(mut source: ReadAheadSource, check: impl FnOnce(&mut ReadAheadSource)) {
+        let monitor = source.monitor();
+        std::thread::scope(|scope| {
+            let (done, wait) = mpsc::channel::<()>();
+            scope.spawn(move || {
+                if let Err(mpsc::RecvTimeoutError::Timeout) =
+                    wait.recv_timeout(Duration::from_secs(5))
+                {
+                    monitor.stop();
+                    panic!("file read or seek stalled for 5 seconds");
+                }
+            });
+            check(&mut source);
+            drop(done);
+        });
+    }
+
     #[test]
     fn local_file_reads_only_the_requested_prefix_after_open_and_seek() {
-        let mut source = local_bytes(true);
-        for (pos, size, marker) in [(0, 96 * 1024, b"head"), (16 * 1024 * 1024, 160 * 1024, b"jump")] {
-            if pos != 0 {
-                assert_eq!(source.seek(SeekFrom::Start(pos)).unwrap(), pos);
+        check_file(local_bytes(true), |source| {
+            for (pos, size, marker) in [
+                (0, 96 * 1024, b"head"),
+                (16 * 1024 * 1024, 160 * 1024, b"jump"),
+            ] {
+                if pos != 0 {
+                    assert_eq!(source.seek(SeekFrom::Start(pos)).unwrap(), pos);
+                }
+                let mut prefix = vec![0; size];
+                source.read_exact(&mut prefix).unwrap();
+                assert_eq!(&prefix[..4], marker);
+                let head = source.shared.state.lock().head_pos;
+                assert_eq!(head - pos, size as u64, "file read beyond the requested prefix");
             }
-            let mut prefix = vec![0; size];
-            source.read_exact(&mut prefix).unwrap();
-            assert_eq!(&prefix[..4], marker);
-            let head = source.shared.state.lock().head_pos;
-            assert_eq!(head - pos, size as u64, "file read beyond the requested prefix");
-        }
+        });
     }
 
     fn parked_file_head(source: &ReadAheadSource, min_head: u64) -> u64 {
@@ -1557,13 +1580,14 @@ mod tests {
     #[test]
     fn local_file_bounds_prefetch_and_refills_before_the_window_runs_dry() {
         const MIB: u64 = 1024 * 1024;
-        let mut source = local_bytes(false);
-        let mut block = vec![0; MIB as usize];
-        source.read_exact(&mut block).unwrap();
-        assert_eq!(&block[..4], b"head");
-        let head = parked_file_head(&source, 24 * MIB);
-        source.read_exact(&mut block).unwrap();
-        parked_file_head(&source, head + MIB);
+        check_file(local_bytes(false), |source| {
+            let mut block = vec![0; MIB as usize];
+            source.read_exact(&mut block).unwrap();
+            assert_eq!(&block[..4], b"head");
+            let head = parked_file_head(source, 24 * MIB);
+            source.read_exact(&mut block).unwrap();
+            parked_file_head(source, head + MIB);
+        });
     }
 
     #[test]
@@ -1591,33 +1615,55 @@ mod tests {
         }
 
         let (seen, requests) = mpsc::channel();
-        let mut source = ReadAheadSource::new_file(Box::new(Requests { pos: 0, seen }));
-        let next = || requests.recv_timeout(Duration::from_secs(5)).unwrap();
-        let mut buf = [0; 4096];
-        for target in [0, FORWARD_DRAIN_MAX / 2, (RING_CAPACITY + 3 * 32768) as u64] {
-            if target != 0 {
-                assert_eq!(source.seek(SeekFrom::Start(target)).unwrap(), target);
+        let source = ReadAheadSource::new_file(Box::new(Requests { pos: 0, seen }));
+        check_file(source, |source| {
+            let next = || requests.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut buf = [0; 4096];
+            let mut header_wait = Duration::ZERO;
+            for target in [0, FORWARD_DRAIN_MAX / 2, (RING_CAPACITY + 3 * 32768) as u64] {
+                if target != 0 {
+                    let ring = Arc::downgrade(&source.shared);
+                    source.monitor().on_starved(move |waiting| {
+                        if waiting {
+                            let shared = ring.upgrade().unwrap();
+                            assert!(
+                                shared.state.lock().forward_target.is_none(),
+                                "file seek tried to drain"
+                            );
+                        }
+                    });
+                    assert_eq!(source.seek(SeekFrom::Start(target)).unwrap(), target);
+                    // Reading without a hook keeps the lock until the reader
+                    // waits, so the worker cannot fill the prefix beforehand.
+                    drop(source.shared.on_starved.lock().take());
+                }
+                let start = Instant::now();
+                source.read_exact(&mut buf).unwrap();
+                header_wait += start.elapsed();
+                let (pos, prefix) = next();
+                assert_eq!(pos, target);
+                assert!(prefix > buf.len() && prefix < CHUNK_SIZE);
+                assert_eq!(buf, [(target >> 15) as u8; 4096]);
+                if target > RING_CAPACITY as u64 {
+                    let mut rest = vec![0; prefix - buf.len()];
+                    source.read_exact(&mut rest).unwrap();
+                    let mut index = vec![0; 3 * FILE_PREFIX];
+                    source.read_exact(&mut index).unwrap();
+                    assert_eq!(next(), (target + prefix as u64, index.len()));
+                    assert!(index.iter().all(|&v| v == ((target + prefix as u64) >> 15) as u8));
+                    let mut body = vec![0; CHUNK_SIZE];
+                    source.read_exact(&mut body).unwrap();
+                    let at = target + (prefix + index.len()) as u64;
+                    assert_eq!(next(), (at, CHUNK_SIZE));
+                    assert_eq!(next(), (at + CHUNK_SIZE as u64, CHUNK_SIZE));
+                }
             }
-            // No abandoned header read or drain of the gap between probes.
-            source.read_exact(&mut buf).unwrap();
-            let (pos, prefix) = next();
-            assert_eq!(pos, target);
-            assert!(prefix > buf.len() && prefix < CHUNK_SIZE);
-            assert_eq!(buf, [(target >> 15) as u8; 4096]);
-            if target > RING_CAPACITY as u64 {
-                let mut rest = vec![0; prefix - buf.len()];
-                source.read_exact(&mut rest).unwrap();
-                let mut index = vec![0; 3 * FILE_PREFIX];
-                source.read_exact(&mut index).unwrap();
-                assert_eq!(next(), (target + prefix as u64, index.len()));
-                assert!(index.iter().all(|&v| v == ((target + prefix as u64) >> 15) as u8));
-                let mut body = vec![0; CHUNK_SIZE];
-                source.read_exact(&mut body).unwrap();
-                let at = target + (prefix + index.len()) as u64;
-                assert_eq!(next(), (at, CHUNK_SIZE));
-                assert_eq!(next(), (at + CHUNK_SIZE as u64, CHUNK_SIZE));
-            }
-        }
+            // Allow a scheduling delay, but not three 100 ms polling waits.
+            assert!(
+                header_wait < Duration::from_millis(200),
+                "header reads took {header_wait:?}"
+            );
+        });
     }
 
     #[test]
@@ -1651,31 +1697,32 @@ mod tests {
         file.rewind().unwrap();
         let reads = Arc::new(AtomicUsize::new(0));
         let file = CountedFile(file, Arc::clone(&reads));
-        let mut source = ReadAheadSource::new_file(Box::new(file));
-        let mut sink = std::io::sink();
-        assert_eq!(std::io::copy(&mut source.by_ref().take(pos), &mut sink).unwrap(), pos);
-        parked_file_head(&source, pos + 23 * MIB);
-        let before = reads.load(Ordering::Relaxed);
-        assert!(before > 0);
+        check_file(ReadAheadSource::new_file(Box::new(file)), |source| {
+            let mut sink = std::io::sink();
+            assert_eq!(std::io::copy(&mut source.by_ref().take(pos), &mut sink).unwrap(), pos);
+            parked_file_head(source, pos + 23 * MIB);
+            let before = reads.load(Ordering::Relaxed);
+            assert!(before > 0);
 
-        // Rewind the full history and read across the physical end of the ring.
-        let mut word = [0; 4];
-        assert_eq!(source.seek(SeekFrom::Current(-8 * MIB as i64)).unwrap(), back);
-        source.read_exact(&mut word).unwrap();
-        assert_eq!(&word, b"back");
-        source.seek(SeekFrom::Start(seam)).unwrap();
-        source.read_exact(&mut word).unwrap();
-        assert_eq!(&word, b"wrap");
-        assert_eq!(reads.load(Ordering::Relaxed), before, "reread retained bytes");
-        source.seek(SeekFrom::Start(pos)).unwrap();
-        source.read_exact(&mut word).unwrap();
-        assert_eq!(&word, b"here");
+            // Rewind the full history and read across the physical end of the ring.
+            let mut word = [0; 4];
+            assert_eq!(source.seek(SeekFrom::Current(-8 * MIB as i64)).unwrap(), back);
+            source.read_exact(&mut word).unwrap();
+            assert_eq!(&word, b"back");
+            source.seek(SeekFrom::Start(seam)).unwrap();
+            source.read_exact(&mut word).unwrap();
+            assert_eq!(&word, b"wrap");
+            assert_eq!(reads.load(Ordering::Relaxed), before, "reread retained bytes");
+            source.seek(SeekFrom::Start(pos)).unwrap();
+            source.read_exact(&mut word).unwrap();
+            assert_eq!(&word, b"here");
 
-        let before = reads.load(Ordering::Relaxed);
-        source.seek(SeekFrom::Start(outside)).unwrap();
-        source.read_exact(&mut word).unwrap();
-        assert_eq!(&word, b"gone");
-        assert!(reads.load(Ordering::Relaxed) > before, "did not reread evicted bytes");
+            let before = reads.load(Ordering::Relaxed);
+            source.seek(SeekFrom::Start(outside)).unwrap();
+            source.read_exact(&mut word).unwrap();
+            assert_eq!(&word, b"gone");
+            assert!(reads.load(Ordering::Relaxed) > before, "did not reread evicted bytes");
+        });
     }
 
     #[test]
