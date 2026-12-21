@@ -536,6 +536,10 @@ impl Seek for ReadAheadSource {
         // the ring without evicting past `cur_pos`, wait briefly for the active
         // read-ahead stream to deliver those bytes rather than resetting the
         // ring and forcing a fresh HTTP/TLS reconnect.
+        // Resolving an end-relative offset here must not add a drain wait
+        // to a seek that used to go straight to the worker. A jump back
+        // from logical EOF can also look forward from the old buffer. Use
+        // the worker path so we clear EOF only if the seek succeeds.
         if let Some(target_pos) = target
             && state.file_request.is_none()
             && !matches!(pos, SeekFrom::End(_))
