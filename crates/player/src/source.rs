@@ -1962,7 +1962,15 @@ mod tests {
             if target == (PREFIX + next.len()) as u64 {
                 next.extend_from_slice(b"next");
             }
-            let _ = first.write_all(&next);
+            // The worker can close the old response as soon as its blocked
+            // read returns, before we finish writing the superseded range.
+            if let Err(err) = first.write_all(&next) {
+                use std::io::ErrorKind;
+                assert!(
+                    matches!(err.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset),
+                    "unexpected first response error: {err}"
+                );
+            }
             drop(first);
 
             let (mut range, _) = listener.accept().unwrap();
