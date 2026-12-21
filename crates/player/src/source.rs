@@ -1735,6 +1735,54 @@ mod tests {
         assert_eq!(source.read(&mut byte).unwrap_err().to_string(), "stalled after progress");
     }
 
+    // Replace AB with XY after byte A. A second HEAD would silently
+    // adopt "v2" and allow the reader to append Y to the old prefix.
+    fn reject_peer_replacement(echo: &'static str) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/bytes", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut version = 1;
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let request = peer_request(&socket).to_ascii_lowercase();
+                if request.starts_with("head ") {
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nAccept-Ranges: bytes\r\nETag: \"v{version}\"\r\nConnection: close\r\n\r\n").unwrap();
+                } else if request.contains("range: bytes=0-") {
+                    socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/2\r\nContent-Length: 1\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nA").unwrap();
+                    version = 2;
+                } else {
+                    assert!(request.contains("range: bytes=1-"));
+                    write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-1/2\r\nContent-Length: 1\r\n{echo}Connection: close\r\n\r\nY").unwrap();
+                    return request;
+                }
+            }
+            panic!("missing second range");
+        });
+        let mut reader = PeerHttp {
+            http: oxideav_http::HttpSource::open_with_config(&url, &http_source_config()).unwrap(),
+            phase: PeerPhase::Waiting,
+            steady_read: Duration::from_secs(1),
+        };
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'A']);
+        let result = reader.read(&mut byte);
+        let request = server.join().unwrap();
+        assert_eq!(byte, [b'A'], "mixed versions at the first unread byte");
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert!(request.contains("if-range: \"v1\""));
+    }
+
+    #[test]
+    fn peer_wait_rejects_same_size_replacement() {
+        reject_peer_replacement("ETag: \"v2\"\r\n");
+    }
+
+    #[test]
+    fn peer_wait_rejects_missing_echo_on_tagged_resume() {
+        reject_peer_replacement("");
+    }
+
     #[test]
     fn peer_wait_switches_socket_timeout_and_resumes_at_first_unread_byte() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
