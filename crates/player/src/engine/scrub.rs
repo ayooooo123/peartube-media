@@ -70,6 +70,10 @@ impl Cache {
         })
     }
 
+    pub(super) fn collecting(&self) -> bool {
+        self.landing.is_some()
+    }
+
     pub(super) fn skipped(&mut self, pts: f64) {
         self.skipped = Some(self.skipped.map_or(pts, |last| last.max(pts)));
     }

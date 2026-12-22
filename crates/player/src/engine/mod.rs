@@ -1419,6 +1419,9 @@ fn make_decoder(ctx: &RuntimeContext, params: &CodecParameters) -> oxideav_core:
     let built = std::panic::catch_unwind(AssertUnwindSafe(|| {
         let annex_b_h264 = params.codec_id.as_str() == "h264" && is_annex_b(&params.extradata);
         let mut bare = params.clone();
+        if params.codec_id.as_str() == "av1" {
+            bare.options.insert("preroll_events", "true");
+        }
         let parameter_sets = if annex_b_h264 { std::mem::take(&mut bare.extradata) } else { Vec::new() };
         let mut decoder = ctx.codecs.first_decoder(&bare)?;
         // The thread budget is set before the first packet, so a decoder that
@@ -4244,6 +4247,9 @@ struct VideoSession {
     preroll_pts: Option<i64>,
     /// A small H.264 stream can use a second worker to reach the seek target.
     parallel_preroll: bool,
+    /// Drop only a contiguous prefix of timed AV1 packets. After the
+    /// first possible landing, a reordered timestamp must not reopen it.
+    preroll_until: Option<f64>,
     /// When set, an outage/recovery episode is pending and retains this allowance.
     recovery_deadline: Option<Instant>,
     control: Arc<PipelineVideoControl>,
@@ -4345,6 +4351,7 @@ impl VideoSession {
             deadline,
             preroll_pts: None,
             parallel_preroll: false,
+            preroll_until: None,
             recovery_deadline: None,
             control,
             sw_decoder: None,
@@ -4496,6 +4503,7 @@ impl VideoSession {
         self.deadline = new_deadline;
         self.preroll_pts = None;
         self.parallel_preroll = false;
+        self.preroll_until = None;
         if is_recovery {
             self.recovery_deadline = Some(new_deadline);
         } else {
@@ -5068,6 +5076,38 @@ impl VideoSession {
         }
     }
 
+    fn begin_preroll(&mut self, stream: &StreamInfo, packet: &Packet, seek: Seek) {
+        self.parallel_preroll = parallel_preview_preroll(stream, packet, seek);
+        self.preroll_until = (stream.params.codec_id.as_str() == "av1"
+            && seek.origin == SeekOrigin::User && !self.scrub.collecting())
+            .then_some(seek.show_from);
+    }
+
+    fn send_software_packet(
+        &mut self,
+        stream: &StreamInfo,
+        packet: &mut Packet,
+    ) -> std::thread::Result<oxideav_core::Result<()>> {
+        let saved = packet.flags.discard;
+        if let Some(floor) = self.preroll_until {
+            if packet.pts.is_some_and(|pts| stream.time_base.seconds_of(pts.max(0)) < floor) {
+                packet.flags.discard = true;
+            } else {
+                self.preroll_until = None;
+            }
+        }
+        let decoder = self.sw_decoder.as_mut().unwrap();
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            if self.need_keyframe && self.parallel_preroll {
+                decoder.set_execution_context(&oxideav_core::ExecutionContext::with_threads(2));
+            }
+            decoder.send_packet(packet)
+        }));
+        // A cached GOP is also replayed without a seek.
+        packet.flags.discard = saved;
+        result
+    }
+
     fn drain_one_decoder_frame(
         &mut self,
         shared: &SharedState,
@@ -5087,6 +5127,17 @@ impl VideoSession {
             decoder.receive_decoded()
         }));
         match recv {
+            Ok(Ok(DecodedFrame::Owned(Frame::PrerollComplete { pts }))) => {
+                let seek = *shared.active_seek.lock();
+                if let Some(s) = seek && s.origin == SeekOrigin::User
+                    && s.generation == self.seek_generation && s.generation > self.shown_seek
+                    && stream.time_base.seconds_of(pts.max(0)) < s.show_from
+                {
+                    let ticks = self.frame_clock.time(Some(pts), self.packet_pts_seed.take());
+                    self.note_preroll_progress(ticks, shared.active_now());
+                }
+                Ok(true)
+            }
             Ok(Ok(DecodedFrame::Owned(Frame::StreamParams(params)))) => {
                 let mut changed = self.output_watch.observe(decoder.as_ref(), &mut self.decoded_params);
                 changed |= self.decoded_params.merge_output_params(&params);
@@ -5850,7 +5901,7 @@ fn step_video_phase(
             // retained across a preview. Otherwise software only borrows
             // the input, so give the original allocation to the GOP cache.
             let mut cache_after_send = false;
-            let QueuedPacket { packet, metadata } =
+            let QueuedPacket { mut packet, metadata } =
                 if let Some(queued) = session.retained_packet.take() {
                     queued
                 } else if let Some(replayed) = session.replay_queue.pop_front() {
@@ -6127,7 +6178,7 @@ fn step_video_phase(
                             session.retained_packet = Some(QueuedPacket { packet, metadata });
                             return PhaseStep::Continue(VideoPhase::Feeding(feeding));
                         }
-                        session.parallel_preroll = parallel_preview_preroll(stream, &packet, seek);
+                        session.begin_preroll(stream, &packet, seek);
                     }
                 }
                 if skips_before_target(shared, stream, &packet, session.shown_seek, &mut session.non_reference) {
@@ -6146,13 +6197,7 @@ fn step_video_phase(
                     let decoder = session.sw_decoder.as_mut().unwrap();
                     std::panic::catch_unwind(AssertUnwindSafe(|| decoder.send_packet(&bl_pkt)))
                 } else {
-                    let decoder = session.sw_decoder.as_mut().unwrap();
-                    std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        if session.need_keyframe && session.parallel_preroll {
-                            decoder.set_execution_context(&oxideav_core::ExecutionContext::with_threads(2));
-                        }
-                        decoder.send_packet(&packet)
-                    }))
+                    session.send_software_packet(stream, &mut packet)
                 };
                 if cache_after_send {
                     session.gop_cache.record(Cow::Owned(QueuedPacket { packet, metadata }), stream.time_base);
@@ -8805,6 +8850,52 @@ mod platform_sw_fallback_tests {
         session.note_preroll_progress(0, end);
         session.note_preroll_progress(1, end);
         assert_eq!(session.effective_deadline(), end + READY_TIMEOUT, "backwards seek starts fresh");
+    }
+
+    #[test]
+    fn software_seek_preroll_completion_advances_an_untimed_landing_without_presenting() {
+        let (mut stream, shared) = make_video_stream_and_shared(false);
+        stream.params = CodecParameters::video(CodecId::new("av1"));
+        let mut ctx = RuntimeContext::new();
+        oxideav_av1::register(&mut ctx);
+        shared.set_paused(true);
+        shared.seek_gen.store(1, Ordering::SeqCst);
+        let seek = Seek { generation: 1, target: 1.0, show_from: 1.0, origin: SeekOrigin::User };
+        *shared.active_seek.lock() = Some(seek);
+        let retired = Arc::new(AtomicBool::new(false));
+        let now = shared.active_now();
+        let deadline = now + Duration::from_secs(1);
+        let mut session = VideoSession::new(&stream, &shared, &retired, 1, 1, deadline, false);
+        let mut decoder = make_decoder(&ctx, &stream.params).unwrap();
+        decoder.set_execution_context(&oxideav_core::ExecutionContext::serial());
+        session.sw_decoder = Some(decoder);
+        // A 16x16 profile-0 key followed by two show-existing pictures.
+        let mut key = Packet::new(0, stream.time_base, vec![
+            0x12, 0, 0x0a, 0x0a, 0, 0, 0, 1, 0x9f, 0xfb, 0xff, 0xf3,
+            0, 0x80, 0x32, 0x14, 0x10, 0, 0xbc, 0, 0, 2, 0x40, 0,
+            0, 0, 0x78, 0x9d, 0x76, 0x2f, 0x67, 0x6c, 0xc7, 0xee, 0x51, 0x80,
+        ]);
+        key.pts = Some(0);
+        key.flags.keyframe = true;
+        let mut repeat = Packet::new(0, stream.time_base, vec![0x1a, 1, 0x88]);
+        repeat.pts = Some(500);
+        session.begin_preroll(&stream, &key, seek);
+        session.frame_clock.note_duration(Some(500));
+        for packet in [&mut key, &mut repeat] {
+            session.packet_pts_seed = packet.pts;
+            session.send_software_packet(&stream, packet).unwrap().unwrap();
+            assert!(!packet.flags.discard, "cached input must remain replayable");
+            assert!(session.drain_one_decoder_frame(&shared, &stream).unwrap());
+            assert!(session.pending_format_change.is_none());
+            assert!(session.retained_frame.is_none());
+            assert!(!session.first_picture_reported);
+        }
+        assert_eq!(session.effective_deadline(), now + READY_TIMEOUT);
+        repeat.pts = None;
+        session.send_software_packet(&stream, &mut repeat).unwrap().unwrap();
+        assert!(session.drain_one_decoder_frame(&shared, &stream).unwrap());
+        assert_eq!(session.retained_frame.as_ref().unwrap().pts, Duration::from_secs(1));
+        assert!(session.preroll_until.is_none());
     }
 
     #[test]
