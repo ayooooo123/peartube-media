@@ -198,6 +198,31 @@ fn split_rpu_is_found_behind_a_block_with_nothing_for_the_picture() {
     );
 }
 
+/// Blocks that one picture waited through do not shorten the wait of the next.
+#[test]
+fn split_rpu_wait_starts_again_with_each_picture() {
+    let blocks = [
+        (0, true, vec![(21, 0), (62, 0)]),
+        (42, false, vec![(1, 1)]),
+        (83, false, vec![(39, 2)]),
+        (83, false, vec![(1, 2), (62, 2)]),
+        (125, false, vec![(1, 3)]),
+        (167, false, vec![(39, 4)]),
+        (167, false, vec![(62, 3)]),
+        (167, false, vec![(1, 4), (62, 4)]),
+    ];
+    assert_eq!(
+        split_rpu::play("wait-again", 8, &hdr10_hvcc(), &blocks),
+        [
+            (0, true, vec![(21, 0), (62, 0)]),
+            (42, false, vec![(1, 1)]),
+            (83, false, vec![(39, 2), (1, 2), (62, 2)]),
+            (125, false, vec![(1, 3), (62, 3)]),
+            (167, false, vec![(39, 4), (1, 4), (62, 4)]),
+        ]
+    );
+}
+
 /// A slice of the enhancement layer is not a picture of its own.
 #[test]
 fn split_rpu_block_with_layer_1_slices_goes_to_the_picture_before() {
@@ -235,6 +260,31 @@ fn split_rpu_survives_an_empty_block() {
             (0, true, vec![(21, 0), (62, 0)]),
             (42, false, vec![(1, 1), (62, 1)]),
             (83, true, vec![(32, 2), (33, 2), (21, 2), (62, 2)]),
+        ]
+    );
+}
+
+/// A damaged picture still goes to the decoder, which may hide the damage. Its
+/// bytes do not change, and what waits for a real picture keeps waiting.
+#[test]
+fn split_rpu_repair_passes_a_damaged_block_on() {
+    use split_rpu::DAMAGED;
+    let blocks = [
+        (0, true, vec![(21, 0), (62, 0)]),
+        (42, false, vec![(1, 1)]),
+        (83, false, vec![DAMAGED]),
+        (125, false, vec![(33, 3)]),
+        (125, false, vec![DAMAGED]),
+        (167, false, vec![(1, 4), (62, 4)]),
+    ];
+    assert_eq!(
+        split_rpu::play("damaged", 8, &hdr10_hvcc(), &blocks),
+        [
+            (0, true, vec![(21, 0), (62, 0)]),
+            (42, false, vec![(1, 1)]),
+            (83, false, vec![DAMAGED]),
+            (125, false, vec![DAMAGED]),
+            (167, false, vec![(33, 3), (1, 4), (62, 4)]),
         ]
     );
 }
