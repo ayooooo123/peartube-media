@@ -1228,18 +1228,10 @@ impl Seek for PeerHttp {
 impl Read for PeerHttp {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if matches!(self.phase, PeerPhase::Resume) {
-            let pos = self.http.stream_position()?;
-            if pos == self.http.len() {
+            if buf.is_empty() || self.http.stream_position()? == self.http.len() {
                 return Ok(0);
             }
-            let mut next = oxideav_http::HttpSource::open_with_config(
-                self.http.request_uri(), &http_read_config(self.steady_read),
-            ).map_err(|e| std::io::Error::other(e.to_string()))?;
-            if next.len() != self.http.len() {
-                return Err(std::io::Error::other("torrent size changed during playback"));
-            }
-            next.seek(SeekFrom::Start(pos))?;
-            self.http = next;
+            self.http.resume_with_read_timeout(self.steady_read)?;
             self.phase = PeerPhase::Playing;
         }
         let n = self.http.read(buf)?;
@@ -1859,23 +1851,64 @@ mod tests {
     }
 
     #[test]
+    fn peer_wait_does_not_splice_a_same_size_replacement() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/bytes", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut version = 1;
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let request = peer_request(&socket).to_ascii_lowercase();
+                if request.starts_with("head ") {
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nAccept-Ranges: bytes\r\nETag: \"v{version}\"\r\nConnection: close\r\n\r\n").unwrap();
+                } else if request.contains("range: bytes=0-") {
+                    socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/2\r\nContent-Length: 1\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nA").unwrap();
+                    version = 2;
+                } else {
+                    assert!(request.contains("range: bytes=1-"));
+                    if request.contains("if-range: \"v1\"") {
+                        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nETag: \"v2\"\r\nConnection: close\r\n\r\nXY").unwrap();
+                    } else {
+                        socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-1/2\r\nContent-Length: 1\r\nETag: \"v2\"\r\nConnection: close\r\n\r\nY").unwrap();
+                    }
+                    return;
+                }
+            }
+            panic!("missing second range");
+        });
+        let mut reader = PeerHttp {
+            http: oxideav_http::HttpSource::open_with_config(&url, &http_source_config()).unwrap(),
+            phase: PeerPhase::Waiting,
+            steady_read: Duration::from_secs(1),
+        };
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'A']);
+        let result = reader.read(&mut byte);
+        server.join().unwrap();
+        assert_eq!(byte, [b'A'], "mixed versions at the first unread byte");
+        assert!(result.unwrap_err().to_string().contains("If-Range"));
+    }
+
+    #[test]
     fn peer_wait_switches_socket_timeout_and_resumes_at_first_unread_byte() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/movie", listener.local_addr().unwrap());
         let (release, hold) = mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
-            for step in 0..4 {
+            for step in 0..3 {
                 let (mut socket, _) = listener.accept().unwrap();
                 let request = peer_request(&socket);
-                if step % 2 == 0 {
+                if step == 0 {
                     assert!(request.starts_with("HEAD"));
-                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n").unwrap();
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nAccept-Ranges: bytes\r\nETag: \"first\"\r\nConnection: close\r\n\r\n").unwrap();
                 } else if step == 1 {
                     socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n").unwrap();
                     std::thread::sleep(Duration::from_millis(250));
                     socket.write_all(b"A").unwrap();
                 } else {
                     assert!(request.to_ascii_lowercase().contains("range: bytes=1-"));
+                    assert!(request.to_ascii_lowercase().contains("if-range: \"first\""));
                     socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-1/2\r\nContent-Length: 1\r\nConnection: close\r\n\r\n").unwrap();
                     hold.recv_timeout(Duration::from_secs(3)).unwrap();
                 }
