@@ -8,7 +8,9 @@
 //!
 //! [`wrap`] puts such NAL units where they belong: what follows a picture (RPU,
 //! enhancement layer, suffix SEI) into the picture before, the rest into the
-//! picture after. No packet without a picture leaves it.
+//! picture after. An RPU goes to the picture before only if that one waits for
+//! it. Otherwise it goes to the next picture, if that has none of its own.
+//! No packet without a picture leaves [`wrap`].
 //!
 //! Only a picture without an RPU, in a stream that has them, waits for the next
 //! packet. All other pictures pass at once.
@@ -29,6 +31,9 @@ const AUD: u8 = 35;
 const SUFFIX_SEI: u8 = 40;
 const RPU: u8 = 62;
 const ENHANCEMENT_LAYER: u8 = 63;
+
+/// Packets without a picture that a picture waits through for its RPU.
+const MAX_WAIT: u8 = 2;
 
 /// NAL units to keep for the next picture. A stream with more of them and no
 /// picture is damaged.
@@ -66,60 +71,106 @@ fn kind(nal: &[u8]) -> u8 {
     (nal[0] >> 1) & 0x3F
 }
 
+/// In the enhancement layer: `nuh_layer_id` is not 0.
+fn is_enhancement(nal: &[u8]) -> bool {
+    nal[0] & 1 != 0 || nal.get(1).is_some_and(|&byte| byte >> 3 != 0)
+}
+
+fn is_picture(nal: &[u8]) -> bool {
+    kind(nal) < VPS && !is_enhancement(nal)
+}
+
+/// What comes behind the slices of a picture, in the same access unit.
+fn is_trailing(nal: &[u8]) -> bool {
+    matches!(kind(nal), SUFFIX_SEI | RPU | ENHANCEMENT_LAYER) || is_enhancement(nal)
+}
+
 type Queued = (Packet, PacketMetadata);
 
 struct Stream {
     framing: Framing,
     rpu_seen: bool,
-    /// A picture without an RPU, until the next packet.
+    /// A picture without an RPU, until its RPU or the next picture comes.
     held: Option<Queued>,
-    /// NAL units of packets without a picture, for the next picture.
+    /// Packets without a picture since then.
+    waited: u8,
+    /// NAL units of packets without a picture, for the start of the next picture.
     pending: Vec<Vec<u8>>,
+    /// The same for its end: an RPU, and the enhancement layer with it.
+    pending_end: Vec<Vec<u8>>,
     /// One of those packets was marked as a keyframe.
     pending_keyframe: bool,
 }
 
 impl Stream {
     fn new(framing: Framing) -> Self {
-        Self { framing, rpu_seen: false, held: None, pending: Vec::new(), pending_keyframe: false }
+        Self {
+            framing,
+            rpu_seen: false,
+            held: None,
+            waited: 0,
+            pending: Vec::new(),
+            pending_end: Vec::new(),
+            pending_keyframe: false,
+        }
     }
 
     /// Forgets the packets around a seek, not what the stream is.
     fn reset(&mut self) {
-        self.held = None;
-        self.pending.clear();
-        self.pending_keyframe = false;
+        *self = Self { rpu_seen: self.rpu_seen, ..Self::new(self.framing) };
     }
 
     fn push(&mut self, (mut packet, mut metadata): Queued, ready: &mut VecDeque<Queued>) {
         let nals = extract_nals(&packet.data, self.framing);
-        let has = |wanted: fn(u8) -> bool| nals.iter().any(|nal| wanted(kind(nal)));
-        if !nals.is_empty() && !has(|kind| kind < VPS) {
-            self.pending_keyframe |= packet.flags.keyframe || metadata.container_keyframe;
-            let (mut after, before): (Vec<&[u8]>, Vec<&[u8]>) = nals
-                .iter()
-                .partition(|nal| matches!(kind(nal), SUFFIX_SEI | RPU | ENHANCEMENT_LAYER));
-            // The RPU is the last NAL unit of its picture.
-            after.sort_by_key(|nal| kind(nal) == RPU);
-            if let Some(mut held) = self.held.take() {
-                for nal in after {
-                    push_nal(&mut held.0.data, nal, self.framing);
-                }
-                ready.push_back(held);
+        if nals.is_empty() {
+            // Damaged data still goes to the decoder. Nothing at all does not.
+            if packet.data.iter().any(|&byte| byte != 0) {
+                ready.extend(self.held.take());
+                ready.push_back((packet, metadata));
             }
-            if self.pending.len() + before.len() > MAX_PENDING {
+            return;
+        }
+        let is_rpu = |nal: &&[u8]| kind(nal) == RPU;
+        let mut has_rpu = nals.iter().any(is_rpu);
+        if !nals.iter().any(|nal| is_picture(nal)) {
+            self.pending_keyframe |= packet.flags.keyframe || metadata.container_keyframe;
+            let (mut after, before): (Vec<&[u8]>, Vec<&[u8]>) =
+                nals.iter().partition(|nal| is_trailing(nal));
+            // The RPU is the last NAL unit of its picture.
+            after.sort_by_key(is_rpu);
+            if self.pending.len() + self.pending_end.len() + nals.len() > MAX_PENDING {
                 self.pending.clear();
+                self.pending_end.clear();
             }
             self.pending.extend(before.into_iter().map(<[u8]>::to_vec));
+            if let Some((held, _)) = &mut self.held {
+                for nal in after {
+                    push_nal(&mut held.data, nal, self.framing);
+                }
+                self.waited += 1;
+                if has_rpu || self.waited == MAX_WAIT {
+                    ready.extend(self.held.take());
+                }
+            } else {
+                let after = after.into_iter().filter(|nal| kind(nal) != SUFFIX_SEI);
+                self.pending_end.extend(after.map(<[u8]>::to_vec));
+            }
             return;
         }
 
-        let has_rpu = has(|kind| kind == RPU);
-        let keyframe = has(|kind| (16..24).contains(&kind));
-        if let Some(data) = self.with_pending(&nals) {
+        let keyframe = nals.iter().any(|nal| is_picture(nal) && (16..24).contains(&kind(nal)));
+        let rebuilt = self.with_pending(&nals);
+        if let Some(data) = rebuilt {
             packet.data = data;
         }
         self.pending.clear();
+        let end = std::mem::take(&mut self.pending_end);
+        if !has_rpu && end.iter().any(|nal| kind(nal) == RPU) {
+            for nal in &end {
+                push_nal(&mut packet.data, nal, self.framing);
+            }
+            has_rpu = true;
+        }
         if std::mem::take(&mut self.pending_keyframe) && keyframe {
             packet.flags.keyframe = true;
             metadata.container_keyframe = true;
@@ -128,6 +179,7 @@ impl Stream {
         self.rpu_seen |= has_rpu;
         if self.rpu_seen && !has_rpu {
             self.held = Some((packet, metadata));
+            self.waited = 0;
         } else {
             ready.push_back((packet, metadata));
         }
@@ -488,6 +540,11 @@ mod tests {
                 (0, true, vec![(35, 6), (32, 2), (33, 3), (34, 4), (39, 5), (39, 7), (19, 8)]),
                 (42, false, vec![(1, 9)]),
             ]
+        );
+        // The delimiter goes before the picture's own parameter sets, SEI behind them.
+        assert_eq!(
+            run(vec![(0, false, vec![(39, 1), (35, 2)]), (0, true, vec![(32, 3), (33, 4), (19, 5)])]),
+            [(0, true, vec![(35, 2), (32, 3), (33, 4), (39, 1), (19, 5)])]
         );
     }
 }

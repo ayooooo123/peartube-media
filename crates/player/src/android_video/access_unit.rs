@@ -1,14 +1,17 @@
 //! Turns one demuxed packet into the bytes of one MediaCodec input buffer.
 
 use std::borrow::Cow;
+use std::time::Duration;
 
+use super::stamps::InputStamps;
 use crate::annexb::convert_packet_to_annex_b;
-use crate::headers::codec::{Framing, extract_nals, push_nal, strip_hdr10_plus};
+pub use crate::headers::codec::Framing;
+use crate::headers::codec::{extract_nals, push_nal, strip_hdr10_plus};
 use crate::headers::dovi_rpu::rewrite_p7_packet_to_p81;
 
 /// How the decoder in use wants its pictures.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct InputPlan {
+pub struct InputPlan {
     /// Framing of the packets. Codecs without NAL units count as Annex B.
     pub framing: Framing,
     /// The stream is Dolby Vision profile 7, the decoder gets profile 8.1.
@@ -23,18 +26,19 @@ pub(crate) struct InputPlan {
 /// What happens to Dolby Vision metadata (RPU). A stream shows it on every
 /// picture or on none: some chips apply it in their plain HEVC decoder too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RpuRule {
+pub enum RpuRule {
     /// Not HEVC.
     Ignore,
-    /// Every picture has one. A picture without gets the last one again.
+    /// Every picture has one. A single picture without gets the last one again.
     EveryPicture,
     /// No picture has one, nor an enhancement layer: the base layer plays alone.
     Remove,
 }
 
-/// The Dolby Vision metadata (RPU NAL unit) of the last picture.
+/// The Dolby Vision metadata (RPU NAL unit) of the last picture. Empty: it had
+/// none of its own.
 #[derive(Debug, Default)]
-pub(crate) struct LastRpu {
+pub struct LastRpu {
     nal: Vec<u8>,
     /// The picture just prepared had none and got this one.
     pub repeated: bool,
@@ -42,7 +46,8 @@ pub(crate) struct LastRpu {
 
 impl LastRpu {
     /// Keeps the RPU of `data`, or adds the last one: after a picture without
-    /// an RPU the TV leaves Dolby Vision, with a black screen both ways.
+    /// an RPU the TV leaves Dolby Vision, with a black screen both ways. It adds
+    /// one only once: more pictures without an RPU are the end of Dolby Vision.
     fn fill(&mut self, data: &mut Cow<'_, [u8]>, framing: Framing) {
         let nals = extract_nals(data, framing);
         let kind = |nal: &[u8]| (nal[0] >> 1) & 0x3F;
@@ -51,8 +56,38 @@ impl LastRpu {
             self.nal.extend_from_slice(rpu);
         } else if !self.nal.is_empty() && nals.iter().any(|nal| kind(nal) < 32) {
             push_nal(data.to_mut(), &self.nal, framing);
+            self.nal.clear();
             self.repeated = true;
         }
+    }
+}
+
+/// What the pictures before mean for the next one.
+#[derive(Debug, Default)]
+pub struct PictureInput {
+    stamps: InputStamps,
+    rpu: LastRpu,
+}
+
+impl PictureInput {
+    /// The bytes to queue for `packet`.
+    pub fn prepare<'a>(&mut self, plan: InputPlan, packet: &'a [u8]) -> Cow<'a, [u8]> {
+        plan.prepare(packet, &mut self.rpu)
+    }
+
+    /// The picture just prepared got the RPU of the one before.
+    pub fn repeated_rpu(&self) -> bool {
+        self.rpu.repeated
+    }
+
+    /// The time to queue a picture shown at `pts` with.
+    pub fn stamp(&mut self, pts: Duration) -> u64 {
+        self.stamps.next(pts)
+    }
+
+    /// A flush, a seek or another film: the pictures before are gone.
+    pub fn restart(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -72,7 +107,7 @@ fn base_layer(packet: &[u8], framing: Framing) -> Option<Vec<u8>> {
 
 impl InputPlan {
     /// The bytes to queue for `packet`, in one buffer, as the packet is one picture.
-    pub(crate) fn prepare<'a>(&self, packet: &'a [u8], rpu: &mut LastRpu) -> Cow<'a, [u8]> {
+    pub fn prepare<'a>(&self, packet: &'a [u8], rpu: &mut LastRpu) -> Cow<'a, [u8]> {
         let mut data = Cow::Borrowed(packet);
         if self.convert_p7_to_81
             && let Some(rewritten) = rewrite_p7_packet_to_p81(&data, self.framing)
@@ -163,8 +198,9 @@ mod tests {
         let rpu = |n: u8| nal(62, 0, &[0x19, n, 0x80]);
         let picture = |n: u8| nal(1, 0, &[n; 9]);
         let first = [picture(1), rpu(1)];
+        let second = [picture(1), rpu(2)];
         let bare = [picture(2)];
-        let filled = [picture(2), rpu(1)];
+        let filled = [picture(2), rpu(2)];
         for (framing, pack) in [
             (Framing::LengthPrefixed(4), length_prefixed as fn(&[Vec<u8>]) -> Vec<u8>),
             (Framing::AnnexB, annex_b),
@@ -174,12 +210,15 @@ mod tests {
             // Before the first RPU there is nothing to repeat.
             assert_eq!(&*plan.prepare(&pack(&bare), &mut last), annex_b(&bare));
             assert!(!last.repeated);
-            assert_eq!(&*plan.prepare(&pack(&first), &mut last), annex_b(&first));
-            assert!(!last.repeated);
-            for _ in 0..2 {
-                assert_eq!(&*plan.prepare(&pack(&bare), &mut last), annex_b(&filled));
-                assert!(last.repeated);
+            for own in [&first, &second] {
+                assert_eq!(&*plan.prepare(&pack(own), &mut last), annex_b(own));
+                assert!(!last.repeated);
             }
+            assert_eq!(&*plan.prepare(&pack(&bare), &mut last), annex_b(&filled));
+            assert!(last.repeated);
+            // A longer gap is the end of Dolby Vision.
+            assert_eq!(&*plan.prepare(&pack(&bare), &mut last), annex_b(&bare));
+            assert!(!last.repeated);
             assert_eq!(&*plan.prepare(&pack(&first), &mut last), annex_b(&first));
             assert!(!last.repeated);
 

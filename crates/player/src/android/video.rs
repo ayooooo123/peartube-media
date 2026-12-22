@@ -8,11 +8,10 @@ use super::surface::{SurfaceBinding, SurfaceBindingLease, SurfaceId};
 use super::vsync::{VsyncPacer, release_lead_ns};
 use crate::android_hdr::{SwColor, SwFrameShape, SwStandard, SwSurface, SwSurfaceState, HdrTransfer};
 use crate::android_paused_frame::{PaintedSurface, PausedHold};
-use crate::android_video::access_unit::{InputPlan, LastRpu, RpuRule};
+use crate::android_video::access_unit::{InputPlan, PictureInput, RpuRule};
 use crate::android_video::dovi::{android_profile, profile_level_keys};
 use crate::android_video::rate::{FormatNumber, open_with_rate, rate_keys};
 use crate::android_video::release::{Release, release};
-use crate::android_video::stamps::InputStamps;
 use crate::android_video::switches::{dolby_vision_off, trace_on};
 use crate::android_video::trace::Trace;
 use crate::backend::{
@@ -1063,8 +1062,7 @@ struct CodecMeta {
     convert_p7_to_81: bool,
     has_hdr_static_info: bool,
     nominal_fps: Option<f32>,
-    stamps: InputStamps,
-    last_rpu: LastRpu,
+    input: PictureInput,
     /// `debug.peartube.dv` was 0 when the codec opened.
     dv_off: bool,
     /// The codec gave out an input buffer for a picture or end of stream
@@ -1383,7 +1381,7 @@ fn run_codec_session(
                             match reset {
                                 Ok(()) => {
                                     meta.needs_flush = false;
-                                    meta.stamps.clear();
+                                    meta.input.restart();
                                     if let Some(trace) = &mut meta.trace {
                                         trace.flush();
                                         video_log(&format!("new producer flushed={flushed}"));
@@ -1806,7 +1804,8 @@ fn queue_picture(
         return false;
     };
 
-    let data = meta.input_plan().prepare(&packet.data, &mut meta.last_rpu);
+    let plan = meta.input_plan();
+    let data = meta.input.prepare(plan, &packet.data);
     let raw_dest = in_buf.buffer_mut();
     if raw_dest.len() < data.len() {
         fail("input buffer capacity too small".into());
@@ -1840,13 +1839,13 @@ fn queue_picture(
     if last {
         flags |= BUFFER_FLAG_END_OF_STREAM;
     }
-    let us = meta.stamps.next(pts);
+    let us = meta.input.stamp(pts);
     let queued = codec.queue_input_buffer(in_buf, 0, data.len(), us, flags);
     if let Some(trace) = &mut meta.trace {
         let hevc = hdr_codec == Some("hevc");
         let reply = queued.as_ref().map_or_else(|e| format!("{e:?}"), |()| "ok".into());
         let mut line = trace.input(us, packet.data.len(), &data, flags, hevc, &reply);
-        if meta.last_rpu.repeated {
+        if meta.input.repeated_rpu() {
             line.push_str(" rpu=repeat");
         }
         video_log(&line);
@@ -2992,8 +2991,7 @@ fn configure_and_start_codec(
                                 convert_p7_to_81,
                                 has_hdr_static_info,
                                 nominal_fps,
-                                stamps: InputStamps::default(),
-                                last_rpu: LastRpu::default(),
+                                input: PictureInput::default(),
                                 dv_off,
                                 needs_flush: false,
                                 trace: open_trace(),
@@ -3050,8 +3048,7 @@ fn configure_and_start_codec(
             convert_p7_to_81,
             has_hdr_static_info,
             nominal_fps,
-            stamps: InputStamps::default(),
-            last_rpu: LastRpu::default(),
+            input: PictureInput::default(),
             dv_off,
             needs_flush: false,
             trace: open_trace(),

@@ -14,6 +14,7 @@ use oxideav_core::{
     TransferCharacteristics, VideoFrame, VideoPlane,
 };
 use oxideav_pixfmt::ColorSpace;
+use player::android_video::access_unit::{Framing, InputPlan, PictureInput, RpuRule};
 use player::android_hdr::{
     media_codec_color_keys, stream_color_signal, sw_color, sw_rgba, video_is_hdr, HdrTransfer, MediaCodecColorKeys,
     HAL_PIXEL_FORMAT_RGBA_8888, HAL_PIXEL_FORMAT_RGBX_8888, SwApplied, SwWindow,
@@ -121,7 +122,8 @@ fn sdr_mp4() -> CodecParameters {
 /// Vision for a moment at the end of every group and shows a black screen.
 fn check_split_rpu(profile: u8) {
     use split_rpu::{ENHANCEMENT_LAYER, KEYFRAME, RPU, SLICE};
-    let pictures = split_rpu::play(profile, &hdr10_hvcc());
+    let blocks = split_rpu::split_groups(profile);
+    let pictures = split_rpu::play(&format!("profile-{profile}"), profile, &hdr10_hvcc(), &blocks);
     assert_eq!(pictures.len(), 9, "one packet for each picture: {pictures:?}");
     for (n, (time, keyframe, nals)) in pictures.iter().enumerate() {
         let is_key = n % 3 == 0;
@@ -156,6 +158,160 @@ fn split_rpu_profile_5_reaches_its_picture() {
 #[test]
 fn split_rpu_profile_7_reaches_its_picture_with_the_enhancement_layer() {
     check_split_rpu(7);
+}
+
+/// An access unit delimiter or an SEI in a block of its own sits between the
+/// picture and the block with its RPU. A third block is too far away.
+#[test]
+fn split_rpu_is_found_behind_a_block_with_nothing_for_the_picture() {
+    let key = (0, true, vec![(21, 0), (62, 0)]);
+    let next = (83, true, vec![(32, 2), (21, 2), (62, 2)]);
+    for (name, between) in [("aud", (35, 1)), ("sei", (39, 1)), ("suffix-sei", (40, 1))] {
+        let blocks = [
+            key.clone(),
+            (42, false, vec![(1, 1)]),
+            (83, false, vec![between]),
+            (83, false, vec![(32, 2), (62, 1)]),
+            next.clone(),
+        ];
+        let pictures = split_rpu::play(name, 8, &hdr10_hvcc(), &blocks);
+        let times: Vec<_> = pictures.iter().map(|picture| picture.0).collect();
+        assert_eq!(times, [0, 42, 83], "{name}");
+        assert_eq!(pictures[1].2.last(), Some(&(62, 1)), "{name}: {pictures:?}");
+        assert_eq!(pictures[2].2.last(), Some(&(62, 2)), "{name}: {pictures:?}");
+    }
+    let blocks = [
+        key.clone(),
+        (42, false, vec![(1, 1)]),
+        (83, false, vec![(39, 1)]),
+        (83, false, vec![(39, 1)]),
+        (83, false, vec![(62, 1)]),
+        next.clone(),
+    ];
+    assert_eq!(
+        split_rpu::play("too-far", 8, &hdr10_hvcc(), &blocks),
+        [
+            key,
+            (42, false, vec![(1, 1)]),
+            (83, true, vec![(32, 2), (39, 1), (39, 1), (21, 2), (62, 2)]),
+        ]
+    );
+}
+
+/// A slice of the enhancement layer is not a picture of its own.
+#[test]
+fn split_rpu_block_with_layer_1_slices_goes_to_the_picture_before() {
+    use split_rpu::LAYER_1;
+    let key = (0, true, vec![(21, 0), (LAYER_1 | 21, 0), (62, 0)]);
+    let next = (83, true, vec![(32, 2), (21, 2), (LAYER_1 | 21, 2), (62, 2)]);
+    let blocks = [
+        key.clone(),
+        (42, false, vec![(1, 1)]),
+        (83, false, vec![(32, 2), (LAYER_1 | 34, 1), (LAYER_1 | 1, 1), (62, 1)]),
+        next.clone(),
+    ];
+    assert_eq!(
+        split_rpu::play("layer-1", 7, &hdr10_hvcc(), &blocks),
+        [key, (42, false, vec![(1, 1), (LAYER_1 | 34, 1), (LAYER_1 | 1, 1), (62, 1)]), next]
+    );
+}
+
+/// A block with no NAL unit is not queued, and changes nothing around it.
+#[test]
+fn split_rpu_survives_an_empty_block() {
+    use split_rpu::NOTHING;
+    let blocks = [
+        (0, true, vec![(21, 0), (62, 0)]),
+        (42, false, vec![(1, 1)]),
+        (42, false, vec![NOTHING]),
+        (83, false, vec![(32, 2), (33, 2), (62, 1)]),
+        (83, false, vec![NOTHING]),
+        (83, true, vec![(21, 2), (62, 2)]),
+        (125, false, vec![NOTHING]),
+    ];
+    assert_eq!(
+        split_rpu::play("empty", 8, &hdr10_hvcc(), &blocks),
+        [
+            (0, true, vec![(21, 0), (62, 0)]),
+            (42, false, vec![(1, 1), (62, 1)]),
+            (83, true, vec![(32, 2), (33, 2), (21, 2), (62, 2)]),
+        ]
+    );
+}
+
+/// A file can have each RPU in a block in front of its picture. With no picture
+/// waiting for one, it belongs to the next picture, unless that has its own.
+#[test]
+fn split_rpu_in_front_of_its_picture_stays_with_it() {
+    let blocks = [
+        (0, false, vec![(62, 0)]),
+        (0, true, vec![(21, 0)]),
+        (42, false, vec![(63, 1), (62, 1)]),
+        (42, false, vec![(1, 1)]),
+        (83, false, vec![(62, 9)]),
+        (83, false, vec![(1, 2), (62, 2)]),
+    ];
+    assert_eq!(
+        split_rpu::play("in-front", 8, &hdr10_hvcc(), &blocks),
+        [
+            (0, true, vec![(21, 0), (62, 0)]),
+            (42, false, vec![(1, 1), (63, 1), (62, 1)]),
+            (83, false, vec![(1, 2), (62, 2)]),
+        ]
+    );
+}
+
+/// A Dolby Vision decoder's input for one picture, with or without an RPU.
+fn dolby_vision_input(input: &mut PictureInput, rpu: bool) -> Vec<u8> {
+    let plan = InputPlan {
+        framing: Framing::AnnexB,
+        convert_p7_to_81: false,
+        strip_hdr10_plus: true,
+        rpu: RpuRule::EveryPicture,
+    };
+    let mut packet = vec![0, 0, 0, 1, 1 << 1, 1, 0xAF, 0x80];
+    if rpu {
+        packet.extend_from_slice(&RPU_NAL);
+    }
+    input.prepare(plan, &packet).into_owned()
+}
+
+const RPU_NAL: [u8; 8] = [0, 0, 0, 1, 62 << 1, 1, 0x19, 0x80];
+
+/// One missing RPU is a gap. More of them mean that the Dolby Vision part has
+/// ended: an old RPU on another scene would give wrong colours.
+#[test]
+fn a_missing_rpu_is_repeated_for_one_picture_only() {
+    let mut input = PictureInput::default();
+    for _ in 0..2 {
+        assert!(dolby_vision_input(&mut input, true).ends_with(&RPU_NAL));
+        assert!(!input.repeated_rpu());
+        assert!(dolby_vision_input(&mut input, false).ends_with(&RPU_NAL));
+        assert!(input.repeated_rpu());
+        for _ in 0..3 {
+            assert!(!dolby_vision_input(&mut input, false).ends_with(&RPU_NAL));
+            assert!(!input.repeated_rpu());
+        }
+    }
+}
+
+#[test]
+fn an_rpu_is_not_repeated_after_a_seek_or_in_another_film() {
+    let mut input = PictureInput::default();
+    dolby_vision_input(&mut input, true);
+    input.restart();
+    assert!(!dolby_vision_input(&mut input, false).ends_with(&RPU_NAL));
+    assert!(!input.repeated_rpu());
+}
+
+/// Two pictures never share a time, but after a seek the exact time is free again.
+#[test]
+fn a_seek_gives_the_exact_time_again() {
+    let mut input = PictureInput::default();
+    let at = std::time::Duration::from_secs(5);
+    assert_eq!([input.stamp(at), input.stamp(at)], [5_000_000, 5_000_001]);
+    input.restart();
+    assert_eq!(input.stamp(at), 5_000_000);
 }
 
 /// T0: HDR10 HEVC in MP4 (signal only in the SPS VUI and SEI) is HDR, so

@@ -18,6 +18,10 @@ use player::backend::{
 };
 use player::{Event, Headless, Player, PlayerOptions};
 
+/// Added to a NAL type: the unit is in layer 1 (the enhancement layer).
+pub const LAYER_1: u8 = 64;
+/// A NAL unit with no bytes.
+pub const NOTHING: Nal = (0xFF, 0);
 pub const SLICE: u8 = 1;
 pub const KEYFRAME: u8 = 21;
 pub const ENHANCEMENT_LAYER: u8 = 63;
@@ -30,6 +34,22 @@ pub type Nal = (u8, u8);
 /// What the sink got: media time in milliseconds, keyframe mark, NAL units.
 pub type Picture = (u64, bool, Vec<Nal>);
 
+fn encode(nals: &[Nal]) -> Vec<u8> {
+    let mut data = Vec::new();
+    for &nal in nals {
+        if nal == NOTHING {
+            data.extend_from_slice(&[0; 4]);
+            continue;
+        }
+        let (kind, picture) = nal;
+        let layer = u8::from(kind & LAYER_1 != 0);
+        // The slice bytes name a picture parameter set that does not exist, so
+        // no parser reads a picture order from them.
+        data.extend_from_slice(&[0, 0, 0, 6, (kind & 63) << 1, layer << 3 | 1, 0x80, 0x01, picture + 1, 0x80]);
+    }
+    data
+}
+
 fn elem(id: &[u8], body: &[u8]) -> Vec<u8> {
     let mut out = id.to_vec();
     out.extend_from_slice(&(0x0100_0000_0000_0000 | body.len() as u64).to_be_bytes());
@@ -38,7 +58,7 @@ fn elem(id: &[u8], body: &[u8]) -> Vec<u8> {
 }
 
 /// The blocks of three groups with three pictures each: time, keyframe, NAL units.
-fn blocks(profile: u8) -> Vec<Picture> {
+pub fn split_groups(profile: u8) -> Vec<Picture> {
     let time = |n: u8| (u64::from(n) * 1001 + 12) / 24;
     // Profile 5 films often keep the parameter sets out of the stream.
     let sets = |n: u8| PARAMETER_SETS.iter().filter(|_| profile != 5).map(move |&kind| (kind, n));
@@ -54,7 +74,7 @@ fn blocks(profile: u8) -> Vec<Picture> {
     blocks
 }
 
-fn matroska(profile: u8, hvcc: &[u8]) -> Vec<u8> {
+fn matroska(profile: u8, hvcc: &[u8], blocks: &[Picture]) -> Vec<u8> {
     let mut record = [0u8; 24];
     record[0] = 1;
     // Level 6, RPU and base layer present, an enhancement layer for profile 7.
@@ -77,15 +97,11 @@ fn matroska(profile: u8, hvcc: &[u8]) -> Vec<u8> {
         elem(&[0x41, 0xE4], &mapping.concat()),
     ];
     let mut cluster = elem(&[0xE7], &[0]);
-    for (time, keyframe, nals) in blocks(profile) {
+    for (time, keyframe, nals) in blocks {
         let mut block = vec![0x81];
-        block.extend_from_slice(&(time as i16).to_be_bytes());
-        block.push(if keyframe { 0x80 } else { 0 });
-        for (kind, picture) in nals {
-            // The slice bytes name a picture parameter set that does not exist, so
-            // no parser reads a picture order from them.
-            block.extend_from_slice(&[0, 0, 0, 6, kind << 1, 1, 0x80, 0x01, picture + 1, 0x80]);
-        }
+        block.extend_from_slice(&(*time as i16).to_be_bytes());
+        block.push(if *keyframe { 0x80 } else { 0 });
+        block.extend(encode(nals));
         cluster.extend(elem(&[0xA3], &block));
     }
     let header = [elem(&[0x42, 0x82], b"matroska"), elem(&[0x42, 0x87], &[4]), elem(&[0x42, 0x85], &[2])];
@@ -148,9 +164,13 @@ impl VideoSink for Recorder {
         let mut rest = &data[..];
         while let Some((len, body)) = rest.split_first_chunk::<4>() {
             let (nal, next) = body.split_at(u32::from_be_bytes(*len) as usize);
-            nals.push((nal[0] >> 1, nal[4] - 1));
+            nals.push(match nal {
+                [] => NOTHING,
+                nal => (nal[0] >> 1 | if nal[1] >> 3 == 1 { LAYER_1 } else { 0 }, nal[4] - 1),
+            });
             rest = next;
         }
+        assert_eq!(data, encode(&nals), "every byte of the packet is accounted for");
         self.pictures.lock().push((pts.as_millis() as u64, random_access, nals));
         self.ready.as_ref().unwrap().ready(pts);
         Ok(())
@@ -177,10 +197,11 @@ impl VideoSink for Recorder {
     }
 }
 
-/// Plays the film to its end and returns what the platform decoder got.
-pub fn play(profile: u8, hvcc: &[u8]) -> Vec<Picture> {
-    let path = std::env::temp_dir().join(format!("split-rpu-{}-{profile}.mkv", std::process::id()));
-    std::fs::write(&path, matroska(profile, hvcc)).unwrap();
+/// Plays a film of these blocks to its end and returns what the platform
+/// decoder got. `name` keeps the files of parallel tests apart.
+pub fn play(name: &str, profile: u8, hvcc: &[u8], blocks: &[Picture]) -> Vec<Picture> {
+    let path = std::env::temp_dir().join(format!("split-rpu-{}-{name}.mkv", std::process::id()));
+    std::fs::write(&path, matroska(profile, hvcc, blocks)).unwrap();
     let pictures = Arc::new(Mutex::new(Vec::new()));
     let backend = Arc::new(Platform { headless: Headless::new(), pictures: Arc::clone(&pictures) });
     let (events, ended) = std::sync::mpsc::channel();
@@ -192,7 +213,7 @@ pub fn play(profile: u8, hvcc: &[u8]) -> Vec<Picture> {
     loop {
         match ended.recv_timeout(Duration::from_secs(20)).expect("the film ends") {
             Event::Ended => break,
-            Event::Error(error) => panic!("profile {profile}: {error}"),
+            Event::Error(error) => panic!("{name}: {error}"),
             Event::Changed => {}
         }
     }
