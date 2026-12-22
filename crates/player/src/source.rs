@@ -137,8 +137,13 @@ enum ReadPolicy {
     File,
 }
 
+enum RingBytes {
+    Stream(Vec<u8>),
+    File(Vec<Vec<u8>>),
+}
+
 struct RingState {
-    buffer: Vec<u8>,
+    buffer: RingBytes,
     capacity: usize,
     // None for streams. During header probes a file waits for the
     // consumer to request bytes rather than reading after every seek.
@@ -180,6 +185,55 @@ type StopHook = Arc<dyn Fn() + Send + Sync>;
 impl RingState {
     fn probing_file(&self) -> bool {
         self.file_request.is_some() && self.head_pos - self.tail_pos < CHUNK_SIZE as u64
+    }
+
+    fn copy_out(&self, mut at: usize, mut dst: &mut [u8]) {
+        while !dst.is_empty() {
+            let src = match &self.buffer {
+                RingBytes::Stream(bytes) => &bytes[at..],
+                RingBytes::File(blocks) => &blocks[at / CHUNK_SIZE][at % CHUNK_SIZE..CHUNK_SIZE],
+            };
+            let n = dst.len().min(src.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            dst = &mut dst[n..];
+            at += n;
+            if at == self.capacity {
+                at = 0;
+            }
+        }
+    }
+
+    fn publish(&mut self, mut at: usize, scratch: &mut Vec<u8>, n: usize) {
+        // A whole file block replaces only free space. Recycle its previous
+        // allocation for the next unlocked read. Never displace a partial
+        // block that could still hold rewind history.
+        if let RingBytes::File(blocks) = &mut self.buffer
+            && at.is_multiple_of(CHUNK_SIZE)
+            && (n == CHUNK_SIZE || blocks[at / CHUNK_SIZE].is_empty())
+        {
+            std::mem::swap(&mut blocks[at / CHUNK_SIZE], scratch);
+            return;
+        }
+        let mut src = &scratch[..n];
+        while !src.is_empty() {
+            let dst = match &mut self.buffer {
+                RingBytes::Stream(bytes) => &mut bytes[at..],
+                RingBytes::File(blocks) => {
+                    let block = &mut blocks[at / CHUNK_SIZE];
+                    if block.is_empty() {
+                        *block = vec![0; CHUNK_SIZE];
+                    }
+                    &mut block[at % CHUNK_SIZE..]
+                }
+            };
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            src = &src[n..];
+            at += n;
+            if at == self.capacity {
+                at = 0;
+            }
+        }
     }
 }
 
@@ -327,7 +381,10 @@ impl ReadAheadSource {
         };
         let shared = Arc::new(SharedRing {
             state: Mutex::new(RingState {
-                buffer: vec![0u8; capacity],
+                buffer: match file_request {
+                    Some(_) => RingBytes::File(vec![Vec::new(); capacity / CHUNK_SIZE]),
+                    None => RingBytes::Stream(vec![0; capacity]),
+                },
                 capacity,
                 file_request,
                 tail_pos: 0,
@@ -390,7 +447,7 @@ impl Drop for ReadAheadSource {
                 // which over a stalled network returns only when the peer
                 // sends or gives up: leave it (it exits as soon as the call
                 // returns, without touching the ring) and free the ring now.
-                state.buffer = Vec::new();
+                state.buffer = RingBytes::Stream(Vec::new());
             }
             should_join
         };
@@ -421,12 +478,7 @@ impl Read for ReadAheadSource {
                 let offset = ((state.ring_start as u64 + (state.cur_pos - state.tail_pos))
                     % state.capacity as u64) as usize;
 
-                let first_chunk = to_read.min(state.capacity - offset);
-                buf[..first_chunk].copy_from_slice(&state.buffer[offset..offset + first_chunk]);
-                if to_read > first_chunk {
-                    let second_chunk = to_read - first_chunk;
-                    buf[first_chunk..to_read].copy_from_slice(&state.buffer[..second_chunk]);
-                }
+                state.copy_out(offset, &mut buf[..to_read]);
                 state.cur_pos += to_read as u64;
                 // Wake the read-ahead worker once the forward window drops by
                 // `REFILL_HYSTERESIS` (1 MiB) so we neither ping-pong the ring
@@ -621,7 +673,7 @@ fn worker_loop(
 ) {
     let mut failure_start: Option<std::time::Instant> = None;
     let mut backoff = Duration::from_millis(50);
-    let mut temp_buf = vec![0u8; CHUNK_SIZE];
+    let mut temp_buf = Vec::new();
     let mut refilling = true;
     let mut needs_realign = false;
 
@@ -784,7 +836,12 @@ fn worker_loop(
             continue;
         }
 
-        let read_result = source_io(&mut state, || reader.read(&mut temp_buf[..read_amount]));
+        let read_result = source_io(&mut state, || {
+            if temp_buf.is_empty() {
+                temp_buf = vec![0; CHUNK_SIZE];
+            }
+            reader.read(&mut temp_buf[..read_amount])
+        });
         if state.stop {
             break;
         }
@@ -814,13 +871,7 @@ fn worker_loop(
                 if let Some(request) = &mut state.file_request {
                     *request = 0;
                 }
-                let first_chunk = n.min(state.capacity - ring_write_offset);
-                state.buffer[ring_write_offset..ring_write_offset + first_chunk]
-                    .copy_from_slice(&temp_buf[..first_chunk]);
-                if n > first_chunk {
-                    let second_chunk = n - first_chunk;
-                    state.buffer[..second_chunk].copy_from_slice(&temp_buf[first_chunk..n]);
-                }
+                state.publish(ring_write_offset, &mut temp_buf, n);
                 state.head_pos += n as u64;
                 failure_start = None;
                 backoff = Duration::from_millis(50);
