@@ -8506,11 +8506,6 @@ mod platform_sw_fallback_tests {
 
         let mut ctx = RuntimeContext::new();
         oxideav_mp4::register(&mut ctx);
-        ctx.codecs.register(
-            CodecInfo::new(CodecId::new("h265"))
-                .capabilities(CodecCapabilities::video("test_h265"))
-                .decoder(open_dummy_sw_decoder),
-        );
         let mut sink = MockPlatformSink::new(failure, false);
         sink.supports_prefer_sw = false;
         let packets = Arc::clone(&sink.pushed_packets);
@@ -8535,9 +8530,7 @@ mod platform_sw_fallback_tests {
         let event = result.expect("no terminal event");
         if matches!(event, Event::Ended) {
             assert!(state.ended && state.error.is_none() && !state.playing);
-            if !matches!(failure, FailurePoint::AfterInput) {
-                assert!(frames.lock().is_empty(), "opened a decoder after EOF");
-            }
+            assert!(frames.lock().is_empty(), "opened a decoder after EOF");
         }
         assert!(rx.try_recv().is_err(), "duplicate terminal event");
         event
