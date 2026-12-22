@@ -5,7 +5,6 @@
 //! log of the decoder component, which uses the same microseconds.
 
 use std::collections::BTreeSet;
-use std::fmt::Write;
 
 use crate::headers::codec::{Framing, extract_nals};
 
@@ -39,10 +38,10 @@ impl Trace {
         if hevc {
             for (index, nal) in extract_nals(data, Framing::AnnexB).iter().enumerate() {
                 let separator = if index == 0 { " nals=" } else { "," };
-                let _ = write!(line, "{separator}{}", (nal[0] >> 1) & 0x3F);
+                line += &format!("{separator}{}", (nal[0] >> 1) & 0x3F);
             }
         }
-        let _ = write!(line, " reply={reply}");
+        line += &format!(" reply={reply}");
         if !self.waiting.insert(us) {
             line.push_str(" SAME-TIME");
         }
@@ -59,11 +58,11 @@ impl Trace {
         self.lost += lost.len() as u64;
         let mut line = format!("out n={} us={us} {action}", self.outputs);
         if let Some(due_ms) = due_ms {
-            let _ = write!(line, " due_ms={due_ms}");
+            line += &format!(" due_ms={due_ms}");
         }
-        let _ = write!(line, " waiting={} lost={}", self.waiting.len(), self.lost);
+        line += &format!(" waiting={} lost={}", self.waiting.len(), self.lost);
         for us in lost {
-            let _ = write!(line, " LOST={us}");
+            line += &format!(" LOST={us}");
         }
         if !known {
             line.push_str(" UNKNOWN");
