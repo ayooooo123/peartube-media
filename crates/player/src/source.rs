@@ -127,6 +127,74 @@ impl Seek for ByteSourceReader {
     }
 }
 
+/// An HTTP demuxer often asks for the length, reads an index near
+/// EOF, then resumes at the first packet. Keep the sequential body
+/// and the ring alive across that detour. Never fetch a speculative
+/// suffix: only the first actual out-of-window index request uses it.
+struct HttpIndex {
+    len: u64,
+    reader: Option<oxideav_http::HttpSource>,
+    start: u64,
+    bytes: Vec<u8>,
+    cursor: Option<u64>,
+    fetching: bool,
+}
+
+impl HttpIndex {
+    const LIMIT: u64 = 128 * 1024;
+
+    fn covers(&self, at: u64) -> bool {
+        at == self.len || (at >= self.start && (self.fetching || at - self.start < self.bytes.len() as u64))
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> Option<usize> {
+        let pos = self.cursor?;
+        if pos == self.len {
+            return Some(0);
+        }
+        let remaining = self.bytes.get((pos - self.start) as usize..)?;
+        let n = remaining.len().min(buf.len());
+        if n == 0 {
+            return None;
+        }
+        buf[..n].copy_from_slice(&remaining[..n]);
+        self.cursor = Some(pos + n as u64);
+        Some(n)
+    }
+}
+
+/// Read on a separate connection so a blocked sequential read cannot
+/// hold up the index. Publish each response chunk as soon as it arrives.
+fn read_index(shared: Arc<SharedRing>, mut side: oxideav_http::HttpSource, at: u64) {
+    let mut buf = [0; 16 * 1024];
+    let mut state = shared.state.lock();
+    if side.seek(SeekFrom::Start(at)).is_ok() {
+        while !state.stop && state.http.as_ref().unwrap().start == at {
+            if state.suspended {
+                shared.worker_cv.wait(&mut state);
+                continue;
+            }
+            let Ok(n @ 1..) = MutexGuard::unlocked(&mut state, || side.read(&mut buf)) else {
+                break;
+            };
+            if state.stop {
+                break;
+            }
+            let index = state.http.as_mut().unwrap();
+            if index.start != at {
+                break;
+            }
+            index.bytes.extend_from_slice(&buf[..n]);
+            shared.consumer_cv.notify_all();
+            if index.bytes.len() as u64 == index.len - at {
+                break;
+            }
+        }
+    }
+    state.http.as_mut().unwrap().fetching = false;
+    shared.consumer_cv.notify_all();
+}
+
 struct RingState {
     buffer: Vec<u8>,
     capacity: usize,
@@ -161,6 +229,20 @@ struct RingState {
     /// Set for a [`ByteSource`] of known size: its bytes live here instead
     /// of the ring, which stays empty.
     blocks: Option<Blocks>,
+    http: Option<Box<HttpIndex>>,
+}
+
+impl RingState {
+    fn fetching_index(&self) -> bool {
+        self.http.as_ref().is_some_and(|index| index.fetching)
+    }
+
+    fn position_in_ring(&mut self, offset: u64) {
+        self.cur_pos = offset;
+        if let Some(index) = &mut self.http {
+            index.cursor = None;
+        }
+    }
 }
 
 /// The read-ahead of a [`ByteSource`] of known size. Over a network every
@@ -392,6 +474,7 @@ impl SharedRing {
                 io: false,
                 starved: false,
                 blocks,
+                http: None,
             }),
             consumer_cv: Condvar::new(),
             worker_cv: Condvar::new(),
@@ -553,7 +636,7 @@ impl Drop for ReadAheadSource {
     fn drop(&mut self) {
         let join_worker = {
             let mut state = self.shared.stop();
-            let should_join = !state.io || self.join_on_stop;
+            let should_join = !(state.io || state.fetching_index()) || self.join_on_stop;
             if !should_join {
                 // The worker sits in a read or seek of the underlying source,
                 // which over a stalled network returns only when the peer
@@ -598,6 +681,28 @@ impl Read for ReadAheadSource {
                 break Err(stopped_error());
             }
 
+            if let Some(pos) = state.http.as_ref().and_then(|index| index.cursor) {
+                if (state.tail_pos..state.head_pos).contains(&pos) {
+                    state.position_in_ring(pos);
+                } else if let Some(n) = state.http.as_mut().unwrap().read(buf) {
+                    break Ok(n);
+                } else if state.fetching_index() {
+                    if state.starved {
+                        self.shared.consumer_cv.wait(&mut state);
+                    } else {
+                        self.shared.set_starved(&mut state, true);
+                    }
+                    continue;
+                } else {
+                    // An interrupted range only delivered a prefix. Resume
+                    // at the first missing byte with the usual retry budget.
+                    self.shared.set_starved(&mut state, false);
+                    drop(state);
+                    self.seek(SeekFrom::Start(pos))?;
+                    state = self.shared.state.lock();
+                    continue;
+                }
+            }
             if state.cur_pos < state.head_pos {
                 let available = (state.head_pos - state.cur_pos) as usize;
                 let to_read = buf.len().min(available);
@@ -656,15 +761,45 @@ impl Seek for ReadAheadSource {
             return seek_blocks(&self.shared, &mut state, pos);
         }
 
+        let relative = |base: u64, delta| base.checked_add_signed(delta).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "relative seek out of range")
+        });
+        let cursor = state.http.as_ref().and_then(|index| index.cursor).unwrap_or(state.cur_pos);
         let target = match pos {
             SeekFrom::Start(n) => Some(n),
-            SeekFrom::Current(d) => Some(state.cur_pos.checked_add_signed(d).ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "relative seek out of range")
-            })?),
-            SeekFrom::End(_) => None,
+            SeekFrom::Current(d) => Some(relative(cursor, d)?),
+            SeekFrom::End(d) => state.http.as_ref().map(|index| relative(index.len, d)).transpose()?,
         };
 
         let is_position_query = matches!(pos, SeekFrom::Current(0));
+        if let (Some(at), Some(index)) = (target, state.http.as_deref()) {
+            if at > index.len {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek past end"));
+            }
+            if is_position_query {
+                return Ok(cursor);
+            }
+            if index.covers(at) && !(state.tail_pos..state.head_pos).contains(&at)
+                && state.fatal_error.is_none()
+            {
+                state.http.as_mut().unwrap().cursor = Some(at);
+                return Ok(at);
+            }
+            if index.len - at <= HttpIndex::LIMIT
+                && at.saturating_sub(state.head_pos) > FORWARD_DRAIN_MAX
+                && !state.suspended && state.fatal_error.is_none()
+                && let Some(side) = state.http.as_mut().unwrap().reader.take()
+            {
+                let index = state.http.as_mut().unwrap();
+                index.start = at;
+                index.cursor = Some(at);
+                index.fetching = true;
+                index.bytes = Vec::with_capacity((index.len - at) as usize);
+                let shared = Arc::clone(&self.shared);
+                self.workers.push(spawn_worker("peartube-source-index", move || read_index(shared, side, at)));
+                return Ok(at);
+            }
+        }
         if let Some(target_pos) = target
             && target_pos >= state.tail_pos
             && target_pos <= state.head_pos
@@ -674,7 +809,7 @@ impl Seek for ReadAheadSource {
             // query). When a seekable source is parked on `fatal_error`, route
             // real seeks through the worker so `fatal_error` clears and
             // reading resumes cleanly.
-            state.cur_pos = target_pos;
+            state.position_in_ring(target_pos);
             if !is_position_query {
                 self.shared.worker_cv.notify_one();
             }
@@ -711,7 +846,7 @@ impl Seek for ReadAheadSource {
                     break false;
                 }
                 if target_pos >= state.tail_pos && target_pos <= state.head_pos {
-                    state.cur_pos = target_pos;
+                    state.position_in_ring(target_pos);
                     break true;
                 }
                 if state.eof
@@ -747,7 +882,7 @@ impl Seek for ReadAheadSource {
                 return Err(stopped_error());
             }
             if target_pos >= state.tail_pos && target_pos <= state.head_pos {
-                state.cur_pos = target_pos;
+                state.position_in_ring(target_pos);
                 self.shared.worker_cv.notify_one();
                 return Ok(target_pos);
             }
@@ -820,7 +955,13 @@ fn worker_loop(
                 Ok(new_pos) => {
                     state.tail_pos = new_pos;
                     state.head_pos = new_pos;
-                    state.cur_pos = new_pos;
+                    state.position_in_ring(new_pos);
+                    // A new main GET can select a different representation
+                    // on an origin without validators. Drop the old index.
+                    if let Some(index) = &mut state.http {
+                        index.start = index.len;
+                        index.bytes = Vec::new();
+                    }
                     state.ring_start = 0;
                     state.eof = false;
                     state.fatal_error = None;
@@ -1472,8 +1613,21 @@ fn http_source_config() -> oxideav_http::HttpConfig {
 pub fn open_source(url: &str) -> std::io::Result<ReadAheadSource> {
     if url.starts_with("http://") || url.starts_with("https://") {
         let cfg = http_source_config();
-        match oxideav_http::HttpSource::open_with_config(url, &cfg) {
-            Ok(http) => Ok(ReadAheadSource::new(Box::new(http))),
+        match oxideav_http::HttpSource::open_for_read(url, &cfg) {
+            Ok(http) => {
+                let len = http.len();
+                let index = HttpIndex {
+                    len,
+                    reader: (len > FORWARD_DRAIN_MAX).then(|| http.independent_reader()),
+                    start: len,
+                    bytes: Vec::new(),
+                    cursor: None,
+                    fetching: false,
+                };
+                let source = ReadAheadSource::new(Box::new(http));
+                source.shared.state.lock().http = Some(Box::new(index));
+                Ok(source)
+            }
             Err(e) if should_try_streaming_http_fallback(url, &e) => {
                 let (live, stop_hook) = StreamingHttpSource::open(url)?;
                 Ok(ReadAheadSource::new_live(Box::new(live), stop_hook))
@@ -1737,6 +1891,84 @@ mod tests {
     }
 
     #[test]
+    fn http_position_query_keeps_overlapping_primary_bytes() {
+        let mut source = ReadAheadSource::new(Box::new(std::io::Cursor::new(b"0123NEW!".to_vec())));
+        let mut buf = [0; 4];
+        source.read_exact(&mut buf).unwrap();
+        source.shared.state.lock().http = Some(Box::new(HttpIndex {
+            len: 8,
+            start: 4,
+            reader: None,
+            bytes: b"OLD!".to_vec(),
+            cursor: None,
+            fetching: false,
+        }));
+        assert_eq!(source.stream_position().unwrap(), 4);
+        source.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"NEW!");
+        source.seek(SeekFrom::End(-4)).unwrap();
+        source.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"NEW!");
+    }
+
+    #[test]
+    fn http_index_detour_preserves_the_body_and_validator() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/video.mkv", listener.local_addr().unwrap());
+        let len = FORWARD_DRAIN_MAX + 3 * CHUNK_SIZE as u64;
+        let tail = len - 8;
+        let (progress, release) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut primary = None;
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut req = String::new();
+                let mut r = BufReader::new(&sock);
+                while !req.ends_with("\r\n\r\n") {
+                    assert_ne!(r.read_line(&mut req).unwrap(), 0);
+                }
+                let req = req.to_ascii_lowercase();
+                let headers = "etag: \"v1\"\r\naccept-ranges: bytes\r\nconnection: close\r\n";
+                if req.starts_with("head ") {
+                    write!(sock, "HTTP/1.1 200 OK\r\n{headers}content-length: {len}\r\n\r\n").unwrap();
+                } else if req.contains("range: bytes=0-") {
+                    write!(sock, "HTTP/1.1 206 Partial Content\r\n{headers}content-range: bytes 0-{}/{len}\r\ncontent-length: {len}\r\n\r\n", len - 1).unwrap();
+                    sock.write_all(b"0123456789").unwrap();
+                    primary = Some(sock);
+                } else {
+                    assert!(req.contains(&format!("range: bytes={tail}-")));
+                    assert!(req.contains("if-range: \"v1\""));
+                    write!(sock, "HTTP/1.1 206 Partial Content\r\n{headers}content-range: bytes {tail}-{}/{len}\r\ncontent-length: 8\r\n\r\nABC", len - 1).unwrap();
+                    release.recv_timeout(Duration::from_secs(3)).unwrap();
+                    sock.write_all(b"DEFGH").unwrap();
+                }
+            }
+            primary.unwrap().write_all(b"abcdefghij").unwrap();
+        });
+        let mut source = open_source(&url).unwrap();
+        let mut buf = [0; 3];
+        source.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"012");
+        assert_eq!(source.seek(SeekFrom::End(0)).unwrap(), len);
+        assert_eq!(source.read(&mut buf).unwrap(), 0);
+        assert!(source.seek(SeekFrom::End(1)).is_err());
+        assert_eq!(source.stream_position().unwrap(), len);
+        assert_eq!(source.seek(SeekFrom::Current(-8)).unwrap(), tail);
+        source.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ABC");
+        progress.send(()).unwrap();
+        assert_eq!(source.seek(SeekFrom::Current(2)).unwrap(), len - 3);
+        source.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"FGH");
+        assert!(source.seek(SeekFrom::Current(-(len as i64) - 1)).is_err());
+        source.seek(SeekFrom::Start(8)).unwrap();
+        source.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"89a");
+        server.join().unwrap();
+    }
+
+    #[test]
     fn open_source_falls_back_to_chunked_200_live_http_stream() {
         use std::io::Write;
         use std::net::TcpListener;
@@ -1746,7 +1978,8 @@ mod tests {
         let (hold_tx, hold_rx) = mpsc::channel::<()>();
 
         let server = std::thread::spawn(move || {
-            for step in 0..3 {
+            let mut first_get = true;
+            for _ in 0..3 {
                 let (mut sock, _) = listener.accept().expect("accept");
                 let mut req_buf = [0u8; 4096];
                 let n = sock.read(&mut req_buf).unwrap_or(0);
@@ -1759,7 +1992,7 @@ mod tests {
                           \r\n",
                     );
                     let _ = sock.flush();
-                } else if step == 1 {
+                } else if std::mem::take(&mut first_get) {
                     // Range probe GET answered with 200 OK (ignored Range) — causes HttpSource
                     // to reject and open_source to fall back to StreamingHttpSource.
                     let _ = sock.write_all(
