@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use bytes::BytesMut;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
 pub const RING_CAPACITY: usize = 64 * 1024 * 1024; // 64 MiB
@@ -137,8 +138,46 @@ enum ReadPolicy {
     File,
 }
 
+// A detached worker stuck in a file read can retain one allocation until
+// that call returns. Don't give it the whole rewind and read-ahead window.
+const FILE_PAGE: usize = 2 * 1024 * 1024;
+const _: () = assert!((HISTORY + FILE_AHEAD).is_multiple_of(FILE_PAGE));
+
+enum RingBuffer {
+    Stream(Vec<u8>),
+    File {
+        pages: Vec<BytesMut>,
+        // When the worker fills part of a page, the consumer can rewind
+        // through the published bytes on either side of the write.
+        after_write: BytesMut,
+    },
+}
+
+impl RingBuffer {
+    fn copy_out(&self, mut at: usize, mut out: &mut [u8]) {
+        while !out.is_empty() {
+            let src = match self {
+                Self::Stream(bytes) => &bytes[at..],
+                Self::File { pages, after_write } => {
+                    let page = &pages[at / FILE_PAGE];
+                    let start = at % FILE_PAGE;
+                    if start < page.len() {
+                        &page[start..]
+                    } else {
+                        &after_write[start - (FILE_PAGE - after_write.len())..]
+                    }
+                }
+            };
+            let n = out.len().min(src.len());
+            out[..n].copy_from_slice(&src[..n]);
+            out = &mut out[n..];
+            at += n;
+        }
+    }
+}
+
 struct RingState {
-    buffer: Vec<u8>,
+    buffer: RingBuffer,
     capacity: usize,
     // None for streams. During header probes a file waits for the
     // consumer to request bytes rather than reading after every seek.
@@ -327,7 +366,14 @@ impl ReadAheadSource {
         };
         let shared = Arc::new(SharedRing {
             state: Mutex::new(RingState {
-                buffer: vec![0u8; capacity],
+                buffer: if file_request.is_some() {
+                    RingBuffer::File {
+                        pages: (0..capacity / FILE_PAGE).map(|_| BytesMut::new()).collect(),
+                        after_write: BytesMut::new(),
+                    }
+                } else {
+                    RingBuffer::Stream(vec![0; capacity])
+                },
                 capacity,
                 file_request,
                 tail_pos: 0,
@@ -390,7 +436,7 @@ impl Drop for ReadAheadSource {
                 // which over a stalled network returns only when the peer
                 // sends or gives up: leave it (it exits as soon as the call
                 // returns, without touching the ring) and free the ring now.
-                state.buffer = Vec::new();
+                state.buffer = RingBuffer::Stream(Vec::new());
             }
             should_join
         };
@@ -422,10 +468,9 @@ impl Read for ReadAheadSource {
                     % state.capacity as u64) as usize;
 
                 let first_chunk = to_read.min(state.capacity - offset);
-                buf[..first_chunk].copy_from_slice(&state.buffer[offset..offset + first_chunk]);
+                state.buffer.copy_out(offset, &mut buf[..first_chunk]);
                 if to_read > first_chunk {
-                    let second_chunk = to_read - first_chunk;
-                    buf[first_chunk..to_read].copy_from_slice(&state.buffer[..second_chunk]);
+                    state.buffer.copy_out(0, &mut buf[first_chunk..to_read]);
                 }
                 state.cur_pos += to_read as u64;
                 // Wake the read-ahead worker once the forward window drops by
@@ -621,7 +666,7 @@ fn worker_loop(
 ) {
     let mut failure_start: Option<std::time::Instant> = None;
     let mut backoff = Duration::from_millis(50);
-    let mut temp_buf = vec![0u8; CHUNK_SIZE];
+    let mut temp_buf = Vec::new();
     let mut refilling = true;
     let mut needs_realign = false;
 
@@ -784,7 +829,29 @@ fn worker_loop(
             continue;
         }
 
-        let read_result = source_io(&mut state, || reader.read(&mut temp_buf[..read_amount]));
+        let read_result = match &mut state.buffer {
+            RingBuffer::File { pages, after_write } => {
+                let slot = ring_write_offset / FILE_PAGE;
+                let page = &mut pages[slot];
+                if page.is_empty() {
+                    *page = BytesMut::zeroed(FILE_PAGE);
+                }
+                let mut dst = page.split_off(ring_write_offset % FILE_PAGE);
+                *after_write = dst.split_off(read_amount.min(dst.len()));
+                let result = source_io(&mut state, || reader.read(&mut dst));
+                if let RingBuffer::File { pages, after_write } = &mut state.buffer {
+                    pages[slot].unsplit(dst);
+                    pages[slot].unsplit(std::mem::take(after_write));
+                }
+                result
+            }
+            RingBuffer::Stream(_) => source_io(&mut state, || {
+                if temp_buf.is_empty() {
+                    temp_buf = vec![0; CHUNK_SIZE];
+                }
+                reader.read(&mut temp_buf[..read_amount])
+            }),
+        };
         if state.stop {
             break;
         }
@@ -814,12 +881,13 @@ fn worker_loop(
                 if let Some(request) = &mut state.file_request {
                     *request = 0;
                 }
-                let first_chunk = n.min(state.capacity - ring_write_offset);
-                state.buffer[ring_write_offset..ring_write_offset + first_chunk]
-                    .copy_from_slice(&temp_buf[..first_chunk]);
-                if n > first_chunk {
-                    let second_chunk = n - first_chunk;
-                    state.buffer[..second_chunk].copy_from_slice(&temp_buf[first_chunk..n]);
+                if let RingBuffer::Stream(bytes) = &mut state.buffer {
+                    let first_chunk = n.min(bytes.len() - ring_write_offset);
+                    bytes[ring_write_offset..ring_write_offset + first_chunk]
+                        .copy_from_slice(&temp_buf[..first_chunk]);
+                    if n > first_chunk {
+                        bytes[..n - first_chunk].copy_from_slice(&temp_buf[first_chunk..n]);
+                    }
                 }
                 state.head_pos += n as u64;
                 failure_start = None;
