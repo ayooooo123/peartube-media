@@ -2,6 +2,9 @@
 //! the HDR flag the subtitle surface follows, and the software surface route
 //! (P010, then tone-mapped RGBA).
 
+#[path = "support/split_rpu.rs"]
+mod split_rpu;
+
 use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -110,6 +113,49 @@ fn hlg_mp4() -> CodecParameters {
 
 fn sdr_mp4() -> CodecParameters {
     mp4_params("sdr", hvcc_with_colour(1, 1, 1), 1920, 1080)
+}
+
+/// Plays a film whose groups end with a picture without Dolby Vision metadata
+/// and a block with that metadata but no picture. The decoder must get every
+/// picture once, with its own metadata last. Otherwise the TV leaves Dolby
+/// Vision for a moment at the end of every group and shows a black screen.
+fn check_split_rpu(profile: u8) {
+    use split_rpu::{ENHANCEMENT_LAYER, KEYFRAME, RPU, SLICE};
+    let pictures = split_rpu::play(profile, &hdr10_hvcc());
+    assert_eq!(pictures.len(), 9, "one packet for each picture: {pictures:?}");
+    for (n, (time, keyframe, nals)) in pictures.iter().enumerate() {
+        let is_key = n % 3 == 0;
+        let n = n as u8;
+        assert_eq!(*time, (u64::from(n) * 1001 + 12) / 24, "picture {n} keeps its time");
+        assert_eq!(*keyframe, is_key, "picture {n}");
+        let mut expected = Vec::new();
+        if is_key && profile != 5 {
+            expected.extend([(32, n), (33, n), (34, n)]);
+        }
+        expected.push((if is_key { KEYFRAME } else { SLICE }, n));
+        if profile == 7 {
+            expected.push((ENHANCEMENT_LAYER, n));
+        }
+        expected.push((RPU, n));
+        assert_eq!(*nals, expected, "profile {profile}, picture {n}");
+    }
+}
+
+#[test]
+fn split_rpu_profile_8_reaches_its_picture() {
+    check_split_rpu(8);
+}
+
+/// Profile 5 has no HDR10 base layer: without the RPU the colours are wrong too.
+#[test]
+fn split_rpu_profile_5_reaches_its_picture() {
+    check_split_rpu(5);
+}
+
+/// Profile 7 has its enhancement layer in the same block; both move together.
+#[test]
+fn split_rpu_profile_7_reaches_its_picture_with_the_enhancement_layer() {
+    check_split_rpu(7);
 }
 
 /// T0: HDR10 HEVC in MP4 (signal only in the SPS VUI and SEI) is HDR, so

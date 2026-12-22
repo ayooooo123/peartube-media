@@ -189,6 +189,29 @@ mod tests {
         }
     }
 
+    /// A repaired profile 7 picture (base layer, enhancement layer, RPU) and a
+    /// later one without any RPU: the decoder gets a profile 8.1 RPU with both.
+    #[test]
+    fn a_profile_7_stream_gives_the_decoder_a_profile_8_rpu_with_every_picture() {
+        use crate::headers::dovi_rpu::{parse_rpu_rbsp, tests::synthetic_p7_fel_rpu, unescape_rbsp};
+        let framing = Framing::LengthPrefixed(4);
+        let plan = InputPlan { convert_p7_to_81: true, ..dolby_vision(framing) };
+        let rpu = synthetic_p7_fel_rpu().encode_hevc_unspec62_nal();
+        let repaired = [nal(1, 0, &[1; 9]), nal(63, 0, &[2; 9]), rpu];
+        let bare = [nal(1, 0, &[3; 9]), nal(63, 0, &[4; 9])];
+        let mut last = LastRpu::default();
+        for (packet, repeated) in [(&repaired[..], false), (&bare[..], true)] {
+            let bytes = length_prefixed(packet);
+            let data = plan.prepare(&bytes, &mut last);
+            let nals = extract_nals(&data, Framing::AnnexB);
+            assert_eq!(nals.len(), 2, "the base layer and an RPU");
+            assert_eq!(nals[0], packet[0]);
+            let rpu = parse_rpu_rbsp(&unescape_rbsp(&nals[1][2..])).expect("a valid RPU");
+            assert_eq!(rpu.profile, 8);
+            assert_eq!(last.repeated, repeated);
+        }
+    }
+
     /// With Dolby Vision off, no picture may carry a trace of it, whether the
     /// container says profile 8 or 7.
     #[test]

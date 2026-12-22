@@ -1454,10 +1454,10 @@ pub fn reconstruct_fel_frame(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn synthetic_p7_fel_rpu() -> ParsedRpu {
+    pub(crate) fn synthetic_p7_fel_rpu() -> ParsedRpu {
         ParsedRpu {
             profile: 7,
             el_type: Some(DoviElType::Fel),
