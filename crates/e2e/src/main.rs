@@ -1503,6 +1503,7 @@ mod tests {
             pts: Vec::new(),
             shown_at: Vec::new(),
             flushes: Vec::new(),
+            previews: Vec::new(),
         };
         // The MPEG-2 video dvbsubtest_filter.ts declares never carries a
         // packet; h264small.ts's video carries 74.
