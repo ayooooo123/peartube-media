@@ -48,12 +48,12 @@ pub(super) fn log_info(tag: &std::ffi::CStr, msg: &str) {
     }
 }
 
-/// True when the system property `name` is `1` (`adb shell setprop <name> 1`).
-pub(super) fn debug_flag(name: &std::ffi::CStr) -> bool {
+/// A one-character system property (`adb shell setprop <name> 1`).
+pub(super) fn debug_switch(name: &std::ffi::CStr) -> Option<u8> {
     let mut value = [0; libc::PROP_VALUE_MAX as usize];
     // The call writes at most PROP_VALUE_MAX bytes, with the closing zero.
     let len = unsafe { libc::__system_property_get(name.as_ptr(), value.as_mut_ptr()) };
-    len == 1 && value[0] as u8 == b'1'
+    (len == 1).then_some(value[0] as u8)
 }
 
 /// Output-route decisions go to logcat under `peartube-audio`, so a device's choice can be read back.

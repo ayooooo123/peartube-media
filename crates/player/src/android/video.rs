@@ -2931,7 +2931,13 @@ fn configure_and_start_codec(
     // `c2.mtk.dvav.ser.decoder` (AVC/H.264 Profile 9), which rejects HEVC packets until
     // `UNKNOWN_ERROR`. When no matching DV decoder exists, fall straight through to hardware
     // `video/hevc` (HDR10 base layer).
-    if !force_software && base_mime == "video/hevc" {
+    // `debug.peartube.dv=0` plays the HDR10 or HLG base layer of profile 8 on the
+    // plain HEVC decoder, to tell faults of the Dolby Vision path from others.
+    let dv_off = super::audio::debug_switch(c"debug.peartube.dv") == Some(b'0');
+    if dv_off {
+        video_log("debug.peartube.dv=0: Dolby Vision decoder off");
+    }
+    if !force_software && !dv_off && base_mime == "video/hevc" {
         if let Some(dv) = &dovi_cfg {
             if let Some((dv_name, max_level)) = find_dolby_vision_decoder(dv.profile) {
                 let opened = open_with_rate(|rate| {
@@ -3125,7 +3131,7 @@ fn extract_csd(mime: &str, extradata: &[u8]) -> (Vec<u8>, Vec<u8>, usize, bool) 
 
 /// The buffer trace of a codec that just opened, when the switch is on.
 fn open_trace() -> Option<Trace> {
-    super::audio::debug_flag(c"debug.peartube.video").then(Trace::default)
+    (super::audio::debug_switch(c"debug.peartube.video") == Some(b'1')).then(Trace::default)
 }
 
 fn video_log(msg: &str) {
