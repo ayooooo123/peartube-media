@@ -195,7 +195,7 @@ oxideav-aac = { git = "https://github.com/ayooooo123/oxideav-aac", rev = "9383aa
 oxideav-ac3 = { git = "https://github.com/ayooooo123/oxideav-ac3", rev = "e5a10f268d93f8e8ac98f9eaad5d24685fdc924b" }
 oxideav-adpcm = { git = "https://github.com/ayooooo123/oxideav-adpcm", rev = "15be27040d474381e487115b178d80f2cbf9787c" }
 oxideav-ass = { git = "https://github.com/OxideAV/oxideav-ass", rev = "8a5b530b6f69d23d9cab8ca591fe9c8ecac33905" }
-oxideav-av1 = { git = "https://github.com/ayooooo123/oxideav-av1", rev = "18eee19159ed03f7aa2d53693b68f6bfdfdc733e" }
+oxideav-av1 = { path = "../pt-sgr-wf3" }
 oxideav-avi = { git = "https://github.com/ayooooo123/oxideav-avi", rev = "9037cab908b256f8d9015c718f4fdbca3451fee3" }
 oxideav-basic = { git = "https://github.com/ayooooo123/oxideav-basic", rev = "7d583cae7b851487863551a397026ad4a0005d00" }
 oxideav-cinepak = { git = "https://github.com/ayooooo123/oxideav-cinepak", rev = "976fac21a94261f8e726cf71fbe223f5dc007c0c" }
@@ -207,8 +207,8 @@ oxideav-flv = { git = "https://github.com/ayooooo123/oxideav-flv", rev = "a24c4b
 oxideav-g711 = { git = "https://github.com/OxideAV/oxideav-g711", rev = "494244ea491257a2a120394d0a2022a0cb14bb98" }
 oxideav-h261 = { git = "https://github.com/ayooooo123/oxideav-h261", rev = "833e178aac89b6db78cbc52de13f99229a76cdd6" }
 oxideav-h263 = { git = "https://github.com/ayooooo123/oxideav-h263", rev = "a8652597d2c6b41fe17988ebd07ffa251ed4155c" }
-oxideav-h264 = { git = "https://github.com/ayooooo123/oxideav-h264", rev = "186306cafd1807465969e4d8c76a0c9dcfafeba7" }
-oxideav-h265 = { git = "https://github.com/ayooooo123/oxideav-h265", rev = "5a53acc98f203a42e09faaa32b229c885cd13f1e" }
+oxideav-h264 = { path = "../pt-bands-wf2" }
+oxideav-h265 = { path = "../pt-combine-wf19" }
 oxideav-http = { git = "https://github.com/ayooooo123/oxideav-http", rev = "047f76161cbd960e5cff918df59c28d2224ba795" }
 oxideav-iff = { git = "https://github.com/ayooooo123/oxideav-iff", rev = "fa6119eb5c3478208fdef52821b367e5082192f0" }
 oxideav-indeo = { git = "https://github.com/ayooooo123/oxideav-indeo", rev = "ca8e1d9f987b9079df2d1038a263301d38b07f01" }
