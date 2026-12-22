@@ -1100,3 +1100,208 @@ fn compressed_request_seeds_mailbox_present_from_without_clobbering_explicit_upd
     );
 }
 
+/// Offers `frame` to `mailbox` as a seek preview, as the sink does.
+fn push_test_preview(
+    mailbox: &VideoMailbox,
+    view: &BackendView,
+    producer: ProducerId,
+    frame: &mut Option<VideoFrame>,
+    pts_ms: u64,
+) -> Result<(), VideoError> {
+    mailbox.push_preview(
+        producer,
+        frame,
+        Duration::from_millis(pts_ms),
+        view.video_output(),
+        view.is_suspended(),
+    )
+}
+
+#[test]
+fn seek_preview_takes_no_input_credit_and_reaches_the_owner() {
+    let backend = AndroidBackend::new();
+    let (_registry, live, _slot) = install_live_binding(SurfaceId(19_101));
+    let out = backend.set_video_surface(live.clone()).expect("active surface");
+    let view = BackendView::shared_only(backend.shared().clone());
+    let mailbox = Arc::new(VideoMailbox::new());
+    let producer = ProducerId(601);
+    mailbox.set_request(test_frames_request(producer, 1, out.revision, true, TestControl::new()));
+
+    // The owner has not set the surface up yet: this preview is lost, no more.
+    let mut early = Some(test_frame());
+    let err = push_test_preview(&mailbox, &view, producer, &mut early, 100).unwrap_err();
+    assert!(matches!(err, VideoError::Sink(SinkError::WouldBlock)));
+    assert!(early.is_some(), "a refused preview stays with the caller");
+
+    mailbox.set_transition_result(producer, Ok(VideoMode::Frames));
+    let mut first = Some(test_frame());
+    push_test_preview(&mailbox, &view, producer, &mut first, 100).expect("first preview");
+    assert!(first.is_none(), "an accepted preview is taken");
+    assert!(mailbox.is_credit_free_and_empty(), "a preview holds no input credit");
+
+    // A later preview replaces the one the owner has not taken yet.
+    let mut second = Some(test_frame());
+    push_test_preview(&mailbox, &view, producer, &mut second, 600).expect("second preview");
+    let taken = mailbox.take_preview_for_owner(&view).expect("the owner takes the preview");
+    assert_eq!(taken.pts, Duration::from_millis(600));
+    assert!(mailbox.preview_shows(&taken, &view));
+    assert!(mailbox.take_preview_for_owner(&view).is_none(), "one preview, taken once");
+
+    // The seek's own picture still finds its input credit.
+    let mut exact = Some(test_frame());
+    mailbox
+        .push_frame(producer, &mut exact, Duration::from_millis(2_000))
+        .expect("the seek's own picture is admitted");
+
+    backend.clear_video_surface();
+    drop(live.retire());
+}
+
+#[test]
+fn seek_picture_replaces_the_previews_of_its_seek() {
+    let backend = AndroidBackend::new();
+    let (_registry, live, _slot) = install_live_binding(SurfaceId(19_102));
+    let out = backend.set_video_surface(live.clone()).expect("active surface");
+    let view = BackendView::shared_only(backend.shared().clone());
+    let mailbox = Arc::new(VideoMailbox::new());
+    let producer = ProducerId(602);
+    mailbox.set_request(test_frames_request(producer, 1, out.revision, true, TestControl::new()));
+    mailbox.set_transition_result(producer, Ok(VideoMode::Frames));
+
+    // The owner holds one preview and another one waits when the picture comes.
+    let mut held = Some(test_frame());
+    push_test_preview(&mailbox, &view, producer, &mut held, 100).expect("held preview");
+    let held = mailbox.take_preview_for_owner(&view).expect("the owner takes the preview");
+    let mut queued = Some(test_frame());
+    push_test_preview(&mailbox, &view, producer, &mut queued, 600).expect("queued preview");
+
+    let mut exact = Some(test_frame());
+    mailbox
+        .push_frame(producer, &mut exact, Duration::from_millis(2_000))
+        .expect("the seek's own picture is admitted");
+
+    assert!(!mailbox.preview_shows(&held, &view), "the owner posts no preview after the picture");
+    assert!(mailbox.take_preview_for_owner(&view).is_none(), "the queued preview is dropped");
+    let mut late = Some(test_frame());
+    let err = push_test_preview(&mailbox, &view, producer, &mut late, 900).unwrap_err();
+    assert!(matches!(err, VideoError::Superseded));
+    assert!(late.is_some(), "a refused preview stays with the caller");
+
+    backend.clear_video_surface();
+    drop(live.retire());
+}
+
+#[test]
+fn new_seek_producer_or_surface_keeps_an_older_preview_off_the_surface() {
+    let backend = AndroidBackend::new();
+    let (_registry, live, _slot) = install_live_binding(SurfaceId(19_103));
+    let out = backend.set_video_surface(live.clone()).expect("active surface");
+    let view = BackendView::shared_only(backend.shared().clone());
+    let mailbox = Arc::new(VideoMailbox::new());
+    let control = TestControl::new();
+    let producer = ProducerId(603);
+    mailbox.set_request(test_frames_request(producer, 1, out.revision, true, control.clone()));
+    mailbox.set_transition_result(producer, Ok(VideoMode::Frames));
+
+    // A second seek of the same producer: the held and the queued preview go.
+    let mut held = Some(test_frame());
+    push_test_preview(&mailbox, &view, producer, &mut held, 100).expect("held preview");
+    let held = mailbox.take_preview_for_owner(&view).expect("the owner takes the preview");
+    let mut queued = Some(test_frame());
+    push_test_preview(&mailbox, &view, producer, &mut queued, 600).expect("queued preview");
+    mailbox.set_request(test_frames_request(producer, 2, out.revision, true, control.clone()));
+    assert!(!mailbox.preview_shows(&held, &view), "a preview of the first seek never shows");
+    assert!(mailbox.take_preview_for_owner(&view).is_none());
+
+    // The older producer may not queue a preview under the newer one.
+    let newer = ProducerId(604);
+    mailbox.set_request(test_frames_request(newer, 2, out.revision, true, control.clone()));
+    mailbox.set_transition_result(newer, Ok(VideoMode::Frames));
+    let mut stale = Some(test_frame());
+    let err = push_test_preview(&mailbox, &view, producer, &mut stale, 700).unwrap_err();
+    assert!(matches!(err, VideoError::Superseded));
+    assert!(stale.is_some());
+
+    // The surface goes away while the owner holds a preview of the new producer.
+    let mut fresh = Some(test_frame());
+    push_test_preview(&mailbox, &view, newer, &mut fresh, 800).expect("preview of the new producer");
+    let fresh = mailbox.take_preview_for_owner(&view).expect("the owner takes the preview");
+    backend.clear_video_surface();
+    assert!(!mailbox.preview_shows(&fresh, &view), "no preview reaches a replaced surface");
+    let mut after = Some(test_frame());
+    assert!(push_test_preview(&mailbox, &view, newer, &mut after, 900).is_err());
+    assert!(after.is_some());
+
+    drop(live.retire());
+}
+
+#[test]
+fn seek_preview_survives_a_held_clock_and_stops_for_the_last_input_and_a_retired_sink() {
+    let backend = AndroidBackend::new();
+    let (_registry, live, _slot) = install_live_binding(SurfaceId(19_104));
+    let out = backend.set_video_surface(live.clone()).expect("active surface");
+    let view = BackendView::shared_only(backend.shared().clone());
+    let mailbox = Arc::new(VideoMailbox::new());
+    let producer = ProducerId(606);
+    mailbox.set_request(test_frames_request(producer, 1, out.revision, true, TestControl::new()));
+    mailbox.set_transition_result(producer, Ok(VideoMode::Frames));
+
+    // The engine holds the clock for the whole seek, and a user pause holds
+    // it too. Neither stops a preview: the engine decides when to offer one.
+    mailbox.set_playing(producer, false).expect("held clock");
+    let mut held = Some(test_frame());
+    push_test_preview(&mailbox, &view, producer, &mut held, 100).expect("held preview");
+    let held = mailbox.take_preview_for_owner(&view).expect("the owner takes the preview");
+    assert!(mailbox.preview_shows(&held, &view), "a held clock does not stop a preview");
+    mailbox.set_playing(producer, true).expect("play");
+    assert!(mailbox.preview_shows(&held, &view));
+
+    // The producer sends its last input while a preview waits.
+    let mut queued = Some(test_frame());
+    push_test_preview(&mailbox, &view, producer, &mut queued, 800).expect("queued preview");
+    assert!(mailbox.poll_finish(producer).is_pending());
+    assert!(!mailbox.preview_shows(&held, &view), "no preview shows after the last picture");
+    assert!(mailbox.take_preview_for_owner(&view).is_none(), "the queued frame is released");
+    let mut sealed = Some(test_frame());
+    let err = push_test_preview(&mailbox, &view, producer, &mut sealed, 900).unwrap_err();
+    assert!(matches!(err, VideoError::Sink(SinkError::WouldBlock)));
+    assert!(sealed.is_some());
+
+    // The sink is retired.
+    mailbox.request_retire();
+    assert!(!mailbox.preview_shows(&held, &view));
+    let mut retired = Some(test_frame());
+    let err = push_test_preview(&mailbox, &view, producer, &mut retired, 950).unwrap_err();
+    assert!(matches!(err, VideoError::Superseded));
+    assert!(retired.is_some());
+    assert!(mailbox.take_preview_for_owner(&view).is_none());
+
+    backend.clear_video_surface();
+    drop(live.retire());
+}
+
+#[test]
+fn seek_preview_is_unsupported_for_compressed_video() {
+    let mailbox = Arc::new(VideoMailbox::new());
+    let backend = AndroidBackend::new();
+    let view = BackendView::shared_only(backend.shared().clone());
+    let producer = ProducerId(605);
+    mailbox.set_request(VideoRequest {
+        producer,
+        seek_generation: 1,
+        output_revision: view.video_output().revision,
+        target: VideoTarget::Compressed {
+            params: test_params(),
+            ready: PictureReady::new(|_| {}),
+            present_from: Duration::ZERO,
+        },
+        deadline: Instant::now() + Duration::from_secs(5),
+        control: TestControl::new(),
+    });
+    mailbox.set_transition_result(producer, Ok(VideoMode::Compressed));
+    let mut frame = Some(test_frame());
+    let err = push_test_preview(&mailbox, &view, producer, &mut frame, 100).unwrap_err();
+    assert!(matches!(err, VideoError::Unsupported), "the engine stops offering previews");
+    assert!(frame.is_some(), "a refused preview stays with the caller");
+}
+
