@@ -1500,10 +1500,10 @@ fn decoder_threads(
         Some(r) if r.num > 0 && r.den > 0 => (r.num as u128, r.den as u128),
         _ => (60, 1),
     };
-    // Pixel rate w·h·num/den against each tier's w·h·fps, compared exactly:
-    // w·h·num ≤ limit·den.
+    // A container can truncate a frame period to whole nanoseconds.
+    // Allow one missing ns when sizing workers, not on the media clock.
     let rate = w * h * num;
-    let tier = |limit: u128| rate <= limit * den;
+    let tier = |limit: u128| rate <= limit * den + limit * num / 1_000_000_000;
     // For preview-size frames the cost of waking workers dominates.
     // Bound the picture size too: a low-rate HD stream still needs fast seeks.
     let threads = if w * h <= 320 * 240 && tier(320 * 240 * 60) {
@@ -1561,6 +1561,20 @@ mod decoder_threads_tests {
         assert_eq!(threads(3840, 2160, fps(60, 1)), 8);
         assert_eq!(threads(3840, 2160, fps(120, 1)), 12);
         assert_eq!(threads(7680, 4320, fps(30, 1)), 12);
+    }
+
+    #[test]
+    fn truncated_frame_period_keeps_the_intended_worker_budget() {
+        let ns = |duration| fps(1_000_000_000, duration);
+        for (w, h, budget) in [(320, 240, 1), (1920, 1080, 4), (3840, 2160, 8)] {
+            assert_eq!(threads(w, h, ns(16_666_666)), budget);
+            assert_eq!(threads(w, h, ns(16_666_667)), budget);
+            assert!(threads(w, h, ns(16_666_665)) > budget);
+        }
+        assert_eq!(threads(1280, 720, ns(33_333_333)), 2);
+        assert_eq!(threads(1280, 720, ns(33_333_332)), 4);
+        assert_eq!(threads(1921, 1080, ns(16_666_666)), 6);
+        assert_eq!(threads(1920, 1080, fps(60001, 1000)), 6);
     }
 
     #[test]
