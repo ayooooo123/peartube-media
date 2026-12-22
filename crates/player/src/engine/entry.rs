@@ -621,6 +621,21 @@ mod tests {
         assert!(!non_reference(&params("hevc", &[]), &annex_b(&[&[1 << 1, 1, 0xD0]])));
     }
 
+    /// A packet that carries parameter sets is decoded: skipping it would
+    /// drop them, and the pictures after it need them.
+    #[test]
+    fn h264_packets_with_parameter_sets_are_not_skipped() {
+        let p = params("h264", AVCC);
+        let b_nonref: &[u8] = &[0x01, 0x9E, 0x00];
+        // SPS, PPS, SPS extension, subset SPS
+        for header in [0x67u8, 0x68, 0x6D, 0x6F] {
+            let set: &[u8] = &[header, 0x64, 0x00, 0x1F];
+            assert!(!non_reference(&p, &length_prefixed(&[set, b_nonref])), "NAL header {header:#x}");
+            assert!(!non_reference(&p, &length_prefixed(&[b_nonref, set])), "NAL header {header:#x} behind the slice");
+        }
+        assert!(non_reference(&p, &length_prefixed(&[AUD, SEI_BUFFERING_PERIOD, b_nonref])));
+    }
+
     /// A recovery point with recovery_frame_cnt 2 recovers at the reference
     /// picture two frame_nums on; non-reference pictures do not advance
     /// frame_num.
@@ -666,11 +681,28 @@ mod tests {
         e
     }
 
+    /// A TRAIL_N slice of layer 0 with `TemporalId` `tid`.
+    fn trail_n(tid: u8) -> Vec<u8> {
+        vec![0, tid + 1, 0xD0]
+    }
+
+    /// An SPS NAL unit of layer 0 with `sps_max_sub_layers_minus1` `top`,
+    /// as long as a real one: the NAL unit header, the byte with the field,
+    /// the 12 bytes of the general `profile_tier_level` and the start of
+    /// what follows.
+    fn hevc_sps(top: u8) -> Vec<u8> {
+        let mut sps = vec![33 << 1, 1, (top << 1) | 1];
+        sps.extend_from_slice(&[0x01, 0x60, 0x80, 0x80, 0x80, 0x90, 0x80, 0x80, 0x80, 0x80, 0x80, 0x5D]);
+        sps.extend_from_slice(&[0xA0, 0x0A, 0x08, 0x0F, 0x16]);
+        sps
+    }
+
+    const HEVC_IDR: &[u8] = &[19 << 1, 1, 0xAF];
+
     /// A sub-layer non-reference slice is skipped only in the top temporal
     /// sub-layer: a picture of a higher sub-layer may predict from it.
     #[test]
     fn hevc_non_reference_pictures_are_top_sub_layer_n_slices() {
-        let trail_n = |tid: u8| vec![0, tid + 1, 0xD0]; // TRAIL_N
         let trail_r: &[u8] = &[1 << 1, 1, 0xD0];
         let cra: &[u8] = &[21 << 1, 1, 0xAF];
         let p = params("hevc", &hvcc(1));
@@ -685,21 +717,147 @@ mod tests {
         // Top sub-layer unknown: nothing is skipped.
         assert!(!non_reference(&params("hevc", &hvcc(0)), &length_prefixed(&[&trail_n(0)])));
         assert!(!non_reference(&params("hevc", &[]), &annex_b(&[&trail_n(0)])));
-        // An SPS (sps_max_sub_layers_minus1 0) in the packet or the extradata tells it.
-        let sps: &[u8] = &[33 << 1, 1, 0x01];
-        assert!(non_reference(&params("hevc", &[]), &annex_b(&[sps, &trail_n(0)])));
-        assert!(non_reference(&params("hevc", &annex_b(&[sps])), &annex_b(&[&trail_n(0)])));
+        // An SPS (sps_max_sub_layers_minus1 0) in the extradata tells it.
+        let sps = hevc_sps(0);
+        assert!(non_reference(&params("hevc", &annex_b(&[&sps])), &annex_b(&[&trail_n(0)])));
+        // One in a packet does not make its own packet one to skip: the
+        // packet carries the SPS to the decoder.
+        assert!(!non_reference(&params("hevc", &[]), &annex_b(&[&sps, &trail_n(0)])));
         // An SPS in a keyframe tells it for the packets after it.
         let mut stream = NonReference::default();
         let ts = params("hevc", &[]);
-        assert!(!stream.check(&ts, &annex_b(&[sps, &[19 << 1, 1, 0xAF]])));
+        assert!(!stream.check(&ts, &annex_b(&[&sps, HEVC_IDR])));
         assert!(stream.check(&ts, &annex_b(&[&trail_n(0)])));
         // In the hvcC arrays: one array of one SPS.
         let mut arrays = hvcc(0);
         arrays[22] = 1;
-        arrays.extend_from_slice(&[0x80 | 33, 0, 1, 0, 3]);
-        arrays.extend_from_slice(sps);
+        arrays.extend_from_slice(&[0x80 | 33, 0, 1, 0, sps.len() as u8]);
+        arrays.extend_from_slice(&sps);
         assert!(non_reference(&params("hevc", &arrays), &length_prefixed(&[&trail_n(0)])));
+    }
+
+    /// Dolby Vision keeps its enhancement layer in the packets of the base
+    /// layer: NAL unit type 63 wraps an enhancement-layer NAL unit, or the
+    /// NAL units have a `nuh_layer_id` above 0. A second decoder reads
+    /// them, and its pictures have references of their own, so such a
+    /// packet is decoded. The RPU (type 62) alone leaves a packet one to
+    /// skip.
+    #[test]
+    fn hevc_packets_with_an_enhancement_layer_are_not_skipped() {
+        let p = params("hevc", &hvcc(1));
+        let rpu: &[u8] = &[62 << 1, 1, 0x19, 0x08, 0x09];
+        // The two bytes of the wrapper, then an enhancement-layer TRAIL_R slice.
+        let wrapped_trail_r: &[u8] = &[63 << 1, 1, 1 << 1, 1, 0xD0];
+        assert!(!non_reference(&p, &length_prefixed(&[&trail_n(0), rpu, wrapped_trail_r])));
+        // The wrapper is not opened: one around a TRAIL_N slice is decoded too.
+        let wrapped_trail_n: &[u8] = &[63 << 1, 1, 0, 1, 0xD0];
+        assert!(!non_reference(&p, &length_prefixed(&[&trail_n(0), rpu, wrapped_trail_n])));
+        // A TRAIL_N slice of nuh_layer_id 1, with the base layer's and alone.
+        let layer_1_trail_n: &[u8] = &[0, (1 << 3) | 1, 0xD0];
+        assert!(!non_reference(&p, &length_prefixed(&[&trail_n(0), layer_1_trail_n])));
+        assert!(!non_reference(&p, &length_prefixed(&[layer_1_trail_n])));
+        // nuh_layer_id 32: its top bit is the last bit of the first header byte.
+        assert!(!non_reference(&p, &length_prefixed(&[&trail_n(0), &[1, 1, 0xD0]])));
+        // An SEI of nuh_layer_id 1.
+        assert!(!non_reference(&p, &length_prefixed(&[&trail_n(0), &[39 << 1, (1 << 3) | 1, 0x89, 0x01, 0x80]])));
+        assert!(non_reference(&p, &length_prefixed(&[&trail_n(0), rpu])));
+    }
+
+    /// Only NAL unit types known to leave the pictures after them alone go
+    /// with a skipped picture: access unit delimiter, filler data, SEI,
+    /// RPU. With a reserved or unspecified type, an end of sequence or of
+    /// bitstream, or a NAL unit too short for its header, the packet is
+    /// decoded.
+    #[test]
+    fn hevc_packets_with_unknown_nal_units_are_not_skipped() {
+        let p = params("hevc", &hvcc(1));
+        // RSV_VCL_N10, RSV_VCL_N12, RSV_VCL_N14
+        for kind in [10u8, 12, 14] {
+            assert!(!non_reference(&p, &length_prefixed(&[&[kind << 1, 1, 0xD0]])), "slice type {kind}");
+        }
+        // EOS, EOB, RSV_NVCL41, RSV_NVCL47, UNSPEC48, UNSPEC61
+        for kind in [36u8, 37, 41, 47, 48, 61] {
+            assert!(!non_reference(&p, &length_prefixed(&[&trail_n(0), &[kind << 1, 1]])), "NAL unit type {kind}");
+        }
+        assert!(!non_reference(&p, &length_prefixed(&[&trail_n(0), &[35 << 1]])));
+        // AUD, prefix SEI, the slice, suffix SEI, filler data.
+        let known = length_prefixed(&[
+            &[35 << 1, 1, 0x50],
+            &[39 << 1, 1, 0x89, 0x01, 0x80, 0x80],
+            &trail_n(0),
+            &[40 << 1, 1, 0x89, 0x01, 0x80, 0x80],
+            &[38 << 1, 1, 0xFF, 0x80],
+        ]);
+        assert!(non_reference(&p, &known));
+    }
+
+    /// The top sub-layer is only ever raised by what a packet holds: a
+    /// damaged SPS that tells a lower one than the extradata, or than an
+    /// SPS before it, would get pictures skipped that others predict from.
+    #[test]
+    fn hevc_damaged_sps_does_not_lower_the_top_sub_layer() {
+        let two_layers = params("hevc", &hvcc(2));
+        // Three bytes, too short for an SPS; it tells one sub-layer.
+        let short_sps: &[u8] = &[33 << 1, 1, 0x01];
+        let mut stream = NonReference::default();
+        assert!(!stream.check(&two_layers, &length_prefixed(&[short_sps, HEVC_IDR])));
+        assert!(!stream.check(&two_layers, &length_prefixed(&[&trail_n(0)])));
+        assert!(stream.check(&two_layers, &length_prefixed(&[&trail_n(1)])));
+        // A whole SPS in a packet does not lower what the extradata tells either.
+        let mut stream = NonReference::default();
+        assert!(!stream.check(&two_layers, &length_prefixed(&[&hevc_sps(0), HEVC_IDR])));
+        assert!(!stream.check(&two_layers, &length_prefixed(&[&trail_n(0)])));
+        assert!(stream.check(&two_layers, &length_prefixed(&[&trail_n(1)])));
+        // A higher one raises it, and a lower one after that does not lower it.
+        let one_layer = params("hevc", &hvcc(1));
+        let mut stream = NonReference::default();
+        assert!(!stream.check(&one_layer, &length_prefixed(&[&hevc_sps(1), HEVC_IDR])));
+        assert!(!stream.check(&one_layer, &length_prefixed(&[&hevc_sps(0), HEVC_IDR])));
+        assert!(!stream.check(&one_layer, &length_prefixed(&[&trail_n(0)])));
+        assert!(stream.check(&one_layer, &length_prefixed(&[&trail_n(1)])));
+        // The count of the hvcC record and the SPS in its arrays differ: the higher.
+        let sps = hevc_sps(1);
+        let mut arrays = hvcc(1);
+        arrays[22] = 1;
+        arrays.extend_from_slice(&[0x80 | 33, 0, 1, 0, sps.len() as u8]);
+        arrays.extend_from_slice(&sps);
+        let differ = params("hevc", &arrays);
+        assert!(!non_reference(&differ, &length_prefixed(&[&trail_n(0)])));
+        assert!(non_reference(&differ, &length_prefixed(&[&trail_n(1)])));
+        // With no extradata: an SPS that is too short, of another layer, or
+        // with forbidden_zero_bit set teaches nothing.
+        let bare = params("hevc", &[]);
+        let (mut layer_1, mut forbidden) = (hevc_sps(0), hevc_sps(0));
+        layer_1[1] = (1 << 3) | 1;
+        forbidden[0] |= 0x80;
+        let damaged: [&[u8]; 3] = [short_sps, &layer_1, &forbidden];
+        for sps in damaged {
+            let mut stream = NonReference::default();
+            assert!(!stream.check(&bare, &annex_b(&[sps, HEVC_IDR])));
+            assert!(!stream.check(&bare, &annex_b(&[&trail_n(0)])), "SPS {sps:02x?}");
+        }
+        // A NAL unit header with forbidden_zero_bit set, or with
+        // nuh_temporal_id_plus1 0: the packet is damaged.
+        assert!(!non_reference(&one_layer, &length_prefixed(&[&[0x80, 0x01, 0xD0]])));
+        assert!(!non_reference(&one_layer, &length_prefixed(&[&trail_n(0), &[0x80 | (39 << 1), 1, 0x89, 0x01, 0x80]])));
+        assert!(!non_reference(&one_layer, &length_prefixed(&[&trail_n(0), &[35 << 1, 0, 0x50]])));
+    }
+
+    /// A packet with a VPS, SPS or PPS is decoded: skipping it would drop
+    /// the parameter sets, and the pictures after it need them. Its SPS
+    /// still tells the top sub-layer for the packets after it.
+    #[test]
+    fn hevc_packets_with_parameter_sets_are_not_skipped() {
+        let p = params("hevc", &hvcc(1));
+        let vps: &[u8] = &[32 << 1, 1, 0x0C, 0x01];
+        let pps: &[u8] = &[34 << 1, 1, 0xC1, 0x72];
+        assert!(!non_reference(&p, &length_prefixed(&[vps, &trail_n(0)])));
+        assert!(!non_reference(&p, &length_prefixed(&[&hevc_sps(0), &trail_n(0)])));
+        assert!(!non_reference(&p, &length_prefixed(&[pps, &trail_n(0)])));
+        assert!(!non_reference(&p, &length_prefixed(&[&trail_n(0), pps])));
+        let (ts, mut stream) = (params("hevc", &[]), NonReference::default());
+        assert!(!stream.check(&ts, &annex_b(&[&hevc_sps(0), &trail_n(0)])));
+        assert!(stream.check(&ts, &annex_b(&[&trail_n(0)])));
     }
 
     /// Writes bits most significant first.
@@ -729,10 +887,10 @@ mod tests {
         out
     }
 
-    /// A 320x240 profile-0 sequence header: 7 order-hint bits, screen
-    /// content tools and integer MV chosen per frame, no frame ids, no
-    /// decoder model.
-    fn av1_sequence_header() -> Vec<u8> {
+    /// A 320x240 profile-0 sequence header: `order_hint_bits` order-hint
+    /// bits, screen content tools and integer MV chosen per frame, no frame
+    /// ids, no decoder model.
+    fn av1_sequence_header_with(order_hint_bits: u32) -> Vec<u8> {
         let mut w = BitWriter::default();
         w.put(3, 0).put(1, 0).put(1, 0).put(1, 0).put(1, 0); // profile, still, reduced, timing, display delay
         w.put(5, 0).put(12, 0).put(5, 0); // one operating point, idc 0, level 0
@@ -740,47 +898,140 @@ mod tests {
         w.put(1, 0); // frame_id_numbers_present_flag
         w.put(7, 0); // 128x128 SB, filter intra, intra edge, interintra, masked, warped, dual filter
         w.put(1, 1).put(1, 0).put(1, 0); // enable_order_hint, jnt_comp, ref_frame_mvs
-        w.put(1, 1).put(1, 1).put(3, 6); // choose screen content tools, choose integer mv, order hint bits 7
+        w.put(1, 1).put(1, 1).put(3, order_hint_bits - 1); // choose screen content tools, choose integer mv, order hint bits
         w.put(3, 0); // superres, cdef, restoration
         w.put(1, 0).put(1, 0).put(1, 0).put(1, 0).put(2, 0).put(1, 0); // color config
         w.put(1, 0).put(1, 1); // film grain, trailing bit
         let seq = parse_sequence_header(&w.bytes).unwrap();
-        assert_eq!((seq.order_hint_bits, seq.seq_force_screen_content_tools, seq.seq_force_integer_mv), (7, 2, 2));
+        assert_eq!(u32::from(seq.order_hint_bits), order_hint_bits);
+        assert_eq!((seq.seq_force_screen_content_tools, seq.seq_force_integer_mv), (2, 2));
         obu(1, &w.bytes)
     }
 
-    /// An OBU_FRAME whose header has `frame_type`, shows itself, picks
-    /// screen content tools (so `force_integer_mv` is read),
-    /// `primary_ref_frame` 7 and `refresh_frame_flags` `refresh`, then
-    /// set bits: a misread by one bit either way reads a set bit.
+    /// The sequence header the frames of [`av1_frame`] are written for: 7
+    /// order-hint bits.
+    fn av1_sequence_header() -> Vec<u8> {
+        av1_sequence_header_with(7)
+    }
+
+    /// An OBU_FRAME whose header has `frame_type` (KEY_FRAME 0, INTER_FRAME
+    /// 1 or INTRA_ONLY_FRAME 2), shows itself, picks screen content tools
+    /// (so `force_integer_mv` is read) and has a 7-bit order hint. An inter
+    /// frame then has `primary_ref_frame` 7; an inter and an intra-only
+    /// frame have `refresh_frame_flags` `refresh`. A shown key frame has
+    /// neither, and no `error_resilient_mode`. Then set bits: a misread by
+    /// one bit either way reads a set bit.
     fn av1_frame(frame_type: u32, refresh: u32) -> Vec<u8> {
+        let (key, intra) = (frame_type == 0, frame_type != 1);
         let mut w = BitWriter::default();
         w.put(1, 0).put(2, frame_type).put(1, 1); // show_existing_frame, frame_type, show_frame
-        w.put(1, 0).put(1, 0).put(1, 1).put(1, 0); // error resilient, cdf update, screen content, integer mv
-        w.put(1, 0).put(7, 5).put(3, 7).put(8, refresh); // size override, order hint, primary ref, refresh
+        if !key {
+            w.put(1, 0); // error_resilient_mode
+        }
+        w.put(1, 0).put(1, 1).put(1, 0); // disable_cdf_update, allow_screen_content_tools, force_integer_mv
+        w.put(1, 0).put(7, 5); // frame_size_override_flag, order_hint
+        if !intra {
+            w.put(3, 7); // primary_ref_frame
+        }
+        if !key {
+            w.put(8, refresh); // refresh_frame_flags
+        }
         w.put(16, 0xFFFF);
         obu(6, &w.bytes)
     }
 
+    /// Stream parameters whose av1C record holds `sequence_header`.
+    fn av1_params(sequence_header: Vec<u8>) -> CodecParameters {
+        let record: Vec<u8> = [0x81, 0x00, 0x0C, 0x00].into_iter().chain(sequence_header).collect();
+        params("av1", &record)
+    }
+
+    /// A temporal unit: a temporal delimiter, then `obus`.
+    fn av1_unit(obus: &[Vec<u8>]) -> Vec<u8> {
+        obu(2, &[]).into_iter().chain(obus.iter().flatten().copied()).collect()
+    }
+
     #[test]
     fn av1_non_reference_frames_refresh_no_slot() {
-        let record: Vec<u8> = [0x81, 0x00, 0x0C, 0x00].into_iter().chain(av1_sequence_header()).collect();
-        let p = params("av1", &record);
-        let td = obu(2, &[]);
-        let unit = |frames: &[Vec<u8>]| -> Vec<u8> { td.iter().chain(frames.iter().flatten()).copied().collect() };
-        assert!(non_reference(&p, &unit(&[av1_frame(1, 0)])));
-        assert!(!non_reference(&p, &unit(&[av1_frame(1, 0x01)])));
-        assert!(!non_reference(&p, &unit(&[av1_frame(1, 0x80)])));
-        // INTRA_ONLY: no primary_ref_frame, so the refresh field moves up.
-        assert!(!non_reference(&p, &unit(&[av1_frame(2, 0)])));
-        assert!(!non_reference(&p, &unit(&[av1_frame(0, 0)]))); // key frame
-        assert!(!non_reference(&p, &unit(&[obu(3, &[0x80])]))); // show_existing_frame
-        assert!(!non_reference(&p, &unit(&[av1_frame(1, 0), av1_frame(1, 0x04)])));
-        assert!(!non_reference(&p, &td)); // no frame at all
-        // The sequence header from the packet when the extradata has none.
+        let p = av1_params(av1_sequence_header());
+        assert!(non_reference(&p, &av1_unit(&[av1_frame(1, 0)])));
+        assert!(!non_reference(&p, &av1_unit(&[av1_frame(1, 0x01)])));
+        assert!(!non_reference(&p, &av1_unit(&[av1_frame(1, 0x80)])));
+        // INTRA_ONLY has no primary_ref_frame: refresh_frame_flags comes
+        // right after the order hint. Read three bits later, the flags of
+        // the first frame would take in the set bits behind them.
+        assert!(non_reference(&p, &av1_unit(&[av1_frame(2, 0)])));
+        assert!(!non_reference(&p, &av1_unit(&[av1_frame(2, 0x10)])));
+        assert!(!non_reference(&p, &av1_unit(&[av1_frame(0, 0)]))); // key frame
+        assert!(!non_reference(&p, &av1_unit(&[obu(3, &[0x80])]))); // show_existing_frame
+        assert!(!non_reference(&p, &av1_unit(&[av1_frame(1, 0), av1_frame(1, 0x04)])));
+        assert!(!non_reference(&p, &av1_unit(&[]))); // no frame at all
+        // No sequence header in the extradata: one in a packet tells it for
+        // the packets after it. Its own packet carries it to the decoder.
         let bare = params("av1", &[]);
-        assert!(!non_reference(&bare, &unit(&[av1_frame(1, 0)])));
-        assert!(non_reference(&bare, &unit(&[av1_sequence_header(), av1_frame(1, 0)])));
+        assert!(!non_reference(&bare, &av1_unit(&[av1_frame(1, 0)])));
+        assert!(!non_reference(&bare, &av1_unit(&[av1_sequence_header(), av1_frame(1, 0)])));
+        let mut stream = NonReference::default();
+        assert!(!stream.check(&bare, &av1_unit(&[av1_sequence_header(), av1_frame(0, 0)])));
+        assert!(stream.check(&bare, &av1_unit(&[av1_frame(1, 0)])));
+    }
+
+    /// A packet with a sequence header is decoded: skipping it would drop
+    /// the header, and the frames after it need it.
+    #[test]
+    fn av1_packets_with_a_sequence_header_are_not_skipped() {
+        let p = av1_params(av1_sequence_header());
+        assert!(!non_reference(&p, &av1_unit(&[av1_sequence_header(), av1_frame(1, 0)])));
+        assert!(!non_reference(&p, &av1_unit(&[av1_frame(1, 0), av1_sequence_header()])));
+        assert!(non_reference(&p, &av1_unit(&[av1_frame(1, 0)])));
+    }
+
+    /// A sequence header that does not parse leaves the frame headers
+    /// after it unreadable. The header of the av1C record does not stand
+    /// in for it, in its own packet or in the packets after it, until a
+    /// packet carries a whole one.
+    #[test]
+    fn av1_damaged_sequence_header_is_not_replaced_by_the_records() {
+        let p = av1_params(av1_sequence_header());
+        // seq_profile 7 is reserved.
+        let damaged = obu(1, &[0xE0, 0, 0, 0]);
+        assert!(!non_reference(&p, &av1_unit(&[damaged.clone(), av1_frame(1, 0)])));
+        let mut stream = NonReference::default();
+        assert!(!stream.check(&p, &av1_unit(&[damaged, av1_frame(0, 0)])));
+        assert!(!stream.check(&p, &av1_unit(&[av1_frame(1, 0)])));
+        assert!(!stream.check(&p, &av1_unit(&[av1_sequence_header(), av1_frame(0, 0)])));
+        assert!(stream.check(&p, &av1_unit(&[av1_frame(1, 0)])));
+    }
+
+    /// The sequence header a packet carried is the one in force for the
+    /// frames after it, not the one of the av1C record. Here the record
+    /// has 5 order-hint bits and the stream 7: read with the record's, the
+    /// flags of a frame start two bits early and take in set bits.
+    #[test]
+    fn av1_sequence_header_of_a_packet_replaces_the_records() {
+        let stale = av1_params(av1_sequence_header_with(5));
+        assert!(!non_reference(&stale, &av1_unit(&[av1_frame(1, 0)])));
+        let mut stream = NonReference::default();
+        assert!(!stream.check(&stale, &av1_unit(&[av1_sequence_header(), av1_frame(0, 0)])));
+        assert!(stream.check(&stale, &av1_unit(&[av1_frame(1, 0)])));
+        assert!(!stream.check(&stale, &av1_unit(&[av1_frame(1, 0x02)])));
+    }
+
+    /// A packet the OBU walk does not read to its end is damaged, and what
+    /// its unread bytes hold is unknown: it is decoded. So is one with an
+    /// OBU of a reserved type.
+    #[test]
+    fn av1_packets_not_read_to_the_end_are_not_skipped() {
+        let p = av1_params(av1_sequence_header());
+        let with_tail =
+            |tail: &[u8]| -> Vec<u8> { av1_unit(&[av1_frame(1, 0)]).into_iter().chain(tail.iter().copied()).collect() };
+        assert!(!non_reference(&p, &with_tail(&[0x80]))); // obu_forbidden_bit
+        assert!(!non_reference(&p, &with_tail(&[(6 << 3) | 2, 0x7F]))); // a size past the end
+        assert!(!non_reference(&p, &with_tail(&[(2 << 3) | 4]))); // no extension byte
+        assert!(!non_reference(&p, &with_tail(&obu(9, &[])))); // a reserved type
+        assert!(!non_reference(&p, &with_tail(&obu(8, &[0, 0])))); // OBU_TILE_LIST
+        assert!(non_reference(&p, &with_tail(&obu(15, &[0, 0])))); // OBU_PADDING
+        assert!(non_reference(&p, &with_tail(&obu(5, &[1, 0, 40, 0, 10, 0x80])))); // OBU_METADATA
     }
 
     /// Real encodes: decoding a stream without the packets
