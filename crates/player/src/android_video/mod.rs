@@ -7,6 +7,7 @@
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 
 pub(crate) mod access_unit;
+pub(crate) mod dovi;
 pub(crate) mod rate;
 pub(crate) mod release;
 pub(crate) mod stamps;

@@ -9,6 +9,7 @@ use super::vsync::{VsyncPacer, release_lead_ns};
 use crate::android_hdr::{SwColor, SwFrameShape, SwStandard, SwSurface, SwSurfaceState, HdrTransfer};
 use crate::android_paused_frame::{PaintedSurface, PausedHold};
 use crate::android_video::access_unit::InputPlan;
+use crate::android_video::dovi::{android_profile, profile_level_keys};
 use crate::android_video::rate::{FormatNumber, open_with_rate, rate_keys};
 use crate::android_video::release::{Release, release};
 use crate::android_video::stamps::InputStamps;
@@ -2912,16 +2913,8 @@ fn configure_and_start_codec(
                     check_current()?;
                     let (mut dv_fmt, has_hdr_static_info) =
                         build_media_format("video/dolby-vision", Some(&dv.record), rate);
-                    if let Some(android_profile) = android_dolby_vision_profile(dv.profile) {
-                        dv_fmt.set_i32("profile", android_profile);
-                    }
-                    if let Some(android_level) = android_dolby_vision_level(dv.level) {
-                        let clamped = if max_level > 0 {
-                            android_level.min(max_level)
-                        } else {
-                            android_level
-                        };
-                        dv_fmt.set_i32("level", clamped);
+                    for (key, value) in profile_level_keys(dv, max_level) {
+                        dv_fmt.set_i32(key, value);
                     }
                     Ok((start(dv_codec, &dv_fmt)?, has_hdr_static_info))
                 });
@@ -3104,33 +3097,12 @@ fn video_log(msg: &str) {
     super::audio::log_info(c"peartube-video", msg);
 }
 
-/// Maps a Dolby Vision profile number to Android's `MediaCodecInfo.CodecProfileLevel` constant
-/// for HEVC-based Dolby Vision streams.
-fn android_dolby_vision_profile(profile: u8) -> Option<i32> {
-    match profile {
-        4 => Some(0x10),  // DolbyVisionProfileDvheDtr (16)
-        5 => Some(0x20),  // DolbyVisionProfileDvheStn (32)
-        7 => Some(0x80),  // DolbyVisionProfileDvheDtb (128)
-        8 => Some(0x100), // DolbyVisionProfileDvheSt  (256)
-        _ => None,
-    }
-}
-
-/// Maps a Dolby Vision level (`1..=13`) to Android's `MediaCodecInfo.CodecProfileLevel` bitmask.
-fn android_dolby_vision_level(level: u8) -> Option<i32> {
-    if (1..=13).contains(&level) {
-        Some(1i32 << (level - 1))
-    } else {
-        None
-    }
-}
-
 /// Finds a non-secure hardware `video/dolby-vision` decoder advertising `profile` in its
 /// `CodecCapabilities.profileLevels`, returning `(codec_name, max_supported_level)`.
 fn find_dolby_vision_decoder(profile: u8) -> Option<(String, i32)> {
     use jni::objects::{JObjectArray, JString, JValue};
 
-    let target_profile = android_dolby_vision_profile(profile)?;
+    let target_profile = android_profile(profile)?;
     let Some(vm) = super::surface::SurfaceRegistry::global().java_vm() else {
         video_log(&format!("dv profile={profile}: no JavaVM yet; falling back to video/hevc"));
         return None;
