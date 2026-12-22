@@ -56,7 +56,6 @@ impl LastRpu {
             self.nal.extend_from_slice(rpu);
         } else if !self.nal.is_empty() && nals.iter().any(|nal| kind(nal) < 32) {
             push_nal(data.to_mut(), &self.nal, framing);
-            self.nal.clear();
             self.repeated = true;
         }
     }
@@ -87,7 +86,7 @@ impl PictureInput {
 
     /// A flush, a seek or another film: the pictures before are gone.
     pub fn restart(&mut self) {
-        *self = Self::default();
+        self.stamps.clear();
     }
 }
 
