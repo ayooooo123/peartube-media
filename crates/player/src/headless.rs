@@ -765,6 +765,10 @@ impl HeadlessVideoSink {
         drop(inner);
         drop(input.take());
         ready.ready(pts);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if since_flush % 5 == 0 {
+            crate::sample_allocator(since_flush + 1);
+        }
         Ok(())
     }
 

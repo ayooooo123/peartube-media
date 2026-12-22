@@ -28,6 +28,16 @@ pub mod clock;
 pub mod engine;
 #[forbid(unsafe_code)]
 pub mod headless;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn sample_allocator(frame: usize) {
+    // Diagnostic build only. glibc returns the counters by value.
+    let heap = unsafe { libc::mallinfo2() };
+    eprintln!(
+        "PT_HEAP {frame} {} {} {} {} {}",
+        heap.arena, heap.uordblks, heap.fordblks, heap.hblkhd, heap.hblks
+    );
+}
 #[forbid(unsafe_code)]
 pub mod iec61937;
 #[forbid(unsafe_code)]
