@@ -8,6 +8,10 @@ use std::time::{Duration, Instant};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
 pub const RING_CAPACITY: usize = 64 * 1024 * 1024; // 64 MiB
+// Keep the same rewind range for interleaved tracks and cluster checks.
+// Local files need less speculative I/O because a seek costs no handshake.
+const HISTORY: usize = RING_CAPACITY / 8;
+const FILE_PREFIX: usize = 64 * 1024;
 const CHUNK_SIZE: usize = 512 * 1024; // 512 KiB per read (matches Hyperblobs block quantum)
 /// Refill hysteresis once the forward read-ahead window (`capacity - keep`) is
 /// full: resume reading as soon as the consumer advances by 1 MiB instead of
@@ -127,9 +131,15 @@ impl Seek for ByteSourceReader {
     }
 }
 
+enum ReadPolicy {
+    Stream(Option<Instant>),
+    File,
+}
+
 struct RingState {
     buffer: Vec<u8>,
     capacity: usize,
+    local_file: bool,
     tail_pos: u64,
     head_pos: u64,
     cur_pos: u64,
@@ -163,6 +173,14 @@ struct RingState {
 
 type StarveHook = Arc<dyn Fn(bool) + Send + Sync>;
 type StopHook = Arc<dyn Fn() + Send + Sync>;
+
+impl RingState {
+    // A demuxer often touches just the header and an index before it
+    // starts reading in order. Don't race its next seek with a refill.
+    fn waiting_for_file_demand(&self) -> bool {
+        self.local_file && self.head_pos > self.cur_pos && self.cur_pos - self.tail_pos < CHUNK_SIZE as u64
+    }
+}
 
 struct SharedRing {
     state: Mutex<RingState>,
@@ -268,12 +286,16 @@ pub struct ReadAheadSource {
 
 impl ReadAheadSource {
     pub fn new(reader: Box<dyn ReadSeekSend>) -> Self {
-        Self::new_inner(reader, true, None, false, READ_RETRY_BUDGET, None)
+        Self::new_inner(reader, true, None, false, READ_RETRY_BUDGET, ReadPolicy::Stream(None))
+    }
+
+    fn new_file(reader: Box<dyn ReadSeekSend>) -> Self {
+        Self::new_inner(reader, true, None, false, READ_RETRY_BUDGET, ReadPolicy::File)
     }
 
     #[cfg(test)]
     fn with_retry_budget(reader: Box<dyn ReadSeekSend>, retry_budget: Duration) -> Self {
-        Self::new_inner(reader, true, None, false, retry_budget, None)
+        Self::new_inner(reader, true, None, false, retry_budget, ReadPolicy::Stream(None))
     }
 
     /// Wraps a host-provided [`ByteSource`] with read-ahead buffering and wires
@@ -283,11 +305,11 @@ impl ReadAheadSource {
         let cancel_target = Arc::clone(&source);
         let on_stop: StopHook = Arc::new(move || cancel_target.cancel());
         let reader: Box<dyn ReadSeekSend> = Box::new(ByteSourceReader { source, pos: 0 });
-        Self::new_inner(reader, seekable, Some(on_stop), true, READ_RETRY_BUDGET, None)
+        Self::new_inner(reader, seekable, Some(on_stop), true, READ_RETRY_BUDGET, ReadPolicy::Stream(None))
     }
 
     fn new_live(reader: Box<dyn ReadSeekSend>, on_stop: StopHook) -> Self {
-        Self::new_inner(reader, false, Some(on_stop), false, READ_RETRY_BUDGET, None)
+        Self::new_inner(reader, false, Some(on_stop), false, READ_RETRY_BUDGET, ReadPolicy::Stream(None))
     }
 
     fn new_inner(
@@ -296,12 +318,17 @@ impl ReadAheadSource {
         on_stop: Option<StopHook>,
         join_on_stop: bool,
         retry_budget: Duration,
-        first_byte_deadline: Option<Instant>,
+        policy: ReadPolicy,
     ) -> Self {
+        let (capacity, local_file, first_byte_deadline) = match policy {
+            ReadPolicy::File => (2 * HISTORY, true, None),
+            ReadPolicy::Stream(deadline) => (RING_CAPACITY, false, deadline),
+        };
         let shared = Arc::new(SharedRing {
             state: Mutex::new(RingState {
-                buffer: vec![0u8; RING_CAPACITY],
-                capacity: RING_CAPACITY,
+                buffer: vec![0u8; capacity],
+                capacity,
+                local_file,
                 tail_pos: 0,
                 head_pos: 0,
                 cur_pos: 0,
@@ -404,11 +431,10 @@ impl Read for ReadAheadSource {
                 // `REFILL_HYSTERESIS` (1 MiB) so we neither ping-pong the ring
                 // mutex on tiny header reads nor sit idle for 8.5 MiB (~34 s)
                 // waiting for `keep` behind `cur_pos` to fill first.
-                let keep = (state.capacity / 8) as u64;
-                let max_ahead = (state.capacity as u64).saturating_sub(keep);
+                let max_ahead = (state.capacity - HISTORY) as u64;
                 let refill = (REFILL_HYSTERESIS as u64).min(max_ahead);
                 let ahead = state.head_pos.saturating_sub(state.cur_pos);
-                if max_ahead.saturating_sub(ahead) >= refill {
+                if !state.waiting_for_file_demand() && max_ahead.saturating_sub(ahead) >= refill {
                     self.shared.worker_cv.notify_one();
                 }
                 break Ok(to_read);
@@ -483,6 +509,7 @@ impl Seek for ReadAheadSource {
         // read-ahead stream to deliver those bytes rather than resetting the
         // ring and forcing a fresh HTTP/TLS reconnect.
         if let Some(target_pos) = target
+            && !state.local_file
             && target_pos > state.head_pos
             && target_pos - state.head_pos <= FORWARD_DRAIN_MAX
             && target_pos.saturating_sub(state.tail_pos) <= state.capacity as u64
@@ -661,13 +688,14 @@ fn worker_loop(
             continue;
         }
 
-        // Keep 1/8 of the ring (~8 MiB) warm behind the consumer's tongue so
-        // Cluster CRC probes and MP4 chunk interleaves never fall off the tail,
-        // and reserve that 1/8 ahead-cap (`max_ahead = capacity - keep`) so the
-        // worker resumes reading after only `REFILL_HYSTERESIS` (1 MiB) of
-        // consumer advance instead of sitting idle for 8.5 MiB (~34 s).
-        let keep = (state.capacity / 8) as u64;
-        let max_ahead = (state.capacity as u64).saturating_sub(keep);
+        if state.waiting_for_file_demand() {
+            shared.worker_cv.wait(&mut state);
+            continue;
+        }
+        // Reserve history even on the initial fill so that the first
+        // refill can start after REFILL_HYSTERESIS bytes of progress.
+        let keep = HISTORY as u64;
+        let max_ahead = (state.capacity - HISTORY) as u64;
         let refill = (REFILL_HYSTERESIS as u64).min(max_ahead);
         let ahead = state.head_pos.saturating_sub(state.cur_pos);
         let forward_need = state
@@ -698,7 +726,8 @@ fn worker_loop(
 
         let ahead_room = (max_ahead.saturating_sub(ahead) as usize).max(forward_need as usize);
         let write_room = (state.capacity - buffered).min(ahead_room);
-        let read_amount = temp_buf.len().min(write_room);
+        let chunk = if state.local_file && buffered == 0 { FILE_PREFIX } else { CHUNK_SIZE };
+        let read_amount = chunk.min(write_room);
         let ring_write_offset = ((state.ring_start as u64 + (state.head_pos - state.tail_pos))
             % state.capacity as u64) as usize;
         if read_amount == 0 {
@@ -1327,7 +1356,7 @@ pub(crate) fn open_source_for_player(
                     steady_read: HTTP_PER_READ_TIMEOUT,
                 };
                 Ok(ReadAheadSource::new_inner(
-                    Box::new(reader), true, None, false, READ_RETRY_BUDGET, deadline,
+                    Box::new(reader), true, None, false, READ_RETRY_BUDGET, ReadPolicy::Stream(deadline),
                 ))
             }
             Ok(http) => Ok(ReadAheadSource::new(Box::new(http))),
@@ -1337,12 +1366,9 @@ pub(crate) fn open_source_for_player(
             }
             Err(e) => Err(std::io::Error::other(e.to_string())),
         }
-    } else if let Some(path) = url.strip_prefix("file://") {
-        let file = std::fs::File::open(path)?;
-        Ok(ReadAheadSource::new(Box::new(file)))
     } else {
-        let file = std::fs::File::open(url)?;
-        Ok(ReadAheadSource::new(Box::new(file)))
+        let file = std::fs::File::open(url.strip_prefix("file://").unwrap_or(url))?;
+        Ok(ReadAheadSource::new_file(Box::new(file)))
     }
 }
 
@@ -1465,6 +1491,78 @@ mod tests {
         let mut next = [0; 2];
         source.read_exact(&mut next).unwrap();
         assert_eq!(next, [1, 2]);
+    }
+
+    #[test]
+    fn file_serves_a_prefix_before_full_reads_at_open_and_after_seek() {
+        struct Requests {
+            pos: u64,
+            seen: mpsc::Sender<(u64, usize)>,
+        }
+
+        impl Read for Requests {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.seen.send((self.pos, buf.len())).unwrap();
+                buf.fill((self.pos >> 15) as u8);
+                self.pos += buf.len() as u64;
+                Ok(buf.len())
+            }
+        }
+
+        impl Seek for Requests {
+            fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+                let SeekFrom::Start(pos) = from else { panic!("absolute seek expected") };
+                self.pos = pos;
+                Ok(pos)
+            }
+        }
+
+        let (seen, requests) = mpsc::channel();
+        let mut source = ReadAheadSource::new_file(Box::new(Requests { pos: 0, seen }));
+        let next = || requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut buf = [0; 4096];
+        for target in [0, FORWARD_DRAIN_MAX / 2, (RING_CAPACITY + 3 * 32768) as u64] {
+            if target != 0 {
+                assert_eq!(source.seek(SeekFrom::Start(target)).unwrap(), target);
+            }
+            // No abandoned header read or drain of the gap between probes.
+            let (pos, prefix) = next();
+            assert_eq!(pos, target);
+            assert!(prefix > buf.len() && prefix < CHUNK_SIZE);
+            source.read_exact(&mut buf).unwrap();
+            assert_eq!(buf, [(target >> 15) as u8; 4096]);
+            if target > RING_CAPACITY as u64 {
+                let mut rest = vec![0; prefix - buf.len()];
+                source.read_exact(&mut rest).unwrap();
+                assert_eq!(next(), (target + prefix as u64, CHUNK_SIZE));
+                source.read_exact(&mut buf).unwrap();
+                assert_eq!(buf, [((target + prefix as u64) >> 15) as u8; 4096]);
+            }
+        }
+    }
+
+    #[test]
+    fn file_prefetch_is_bounded_and_rewind_survives_wraparound() {
+        let mut bytes = vec![0; HISTORY * 3 + 13];
+        let back = HISTORY + 13;
+        bytes[back..back + 4].copy_from_slice(b"back");
+        bytes[back + HISTORY..back + HISTORY + 4].copy_from_slice(b"here");
+        let mut source = ReadAheadSource::new_file(Box::new(Cursor::new(bytes)));
+        let pos = (back + HISTORY) as u64;
+        let mut sink = std::io::sink();
+        assert_eq!(std::io::copy(&mut source.by_ref().take(pos), &mut sink).unwrap(), pos);
+        {
+            let state = source.shared.state.lock();
+            assert!(state.head_pos - state.cur_pos <= HISTORY as u64);
+            assert!(state.tail_pos <= back as u64);
+        }
+        assert_eq!(source.seek(SeekFrom::Current(-(HISTORY as i64))).unwrap(), back as u64);
+        let mut word = [0; 4];
+        source.read_exact(&mut word).unwrap();
+        assert_eq!(&word, b"back");
+        source.seek(SeekFrom::Start(pos)).unwrap();
+        source.read_exact(&mut word).unwrap();
+        assert_eq!(&word, b"here");
     }
 
     #[test]
@@ -1727,7 +1825,7 @@ mod tests {
         }
         let mut source = ReadAheadSource::new_inner(
             Box::new(Flaky(0)), true, None, false, Duration::ZERO,
-            Some(Instant::now() + Duration::from_secs(5)),
+            ReadPolicy::Stream(Some(Instant::now() + Duration::from_secs(5))),
         );
         let mut byte = [0];
         source.read_exact(&mut byte).unwrap();
