@@ -62,6 +62,9 @@ raw-window-handle = "0.6"
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2-ui-kit = "0.3"
 
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dev-dependencies]
+oxideav-ac3.workspace = true
+
 [dev-dependencies]
 oxideav-subtitle.workspace = true
 oxideav-mp4.workspace = true

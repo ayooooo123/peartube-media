@@ -1744,6 +1744,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-quartz-core",
  "objc2-ui-kit",
+ "oxideav-ac3",
  "oxideav-av1",
  "oxideav-core",
  "oxideav-h264",

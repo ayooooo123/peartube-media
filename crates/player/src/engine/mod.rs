@@ -31,7 +31,9 @@ use crate::backend::{
 };
 use crate::clock::MasterClock;
 use crate::headless::find_headless;
-use crate::source::{open_source, ByteSource, ReadAheadSource, SourceMonitor};
+use crate::source::{
+    open_source, open_source_for_player, ByteSource, FirstByteTimeouts, ReadAheadSource, SourceMonitor,
+};
 use crate::subs::{run_subtitle_loop, SubtitlePipeline};
 
 mod transport;
@@ -58,6 +60,8 @@ pub struct PlayerOptions {
     pub video: Option<u32>,
     pub subtitle: Option<u32>,
     pub realtime: bool,
+    /// Optional wait for the first HTTP payload; ordinary sources use normal timeouts.
+    pub first_byte_timeouts: Option<FirstByteTimeouts>,
     /// Local user-selected SF2 bank for MIDI. `None` makes MIDI report
     /// "needs a SoundFont". No bank is bundled or downloaded.
     pub soundfont: Option<PathBuf>,
@@ -83,6 +87,7 @@ impl Default for PlayerOptions {
             video: None,
             subtitle: None,
             realtime: true,
+            first_byte_timeouts: None,
             soundfont: None,
             fonts: subs_render::FontOptions::default(),
             audio_mode: AudioOutputMode::Auto,
@@ -1046,7 +1051,11 @@ fn run_player_pipeline(
                 };
 
                 let vobsub = crate::source::vobsub_stream_url(&effective_url);
-                let source = match open_source(vobsub.as_deref().unwrap_or(&effective_url)) {
+                let source = match open_source_for_player(
+                    vobsub.as_deref().unwrap_or(&effective_url),
+                    options.first_byte_timeouts,
+                    Some(&shared.stopped),
+                ) {
                     Ok(s) => s,
                     Err(e) => {
                         if !shared.stopped.load(Ordering::SeqCst) {
@@ -2203,6 +2212,7 @@ fn apply_selection_switch(run: &mut Run<'_>, active: &mut Vec<u32>) {
     // old pipeline still holds may reach a sink once the new stream is the
     // selected one.
     if audio_changed {
+        shared.switching_audio(true);
         if let Some(old) = run.audio_thread.take() {
             old.retire(shared, run.audio_lane);
         }
@@ -2280,6 +2290,7 @@ fn apply_selection_switch(run: &mut Run<'_>, active: &mut Vec<u32>) {
             }
             run.audio_thread = Some(spawn_audio(shared, stream, run.audio_lane, run.demux_cv, realtime, refresh.map(|_| target)));
         }
+        shared.switching_audio(false);
     }
     // Subtitles beside video or audio, running or new, end with them.
     shared.beside_media.store(run.video_thread.is_some() || run.audio_thread.is_some(), Ordering::SeqCst);
@@ -2374,6 +2385,7 @@ fn run_audio_thread(
     retired: Arc<AtomicBool>,
     start_at: Option<Duration>,
 ) {
+    sink.set_realtime(realtime);
     let mut decoder_params = stream.params.clone();
     if decoder_params.codec_id.as_str() == "midi" {
         if let Some(path) = &shared.soundfont {
@@ -3905,6 +3917,9 @@ struct VideoSession {
     decoded_params: CodecParameters,
     output_watch: OutputParamsWatch,
     need_keyframe: bool,
+    /// A compressed decoder failed after a picture. Wait for actual
+    /// restart input before asking for any replacement decoder.
+    deferred_fallback: Option<VideoError>,
     need_present_from_sync: bool,
     sink_running: Option<bool>,
     shown_seek: u64,
@@ -4000,6 +4015,7 @@ impl VideoSession {
             decoded_params: stream.params.clone(),
             output_watch: OutputParamsWatch::new(),
             need_keyframe: false,
+            deferred_fallback: None,
             need_present_from_sync: false,
             sink_running: None,
             shown_seek: 0,
@@ -4141,6 +4157,7 @@ impl VideoSession {
         self.frame_clock = FrameClock::default();
         self.packet_pts_seed = None;
         self.need_keyframe = true;
+        self.deferred_fallback = None;
         self.need_present_from_sync = false;
         self.refused_packets = 0;
         self.phase = VideoPhase::feeding();
@@ -4192,6 +4209,26 @@ impl VideoSession {
         self.renew_after_decoder_switch();
         self.new_producer_for_platform_software_fallback(shared);
         true
+    }
+
+    /// A fallback asks for another decoder at the next keyframe. Once
+    /// this lane has ended, retire the failed decoder instead of opening
+    /// one with no input. Synthetic priming during a surface change does
+    /// not count as a picture.
+    fn finished_before_fallback(&self) -> bool {
+        self.target_compressed
+            && self.lane_eof
+            && self.retained_packet.is_none()
+            && self.replay_queue.is_empty()
+            && self.first_picture_observed.load(Ordering::SeqCst)
+    }
+
+    fn finish_after_fallback(&self, shared: &SharedState, retired: &AtomicBool) -> PhaseStep {
+        if shared.wait_after_video_fallback(self.seek_generation, retired) {
+            PhaseStep::Continue(VideoPhase::feeding())
+        } else {
+            PhaseStep::Break
+        }
     }
 
     fn new_producer_for_platform_software_fallback(&mut self, shared: &SharedState) {
@@ -4311,7 +4348,6 @@ impl VideoSession {
         self.control.set_active_producer(self.producer);
         self.target_compressed = false;
         self.output_watch.reset();
-        // Clear only after the software decoder actually accepts a restart keyframe.
         self.need_keyframe = true;
         self.need_present_from_sync = false;
         self.replay_queue.clear();
@@ -4400,6 +4436,7 @@ impl VideoSession {
         self.presenting = present_from;
         self.presenting_for = Some(self.seek_generation);
         self.entered = Some(self.seek_generation);
+        self.deferred_fallback = None;
         self.recovering = None;
         self.refused_packets = 0;
         self.phase = VideoPhase::feeding();
@@ -4497,8 +4534,15 @@ impl VideoSession {
             return PresentOutcome::Admitted;
         };
         let pts = retained.pts;
+        let paced = realtime && self.first_picture_reported;
+        let unprepared = matches!(retained.payload, RetainedFramePayload::Frame(_));
+        // An expired raw frame owns no sink credit. Never wait for one
+        // just to discard it. Prepared frames still require a decision.
+        let expired = unprepared && paced && shared.expired_before_prepare(
+            pts, self.sink_running, self.seek_generation, retired,
+        );
 
-        if matches!(retained.payload, RetainedFramePayload::Frame(_)) {
+        if unprepared && !expired {
             let mut retained_val = self.retained_frame.take().unwrap();
             let RetainedFramePayload::Frame(frame) = retained_val.payload else { unreachable!() };
             let mut frame_opt = Some(frame);
@@ -4541,9 +4585,9 @@ impl VideoSession {
         #[cfg(target_os = "macos")]
         let timing = if realtime { crate::clock::timing::Guard::enter() } else { None };
 
-        let mut due_late = already_discarding;
+        let mut due_late = expired || already_discarding;
 
-        if !due_late && realtime && self.first_picture_reported {
+        if !due_late && paced {
             let lead = if is_prepared { Duration::ZERO } else { sink.frame_lead() };
             let running = self.sink_running;
             match shared.wait_due(pts, lead, running, self.seek_generation, retired) {
@@ -5200,7 +5244,11 @@ fn run_video_thread(
             continue;
         }
 
-        let transition_ready = match sink.poll_transition(&session.request) {
+        let transition = match session.deferred_fallback.take() {
+            Some(error) => Poll::Ready(Err(error)),
+            None => sink.poll_transition(&session.request),
+        };
+        let transition_ready = match transition {
             Poll::Ready(Ok(mode)) => {
                 let first_config = session.mode.is_none();
                 session.mode = Some(mode);
@@ -5258,7 +5306,44 @@ fn run_video_thread(
                 }
                 true
             }
-            Poll::Ready(Err(VideoError::Sink(SinkError::Fallback(_)))) => {
+            Poll::Ready(Err(error @ VideoError::Sink(SinkError::Fallback(_)))) => {
+                if session.target_compressed && !session.lane_eof && session.replay_queue.is_empty()
+                    && session.first_picture_observed.load(Ordering::SeqCst)
+                {
+                    // A late failure can arrive just before the EOF marker.
+                    // Don't retire video for a missing software decoder until
+                    // there is a sync sample it could actually decode.
+                    session.observe_readiness(&shared);
+                    let generation = session.seek_generation;
+                    let input = if let Some(q) = session.retained_packet.take() {
+                        Pop::Packet(q)
+                    } else {
+                        let wake = || quit() || shared.video_wake.load(Ordering::SeqCst)
+                            || shared.seek_gen.load(Ordering::SeqCst) != generation;
+                        let report = |dry| shared.pipe_starved(Pipe::Video, dry);
+                        let next = lane.pop(generation, &demux_cv, wake, &mut starved, report);
+                        if let Pop::Packet(q) = &next {
+                            session.gop_cache.record(q, stream.time_base);
+                        }
+                        next
+                    };
+                    match input {
+                        Pop::Eof => session.lane_eof = true,
+                        Pop::Packet(q) if q.packet.flags.keyframe || q.metadata.container_keyframe => {
+                            session.retained_packet = Some(q);
+                        }
+                        Pop::Packet(_) | Pop::Wake => {
+                            session.deferred_fallback = Some(error);
+                            continue;
+                        }
+                    }
+                }
+                if session.finished_before_fallback() {
+                    if shared.wait_after_video_fallback(session.seek_generation, &retired) {
+                        continue;
+                    }
+                    break 'pump;
+                }
                 if session.try_platform_software_fallback(&mut *sink, &shared) {
                     continue;
                 }
@@ -5632,27 +5717,11 @@ fn step_video_phase(
                         shared.video_wait_retry();
                         return PhaseStep::Continue(VideoPhase::Feeding(feeding));
                     }
-                    Err(VideoError::Sink(SinkError::Fallback(_))) => {
-                        // Retain owned input through software handoff; never clone.
-                        if let Some(pkt) = pkt_opt {
-                            session.retained_packet =
-                                Some(QueuedPacket { packet: pkt, metadata });
-                        }
-                        if session.try_platform_software_fallback(sink, shared) {
-                            return PhaseStep::Continue(VideoPhase::feeding());
-                        }
-                        match make_decoder(&shared.ctx, &stream.params) {
-                            Ok(d) => {
-                                session.sw_decoder = Some(d);
-                                session.renew_after_decoder_switch();
-                                session.new_producer_for_software_fallback(shared);
-                                return PhaseStep::Continue(VideoPhase::feeding());
-                            }
-                            Err(e) => {
-                                video_decoder_failed(shared, &stream.params, e);
-                                return PhaseStep::Return;
-                            }
-                        }
+                    Err(error @ VideoError::Sink(SinkError::Fallback(_))) => {
+                        // Use the same restart/EOF decision as a failed transition.
+                        session.retained_packet = pkt_opt.map(|packet| QueuedPacket { packet, metadata });
+                        session.deferred_fallback = Some(error);
+                        return PhaseStep::Continue(VideoPhase::Feeding(feeding));
                     }
                     Err(VideoError::Unsupported) => {
                         // Retain owned input through software handoff; never clone.
@@ -5790,6 +5859,9 @@ fn step_video_phase(
             }
             match sink.poll_transition(&session.request) {
                 Poll::Ready(Err(VideoError::Sink(SinkError::Fallback(e)))) => {
+                    if session.finished_before_fallback() {
+                        return session.finish_after_fallback(shared, retired);
+                    }
                     match session.arm_eof_fallback(sink, shared, stream) {
                         Some(true) => return PhaseStep::Continue(VideoPhase::SinkFinish(finish)),
                         Some(false) => {
@@ -5817,6 +5889,9 @@ fn step_video_phase(
             match finish.poll_finish(sink, session.producer) {
                 FinishPoll::Ready(tail) => PhaseStep::Continue(VideoPhase::PresentationTail(tail)),
                 FinishPoll::Err(finish, VideoError::Sink(SinkError::Fallback(e))) => {
+                    if session.finished_before_fallback() {
+                        return session.finish_after_fallback(shared, retired);
+                    }
                     match session.arm_eof_fallback(sink, shared, stream) {
                         Some(true) => PhaseStep::Continue(VideoPhase::SinkFinish(finish)),
                         Some(false) => {
@@ -7899,13 +7974,20 @@ mod platform_sw_fallback_tests {
         }
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum FailurePoint {
         TransitionFallback,
         TransitionUnsupported,
         PushFallback,
         PushUnsupported,
         SilentTimeout,
+        AfterInput,
+        Healthy,
+        OnFinish,
+        OnSecondTransition,
+        WhileFinishing,
+        AfterFinish,
+        FatalAfterFinish,
     }
 
     struct MockPlatformSink {
@@ -7916,8 +7998,11 @@ mod platform_sw_fallback_tests {
         frames_transitions: Arc<Mutex<Vec<ProducerId>>>,
         pushed_packets: Arc<AtomicUsize>,
         pushed_frames: Arc<AtomicUsize>,
+        blocked_prepares: Option<usize>,
+        decisions: Vec<(PreparedFrameId, FrameDecision)>,
         hw_behavior: FailurePoint,
         sw_also_fails: bool,
+        finishing: bool,
         ready_cb: Option<PictureReady>,
         active_producer: Option<ProducerId>,
     }
@@ -7932,8 +8017,11 @@ mod platform_sw_fallback_tests {
                 frames_transitions: Arc::new(Mutex::new(Vec::new())),
                 pushed_packets: Arc::new(AtomicUsize::new(0)),
                 pushed_frames: Arc::new(AtomicUsize::new(0)),
+                blocked_prepares: None,
+                decisions: Vec::new(),
                 hw_behavior,
                 sw_also_fails,
+                finishing: false,
                 ready_cb: None,
                 active_producer: None,
             }
@@ -7981,6 +8069,26 @@ mod platform_sw_fallback_tests {
                     }
                     if !self.prefer_sw {
                         match self.hw_behavior {
+                            FailurePoint::OnSecondTransition if self.finishing => {
+                                // Allow the outer transition. Fail only inside SinkFinish.
+                                self.hw_behavior = FailurePoint::WhileFinishing;
+                            }
+                            FailurePoint::AfterInput if self.pushed_packets.load(Ordering::SeqCst) > 0 => {
+                                self.hw_behavior = FailurePoint::Healthy;
+                                return Poll::Ready(Err(VideoError::Sink(SinkError::Fallback(
+                                    "last input failed".into(),
+                                ))));
+                            }
+                            FailurePoint::WhileFinishing | FailurePoint::AfterFinish if self.finishing => {
+                                return Poll::Ready(Err(VideoError::Sink(SinkError::Fallback(
+                                    "asynchronous drain failure".into(),
+                                ))));
+                            }
+                            FailurePoint::FatalAfterFinish if self.finishing => {
+                                return Poll::Ready(Err(VideoError::Sink(SinkError::Fatal(
+                                    "fatal after drain".into(),
+                                ))));
+                            }
                             FailurePoint::TransitionFallback => {
                                 return Poll::Ready(Err(VideoError::Sink(SinkError::Fallback(
                                     "hw configure failed".into(),
@@ -8052,6 +8160,31 @@ mod platform_sw_fallback_tests {
             Ok(())
         }
 
+        fn prepare_frame(
+            &mut self,
+            producer: ProducerId,
+            _: &mut Option<VideoFrame>,
+            _: Duration,
+        ) -> Result<PreparedFrameId, VideoError> {
+            let Some(count) = &mut self.blocked_prepares else {
+                return Err(VideoError::Unsupported);
+            };
+            assert_eq!(self.active_producer, Some(producer));
+            *count += 1;
+            Err(VideoError::Sink(SinkError::WouldBlock))
+        }
+
+        fn decide_frame(
+            &mut self,
+            producer: ProducerId,
+            token: PreparedFrameId,
+            decision: FrameDecision,
+        ) -> Result<(), VideoError> {
+            assert_eq!(self.active_producer, Some(producer));
+            self.decisions.push((token, decision));
+            Ok(())
+        }
+
         fn push_frame(
             &mut self,
             producer: ProducerId,
@@ -8082,10 +8215,16 @@ mod platform_sw_fallback_tests {
         }
 
         fn poll_finish(&mut self, producer: ProducerId) -> Poll<Result<(), VideoError>> {
-            if self.active_producer == Some(producer) {
-                Poll::Ready(Ok(()))
-            } else {
-                Poll::Ready(Err(VideoError::Superseded))
+            if self.active_producer != Some(producer) {
+                return Poll::Ready(Err(VideoError::Superseded));
+            }
+            self.finishing = true;
+            match self.hw_behavior {
+                FailurePoint::OnFinish => Poll::Ready(Err(VideoError::Sink(SinkError::Fallback(
+                    "decoder failed during drain".into(),
+                )))),
+                FailurePoint::WhileFinishing | FailurePoint::OnSecondTransition => Poll::Pending,
+                _ => Poll::Ready(Ok(())),
             }
         }
     }
@@ -8173,6 +8312,64 @@ mod platform_sw_fallback_tests {
         });
         shared.pipelines_started();
         (stream, shared)
+    }
+
+    #[test]
+    fn full_output_releases_expired_input_without_waiting_for_preparation() {
+        let (stream, shared) = make_video_stream_and_shared(false);
+        shared.master.set_running(false);
+        let retired = Arc::new(AtomicBool::new(false));
+        let mut session = VideoSession::new(
+            &stream, &shared, &retired, 0, 1, Instant::now() + READY_TIMEOUT, false,
+        );
+        session.sink_running = Some(shared.running());
+        let mut sink = MockPlatformSink::new(FailurePoint::Healthy, false);
+        sink.active_producer = Some(session.producer);
+        sink.blocked_prepares = Some(0);
+        let pts = Duration::from_secs(1);
+        session.retained_frame = Some(RetainedFrame {
+            payload: RetainedFramePayload::Frame(VideoFrame { pts: Some(1000), planes: Vec::new() }),
+            pts,
+        });
+
+        // The first picture, unpaced output, and exactly 100 ms late
+        // all still need credit. No sleep or moving clock in this test.
+        for (ready, realtime, late_ms) in [(false, true, 101), (true, false, 101), (true, true, 100)] {
+            session.first_picture_reported = ready;
+            shared.master.seek(pts + Duration::from_millis(late_ms), 0);
+            assert!(matches!(
+                session.try_present_retained_frame(&mut sink, &shared, realtime, &retired),
+                PresentOutcome::NeedsPump
+            ));
+            assert!(session.retained_frame.is_some());
+            assert_eq!(shared.state.lock().dropped_frames, 0);
+        }
+        assert_eq!(sink.blocked_prepares, Some(3));
+
+        shared.master.seek(pts + Duration::from_millis(101), 0);
+        assert!(matches!(
+            session.try_present_retained_frame(&mut sink, &shared, true, &retired),
+            PresentOutcome::Admitted
+        ), "expired input stalled behind full preparation queue");
+        assert_eq!(sink.blocked_prepares, Some(3));
+        assert!(session.retained_frame.is_none());
+        assert_eq!(shared.state.lock().dropped_frames, 1);
+        assert_eq!(sink.pushed_frames.load(Ordering::SeqCst), 0);
+        assert!(sink.decisions.is_empty());
+
+        // A prepared input still owns a credit at the same timestamp.
+        let token = PreparedFrameId(83);
+        session.retained_frame = Some(RetainedFrame {
+            payload: RetainedFramePayload::Prepared { token, latched_discard: false },
+            pts,
+        });
+        assert!(matches!(
+            session.try_present_retained_frame(&mut sink, &shared, true, &retired),
+            PresentOutcome::Admitted
+        ));
+        assert_eq!(sink.decisions, [(token, FrameDecision::Discard)]);
+        assert_eq!(shared.state.lock().dropped_frames, 2);
+        assert!(session.retained_frame.is_none());
     }
 
     fn make_keyframe_packet(pts_ms: i64) -> QueuedPacket {
@@ -8376,6 +8573,276 @@ mod platform_sw_fallback_tests {
         assert!(session.software_rescue_used);
         assert!(session.sw_decoder.is_some());
         assert_eq!(rust_opens(), 1);
+    }
+
+    /// Observe the public event that drives the desktop queue. Only the
+    /// platform output is simulated; the player reads and drains an MP4.
+    fn terminal_event(failure: FailurePoint) -> Event {
+        struct BackendWithFault(Mutex<Option<MockPlatformSink>>);
+        impl Backend for BackendWithFault {
+            fn audio(&self) -> Box<dyn AudioSink> {
+                crate::Headless::new().audio()
+            }
+            fn subtitles(&self) -> Box<dyn crate::backend::SubtitleSink> {
+                crate::Headless::new().subtitles()
+            }
+            fn video(&self, _: Arc<dyn Clock>) -> Box<dyn VideoSink> {
+                Box::new(self.0.lock().take().unwrap())
+            }
+        }
+
+        let (mut stream, _) = make_video_stream_and_shared(false);
+        // Length-prefixed HEVC input, one sync sample. The sink reports
+        // an actual picture before it publishes the late failure.
+        stream.params.extradata = vec![
+            1, 1, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 90, 0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0, 0x0f, 0,
+        ];
+        let path = std::env::temp_dir().join(format!("video-eof-{}-{failure:?}.mp4", std::process::id()));
+        let file = std::fs::File::create_new(&path).unwrap();
+        let mut mux = oxideav_mp4::muxer::open(Box::new(file), &[stream]).unwrap();
+        mux.write_header().unwrap();
+        let mut packet = make_keyframe_packet(0).packet;
+        packet.data = vec![0, 0, 0, 3, 0x26, 0x01, 0xaf];
+        mux.write_packet(&packet).unwrap();
+        mux.write_trailer().unwrap();
+        drop(mux);
+
+        let mut ctx = RuntimeContext::new();
+        oxideav_mp4::register(&mut ctx);
+        let mut sink = MockPlatformSink::new(failure, false);
+        sink.supports_prefer_sw = false;
+        let packets = Arc::clone(&sink.pushed_packets);
+        let frames = Arc::clone(&sink.frames_transitions);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let player = Player::open(
+            path.to_str().unwrap(),
+            Arc::new(BackendWithFault(Mutex::new(Some(sink)))),
+            Arc::new(ctx),
+            PlayerOptions::default(),
+            move |event| {
+                if !matches!(event, Event::Changed) {
+                    let _ = tx.send(event);
+                }
+            },
+        );
+        let result = rx.recv_timeout(READY_TIMEOUT + Duration::from_secs(5));
+        let state = player.state();
+        drop(player);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(packets.load(Ordering::SeqCst), 1, "{failure:?}: {state:?}");
+        let event = result.expect("no terminal event");
+        if matches!(event, Event::Ended) {
+            assert!(state.ended && state.error.is_none() && !state.playing);
+            assert!(frames.lock().is_empty(), "opened a decoder after EOF");
+        }
+        assert!(rx.try_recv().is_err(), "duplicate terminal event");
+        event
+    }
+
+    #[test]
+    fn decoder_fallback_at_eof_emits_ended() {
+        for point in [
+            FailurePoint::WhileFinishing,
+            FailurePoint::OnFinish,
+            FailurePoint::AfterFinish,
+            FailurePoint::AfterInput,
+        ] {
+            match terminal_event(point) {
+                Event::Ended => {}
+                Event::Error(e) => panic!("{point:?}: {e}"),
+                Event::Changed => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_on_inner_finish_transition_emits_ended() {
+        match terminal_event(FailurePoint::OnSecondTransition) {
+            Event::Ended => {}
+            Event::Error(e) => panic!("{e}"),
+            Event::Changed => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn seek_during_audio_tail_gets_video_after_a_drain_failure() {
+        for point in [FailurePoint::OnFinish, FailurePoint::AfterInput] {
+            let (stream, shared) = make_video_stream_and_shared(false);
+            let lane = Lane::new();
+            let cv = Arc::new(Condvar::new());
+            let _consumer = Consumer::new(&lane, &cv);
+            let _video = Live::new(&shared, Pipe::Video);
+            let audio = Live::new(&shared, Pipe::Audio);
+            let mut sink = MockPlatformSink::new(point, false);
+            sink.supports_prefer_sw = false;
+            let packets = Arc::clone(&sink.pushed_packets);
+            let (tx, parked) = std::sync::mpsc::channel();
+            shared.transport.lock().tail_waiter = Some(tx);
+            lane.push(make_keyframe_packet(0));
+            let mut dependent = make_keyframe_packet(33);
+            dependent.packet.flags.keyframe = false;
+            lane.push(dependent);
+            lane.push_eof();
+            let video = Arc::clone(&shared);
+            let input = Arc::clone(&lane);
+            let worker = std::thread::spawn(move || {
+                run_video_thread(stream, Box::new(sink), input, cv, video, false, Arc::new(AtomicBool::new(false)));
+            });
+            parked.recv_timeout(READY_TIMEOUT).expect("video retired before the seek");
+            shared.request_seek(Duration::ZERO);
+            lane.clear_for_seek(1);
+            shared.demux_seeked(1);
+            lane.push(make_keyframe_packet(0));
+            lane.push_eof();
+            drop(audio);
+            worker.join().unwrap();
+            assert!(!shared.failed.load(Ordering::SeqCst));
+            assert!(shared.state.lock().error.is_none());
+            let expected = if matches!(point, FailurePoint::AfterInput) { 2 } else { 3 };
+            assert_eq!(packets.load(Ordering::SeqCst), expected, "{point:?}");
+        }
+    }
+
+    #[test]
+    fn replacing_audio_keeps_video_available_for_the_new_tracks_seek() {
+        // set_active_streams runs after retirement and before the new audio
+        // worker starts. Hold that gap until video either parks or exits.
+        struct Selection {
+            streams: Vec<StreamInfo>,
+            begin: std::sync::mpsc::Sender<()>,
+            settled: std::sync::mpsc::Receiver<()>,
+        }
+        impl Demuxer for Selection {
+            fn format_name(&self) -> &str { "selection" }
+            fn streams(&self) -> &[StreamInfo] { &self.streams }
+            fn next_packet(&mut self) -> oxideav_core::Result<Packet> { unreachable!() }
+            fn set_active_streams(&mut self, indices: &[u32]) {
+                assert_eq!(indices, &[0, 2]);
+                self.begin.send(()).unwrap();
+                self.settled.recv_timeout(READY_TIMEOUT).unwrap();
+            }
+        }
+
+        let (stream, shared) = make_video_stream_and_shared(false);
+        let tb = stream.time_base;
+        let audio = |index| StreamInfo {
+            index, time_base: tb, duration: None, start_time: None,
+            params: CodecParameters::audio(CodecId::new("ac3")),
+        };
+        let (begin, gap) = std::sync::mpsc::channel();
+        let (tx, settled) = std::sync::mpsc::channel();
+        let mut demuxer = Selection { streams: vec![stream, audio(1), audio(2)], begin, settled };
+        let streams = demuxer.streams.clone();
+        let lane = Lane::new();
+        let cv = Arc::new(Condvar::new());
+        let old = spawn_audio(&shared, audio(1), &lane, &cv, false, None);
+        let mut run = Run {
+            shared: &shared, demuxer: &mut demuxer, streams: &streams,
+            options: &PlayerOptions::default(), video_lane: &Lane::new(),
+            audio_lane: &lane, sub_lane: &Lane::new(), demux_cv: &cv,
+            video_tb: tb, audio_tb: tb, sub_tb: tb, select_gen: 1,
+            current_video: Some(0), current_audio: Some(1), current_subtitle: None,
+            video_thread: None, audio_thread: Some(old), sub_thread: None,
+            replay: VecDeque::new(), subtitle_read_ahead: Vec::new(),
+            last_non_audio: None, refresh_until: None,
+        };
+        let video = Arc::clone(&shared);
+        let worker = std::thread::spawn(move || {
+            gap.recv_timeout(READY_TIMEOUT).unwrap();
+            video.transport.lock().tail_waiter = Some(tx.clone());
+            let seek = video.wait_after_video_fallback(0, &AtomicBool::new(false));
+            if !seek {
+                tx.send(()).unwrap();
+            }
+            seek
+        });
+        *shared.wanted_audio.lock() = AudioChoice::Chosen(Some(2));
+        apply_selection_switch(&mut run, &mut Vec::new());
+        run.audio_thread.take().unwrap().retire(&shared, &lane);
+        assert!(worker.join().unwrap(), "video exited between audio tracks");
+        assert_eq!(shared.seek_gen.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn final_audio_drop_wakes_video_without_changing_the_clock() {
+        let (_, shared) = make_video_stream_and_shared(false);
+        let audio = Live::new(&shared, Pipe::Audio);
+        shared.pipe_primed(Pipe::Audio, 0);
+        let (tx, parked) = std::sync::mpsc::channel();
+        shared.transport.lock().tail_waiter = Some(tx);
+        let (done, ended) = std::sync::mpsc::channel();
+        let video = Arc::clone(&shared);
+        let worker = std::thread::spawn(move || {
+            done.send(video.wait_after_video_fallback(0, &AtomicBool::new(false))).unwrap();
+        });
+        parked.recv_timeout(READY_TIMEOUT).unwrap();
+        let running = shared.running();
+        drop(audio);
+        let result = ended.recv_timeout(Duration::from_secs(2));
+        shared.wake_clock_waiters();
+        worker.join().unwrap();
+        assert_eq!(shared.running(), running);
+        assert_eq!(result, Ok(false), "video missed the end of audio");
+    }
+
+    #[test]
+    fn recovery_does_not_inherit_a_picture_from_a_previous_seek_or_partial_replay() {
+        let (stream, shared) = make_video_stream_and_shared(true);
+        let retired = Arc::new(AtomicBool::new(false));
+        let mut session = VideoSession::new(
+            &stream, &shared, &retired, 0, 1, Instant::now() + READY_TIMEOUT, true,
+        );
+        let mut sink = MockPlatformSink::new(FailurePoint::OnFinish, false);
+        let lane = Lane::new();
+        let cv = Condvar::new();
+        let mut step = |phase, session: &mut VideoSession| {
+            step_video_phase(
+                phase, session, &mut sink, &lane, &cv, &stream, &shared, false, &retired, &mut false,
+            )
+        };
+        session.first_picture_observed.store(true, Ordering::SeqCst);
+        session.lane_eof = true;
+        session.replay_queue.push_back(make_keyframe_packet(33));
+        session.new_producer_for_platform_software_fallback(&shared);
+        let VideoPhase::Feeding(f) = VideoPhase::feeding() else { unreachable!() };
+        let next = step(VideoPhase::FlushPending(f.into_eof()), &mut session);
+        assert!(matches!(next, PhaseStep::Continue(VideoPhase::Draining(_))));
+
+        session.first_picture_observed.store(true, Ordering::SeqCst);
+        shared.request_seek(Duration::ZERO);
+        session.new_producer_for_seek(1, Instant::now() + READY_TIMEOUT, false, &shared);
+        session.lane_eof = true;
+        session.first_picture_reported = true; // Synthetic rebind priming, not a picture.
+        let VideoPhase::Feeding(f) = VideoPhase::feeding() else { unreachable!() };
+        let finish = VideoPhase::SinkFinish(f.into_eof().flush(None, None).into_sink_finish());
+        assert!(matches!(step(finish, &mut session), PhaseStep::Return));
+        assert!(shared.failed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn fallback_before_a_new_keyframe_still_decodes_it() {
+        let (stream, shared) = make_video_stream_and_shared(true);
+        let lane = Lane::new();
+        let cv = Arc::new(Condvar::new());
+        let _consumer = Consumer::new(&lane, &cv);
+        let sink = MockPlatformSink::new(FailurePoint::AfterInput, false);
+        let packets = Arc::clone(&sink.pushed_packets);
+        let transitions = Arc::clone(&sink.compressed_transitions);
+        lane.push(make_keyframe_packet(0));
+        lane.push(make_keyframe_packet(33));
+        lane.push_eof();
+        run_video_thread(stream, Box::new(sink), lane, cv, Arc::clone(&shared), false, Arc::new(AtomicBool::new(false)));
+        assert!(!shared.failed.load(Ordering::SeqCst));
+        assert_eq!(packets.load(Ordering::SeqCst), 2);
+        assert_eq!(transitions.lock().len(), 2);
+    }
+
+    #[test]
+    fn fatal_error_after_finish_still_stops_playback() {
+        assert!(matches!(
+            terminal_event(FailurePoint::FatalAfterFinish),
+            Event::Error(e) if e.contains("fatal after drain")
+        ));
     }
 
     #[test]
