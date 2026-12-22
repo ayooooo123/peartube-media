@@ -11,6 +11,7 @@ pub const RING_CAPACITY: usize = 64 * 1024 * 1024; // 64 MiB
 // Keep the same rewind range for interleaved tracks and cluster checks.
 // Local files need less speculative I/O because a seek costs no handshake.
 const HISTORY: usize = RING_CAPACITY / 8;
+const FILE_AHEAD: usize = 24 * 1024 * 1024;
 const FILE_PREFIX: usize = 32 * 1024;
 const CHUNK_SIZE: usize = 512 * 1024; // 512 KiB per read (matches Hyperblobs block quantum)
 /// Refill hysteresis once the forward read-ahead window (`capacity - keep`) is
@@ -321,7 +322,7 @@ impl ReadAheadSource {
         policy: ReadPolicy,
     ) -> Self {
         let (capacity, file_request, first_byte_deadline) = match policy {
-            ReadPolicy::File => (2 * HISTORY, Some(0), None),
+            ReadPolicy::File => (HISTORY + FILE_AHEAD, Some(0), None),
             ReadPolicy::Stream(deadline) => (RING_CAPACITY, None, deadline),
         };
         let shared = Arc::new(SharedRing {
@@ -1557,8 +1558,8 @@ mod tests {
 
     #[test]
     fn file_prefetch_is_bounded_and_rewind_survives_wraparound() {
-        let mut bytes = vec![0; HISTORY * 3 + 13];
-        let back = HISTORY + 13;
+        let mut bytes = vec![0; HISTORY * 2 + FILE_AHEAD + 13];
+        let back = FILE_AHEAD + 13;
         bytes[back..back + 4].copy_from_slice(b"back");
         bytes[back + HISTORY..back + HISTORY + 4].copy_from_slice(b"here");
         let mut source = ReadAheadSource::new_file(Box::new(Cursor::new(bytes)));
@@ -1567,7 +1568,7 @@ mod tests {
         assert_eq!(std::io::copy(&mut source.by_ref().take(pos), &mut sink).unwrap(), pos);
         {
             let state = source.shared.state.lock();
-            assert!(state.head_pos - state.cur_pos <= HISTORY as u64);
+            assert!(state.head_pos - state.cur_pos <= FILE_AHEAD as u64);
             assert!(state.tail_pos <= back as u64);
         }
         assert_eq!(source.seek(SeekFrom::Current(-(HISTORY as i64))).unwrap(), back as u64);
