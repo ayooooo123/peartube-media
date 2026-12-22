@@ -1393,7 +1393,7 @@ dependencies = [
 [[package]]
 name = "oxideav-http"
 version = "0.0.9"
-source = "git+https://github.com/ayooooo123/oxideav-http?rev=047f76161cbd960e5cff918df59c28d2224ba795#047f76161cbd960e5cff918df59c28d2224ba795"
+source = "git+https://github.com/ayooooo123/oxideav-http?rev=10f4ebcddfed8e7637348315bdf3da95e9275830#10f4ebcddfed8e7637348315bdf3da95e9275830"
 dependencies = [
  "oxideav-core",
  "oxideav-source",

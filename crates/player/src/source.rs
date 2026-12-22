@@ -594,6 +594,7 @@ fn worker_loop(
     let mut needs_realign = false;
 
     let mut state = shared.state.lock();
+    let peer = state.first_byte_deadline.is_some();
     loop {
         if state.stop {
             break;
@@ -791,9 +792,11 @@ fn worker_loop(
             Err(e) => {
                 state.read_error_gen = state.read_error_gen.wrapping_add(1);
                 shared.consumer_cv.notify_all();
-                if state.first_byte_deadline.is_some() && !transient_peer_read(&e) {
-                    // HEAD succeeded, but the first range request failed permanently.
-                    // Park with the original error, not a later deadline error.
+                if (state.first_byte_deadline.is_some() && !transient_peer_read(&e))
+                    || (peer && e.kind() == std::io::ErrorKind::InvalidData)
+                {
+                    // Preserve a permanent startup error or a failed range
+                    // identity check. Retrying cannot prove the bytes match.
                     state.first_byte_deadline = None;
                     state.fatal_error = Some(e.to_string());
                     continue;
@@ -1154,12 +1157,13 @@ fn should_try_streaming_http_fallback(url: &str, err: &oxideav_core::error::Erro
 }
 
 fn http_source_config() -> oxideav_http::HttpConfig {
-    http_read_config(HTTP_PER_READ_TIMEOUT)
+    http_read_config(HTTP_PER_READ_TIMEOUT, false)
 }
 
-fn http_read_config(per_read: Duration) -> oxideav_http::HttpConfig {
+fn http_read_config(per_read: Duration, peer: bool) -> oxideav_http::HttpConfig {
     oxideav_http::HttpConfig::builder()
         .range_probe(true)
+        .require_validator_echo(peer)
         // `ReadAheadSource::seek` owns the deadline-bounded, cancellable 2 MiB
         // forward drain. Setting `seek_drain_max(0)` ensures any fallback to
         // `HttpSource::seek` drops the slow body immediately and issues a fresh
@@ -1205,14 +1209,7 @@ impl Read for PeerHttp {
             if pos == self.http.len() {
                 return Ok(0);
             }
-            let mut next = oxideav_http::HttpSource::open_with_config(
-                self.http.request_uri(), &http_read_config(self.steady_read),
-            ).map_err(|e| std::io::Error::other(e.to_string()))?;
-            if next.len() != self.http.len() {
-                return Err(std::io::Error::other("torrent size changed during playback"));
-            }
-            next.seek(SeekFrom::Start(pos))?;
-            self.http = next;
+            self.http.resume_with_read_timeout(self.steady_read)?;
             self.phase = PeerPhase::Playing;
         }
         let n = self.http.read(buf)?;
@@ -1281,7 +1278,7 @@ fn open_peer_http(
     std::thread::Builder::new()
         .name("peartube-peer-open".into())
         .spawn(move || {
-            let cfg = http_read_config(per_read);
+            let cfg = http_read_config(per_read, true);
             let mut backoff = Duration::from_millis(50);
             while Instant::now() < deadline {
                 if stopped.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst)) {
@@ -1784,6 +1781,39 @@ mod tests {
     }
 
     #[test]
+    fn peer_wait_stops_on_unproven_bytes_instead_of_retrying_for_thirty_seconds() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/bytes", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for step in 0..3 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let request = peer_request(&socket).to_ascii_lowercase();
+                if step == 0 {
+                    assert!(request.starts_with("head "));
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n").unwrap();
+                } else {
+                    let pos = step - 1;
+                    assert!(request.contains(&format!("range: bytes={pos}-")));
+                    assert!(request.contains("if-range: \"v1\""));
+                    let (tag, byte) = if pos == 0 { ("ETag: \"v1\"\r\n", 'A') } else { ("", 'Y') };
+                    write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {pos}-{pos}/2\r\nContent-Length: 1\r\n{tag}Connection: close\r\n\r\n{byte}").unwrap();
+                }
+            }
+            listener
+        });
+        let mut source = open_source_with(&url, Some(FirstByteTimeouts::BITTORRENT)).unwrap();
+        let mut byte = [0];
+        source.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'A']);
+        let listener = server.join().unwrap();
+        wait_for_fatal_error(&source.shared, Duration::from_secs(2));
+        assert!(source.read(&mut byte).unwrap_err().to_string().contains("If-Range"));
+        assert_eq!(byte, [b'A']);
+        listener.set_nonblocking(true).unwrap();
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
     fn peer_wait_switches_socket_timeout_and_resumes_at_first_unread_byte() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/movie", listener.local_addr().unwrap());
@@ -1808,7 +1838,7 @@ mod tests {
         });
         let policy = FirstByteTimeouts::BITTORRENT;
         let mut reader = PeerHttp {
-            http: oxideav_http::HttpSource::open_with_config(&url, &http_read_config(policy.per_read)).unwrap(),
+            http: oxideav_http::HttpSource::open_with_config(&url, &http_read_config(policy.per_read, true)).unwrap(),
             phase: PeerPhase::Waiting,
             steady_read: Duration::from_millis(100),
         };
