@@ -372,6 +372,9 @@ pub trait VideoControl: Send + Sync {
     /// buffering still consumes time.
     fn active_now(&self) -> Instant;
     fn wake(&self);
+    /// The platform decoder gave a picture back too late to show. Called once
+    /// for each such picture. The engine counts late software frames itself.
+    fn frame_dropped(&self) {}
 }
 
 #[derive(Clone)]

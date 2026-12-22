@@ -19,6 +19,7 @@ mod aspect;
 mod captions;
 mod entry;
 mod decode_order;
+mod picture_packets;
 mod timeline;
 pub mod mkv_meta;
 pub use captions::{CAPTIONS_608, CAPTIONS_708};
@@ -1133,7 +1134,7 @@ fn run_player_pipeline(
             }
         }
     };
-    let mut demuxer = decode_order::wrap(timeline::wrap(demuxer));
+    let mut demuxer = decode_order::wrap(picture_packets::wrap(timeline::wrap(demuxer)));
 
     // 4. Streams (cap 64; drop video tracks above the size limits).
     let streams_all = demuxer.streams();
@@ -3652,6 +3653,12 @@ impl VideoControl for PipelineVideoControl {
             shared.wake_lanes();
             shared.wake_clock_waiters();
             shared.condvar.notify_all();
+        }
+    }
+
+    fn frame_dropped(&self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.state.lock().dropped_frames += 1;
         }
     }
 }
@@ -8370,6 +8377,23 @@ mod platform_sw_fallback_tests {
         assert_eq!(sink.decisions, [(token, FrameDecision::Discard)]);
         assert_eq!(shared.state.lock().dropped_frames, 2);
         assert!(session.retained_frame.is_none());
+    }
+
+    /// The app reads `State::dropped_frames`; the platform decoder reports to
+    /// it through the control of its request.
+    #[test]
+    fn late_platform_decoder_pictures_reach_the_drop_count() {
+        let (_, shared) = make_video_stream_and_shared(false);
+        let control = PipelineVideoControl::new(
+            &shared,
+            &Arc::new(AtomicBool::new(false)),
+            ProducerId(1),
+        );
+        shared.state.lock().dropped_frames = 1;
+        for _ in 0..3 {
+            control.frame_dropped();
+        }
+        assert_eq!(shared.state.lock().dropped_frames, 4);
     }
 
     fn make_keyframe_packet(pts_ms: i64) -> QueuedPacket {

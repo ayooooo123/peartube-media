@@ -48,6 +48,14 @@ pub(super) fn log_info(tag: &std::ffi::CStr, msg: &str) {
     }
 }
 
+/// The value of a system property; empty when it is not set.
+pub(super) fn system_property(name: &std::ffi::CStr) -> Vec<u8> {
+    let mut value = [0; libc::PROP_VALUE_MAX as usize];
+    // The call writes at most PROP_VALUE_MAX bytes, with the closing zero.
+    unsafe { libc::__system_property_get(name.as_ptr(), value.as_mut_ptr()) };
+    value.iter().map(|&byte| byte as u8).take_while(|&byte| byte != 0).collect()
+}
+
 /// Output-route decisions go to logcat under `peartube-audio`, so a device's choice can be read back.
 fn route_log(msg: &str) {
     log_info(c"peartube-audio", msg);
