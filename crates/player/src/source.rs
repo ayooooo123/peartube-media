@@ -473,6 +473,10 @@ impl SourceMonitor {
 pub struct ReadAheadSource {
     shared: Arc<SharedRing>,
     workers: Vec<JoinHandle<()>>,
+    // For fixed-length HTTP only. A demuxer's size query must not evict
+    // the opening bytes or move the sequential connection to EOF.
+    http_len: Option<u64>,
+    at_http_end: bool,
     /// True when the underlying source has a prompt cancel hook (such as
     /// [`ByteSource::cancel`]), so [`Drop`] joins the worker cleanly even if it
     /// was in I/O.
@@ -513,6 +517,8 @@ impl ReadAheadSource {
         Self {
             shared,
             workers,
+            http_len: None,
+            at_http_end: false,
             join_on_stop: true,
         }
     }
@@ -536,6 +542,8 @@ impl ReadAheadSource {
         Self {
             shared,
             workers: vec![worker],
+            http_len: None,
+            at_http_end: false,
             join_on_stop,
         }
     }
@@ -598,6 +606,9 @@ impl Read for ReadAheadSource {
                 break Err(stopped_error());
             }
 
+            if self.at_http_end {
+                break Ok(0);
+            }
             if state.cur_pos < state.head_pos {
                 let available = (state.head_pos - state.cur_pos) as usize;
                 let to_read = buf.len().min(available);
@@ -647,7 +658,41 @@ impl Read for ReadAheadSource {
 }
 
 impl Seek for ReadAheadSource {
-    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+    fn seek(&mut self, mut pos: SeekFrom) -> std::io::Result<u64> {
+        if let Some(len) = self.http_len {
+            let relative = match pos {
+                SeekFrom::End(d) => Some(d),
+                SeekFrom::Current(d) if self.at_http_end => Some(d),
+                _ => None,
+            };
+            if let Some(d) = relative {
+                let at = len.checked_add_signed(d).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek out of range")
+                })?;
+                pos = SeekFrom::Start(at);
+            }
+            if let SeekFrom::Start(at) = pos && at >= len {
+                let state = self.shared.state.lock();
+                if state.stop {
+                    return Err(stopped_error());
+                }
+                if at > len {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek past end"));
+                }
+                if state.fatal_error.is_none() {
+                    self.at_http_end = true;
+                    return Ok(len);
+                }
+            }
+        }
+        let at = self.seek_reader(pos)?;
+        self.at_http_end = false;
+        Ok(at)
+    }
+}
+
+impl ReadAheadSource {
+    fn seek_reader(&self, pos: SeekFrom) -> std::io::Result<u64> {
         let mut state = self.shared.state.lock();
         if state.stop {
             return Err(stopped_error());
@@ -1472,8 +1517,13 @@ fn http_source_config() -> oxideav_http::HttpConfig {
 pub fn open_source(url: &str) -> std::io::Result<ReadAheadSource> {
     if url.starts_with("http://") || url.starts_with("https://") {
         let cfg = http_source_config();
-        match oxideav_http::HttpSource::open_with_config(url, &cfg) {
-            Ok(http) => Ok(ReadAheadSource::new(Box::new(http))),
+        match oxideav_http::HttpSource::open_for_read(url, &cfg) {
+            Ok(http) => {
+                let len = http.len();
+                let mut source = ReadAheadSource::new(Box::new(http));
+                source.http_len = Some(len);
+                Ok(source)
+            }
             Err(e) if should_try_streaming_http_fallback(url, &e) => {
                 let (live, stop_hook) = StreamingHttpSource::open(url)?;
                 Ok(ReadAheadSource::new_live(Box::new(live), stop_hook))
@@ -1737,6 +1787,55 @@ mod tests {
     }
 
     #[test]
+    fn http_length_checks_keep_the_first_range_buffered() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/video.mkv", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut counts = (0, 0);
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut req = String::new();
+                let mut r = BufReader::new(&sock);
+                while !req.ends_with("\r\n\r\n") {
+                    assert_ne!(r.read_line(&mut req).unwrap(), 0);
+                }
+                if req.starts_with("HEAD ") {
+                    counts.0 += 1;
+                    sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\
+                                     Accept-Ranges: bytes\r\nConnection: close\r\n\r\n").unwrap();
+                } else {
+                    counts.1 += 1;
+                    assert!(req.starts_with("GET ") && req.to_ascii_lowercase().contains("range: bytes=0-"));
+                    sock.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\n\
+                                     Content-Length: 10\r\nConnection: close\r\n\r\n0123456789").unwrap();
+                }
+            }
+            counts
+        });
+        let mut src = open_source(&url).unwrap();
+        let mut b = [0; 3];
+        src.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"012");
+        assert_eq!(server.join().unwrap(), (1, 1));
+        assert_eq!(src.seek(SeekFrom::End(0)).unwrap(), 10);
+        assert_eq!(src.read(&mut b).unwrap(), 0);
+        assert!(src.seek(SeekFrom::Current(-11)).is_err());
+        assert!(src.seek(SeekFrom::End(1)).is_err());
+        assert_eq!(src.stream_position().unwrap(), 10);
+        assert_eq!(src.seek(SeekFrom::Current(-3)).unwrap(), 7);
+        src.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"789");
+        src.seek(SeekFrom::End(0)).unwrap();
+        src.seek(SeekFrom::Start(3)).unwrap();
+        src.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"345");
+        src.seek(SeekFrom::End(0)).unwrap();
+        src.monitor().stop();
+        assert!(src.read(&mut b).is_err());
+        assert!(src.stream_position().is_err());
+    }
+
+    #[test]
     fn open_source_falls_back_to_chunked_200_live_http_stream() {
         use std::io::Write;
         use std::net::TcpListener;
@@ -1746,7 +1845,8 @@ mod tests {
         let (hold_tx, hold_rx) = mpsc::channel::<()>();
 
         let server = std::thread::spawn(move || {
-            for step in 0..3 {
+            let mut first_get = true;
+            for _ in 0..3 {
                 let (mut sock, _) = listener.accept().expect("accept");
                 let mut req_buf = [0u8; 4096];
                 let n = sock.read(&mut req_buf).unwrap_or(0);
@@ -1759,7 +1859,7 @@ mod tests {
                           \r\n",
                     );
                     let _ = sock.flush();
-                } else if step == 1 {
+                } else if std::mem::take(&mut first_get) {
                     // Range probe GET answered with 200 OK (ignored Range) — causes HttpSource
                     // to reject and open_source to fall back to StreamingHttpSource.
                     let _ = sock.write_all(
