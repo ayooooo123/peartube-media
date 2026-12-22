@@ -450,6 +450,17 @@ pub trait VideoSink: Send {
         pts: Duration, random_access: bool) -> Result<(), VideoError>;
     fn push_frame(&mut self, producer: ProducerId, frame: &mut Option<VideoFrame>,
         pts: Duration) -> Result<(), VideoError>;
+    /// Shows `frame` at once as the preview of a seek that is still decoding
+    /// towards its target: a picture from before the one playback resumes
+    /// at. A preview is not playback. It takes no input credit, never waits,
+    /// reports no readiness (`PictureReady`) and is exempt from
+    /// `present_from`; a later preview or picture replaces it. Success may
+    /// take the frame. Every error leaves it untouched and loses only this
+    /// preview; Unsupported (the default) means the sink shows none at all.
+    fn push_preview(&mut self, _producer: ProducerId, _frame: &mut Option<VideoFrame>,
+        _pts: Duration) -> Result<(), VideoError> {
+        Err(VideoError::Unsupported)
+    }
     /// Optionally take a frame for preparation before the engine's due-time
     /// wait. Success consumes it and keeps the shared input credit charged.
     /// No picture may be posted until `decide_frame` grants Present. Every

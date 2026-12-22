@@ -48,6 +48,10 @@ pub struct VideoCapture {
     /// One entry per `VideoSink::flush` (the engine flushes on a seek): how
     /// many frames had been captured by then.
     pub flushes: Vec<usize>,
+    /// One entry per seek preview (`VideoSink::push_preview`): its pts and
+    /// when it was shown (CLOCK_MONOTONIC nanoseconds). A preview is not a
+    /// frame of the playback: `frame_md5`, `pts` and `shown_at` hold none.
+    pub previews: Vec<(Duration, i64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -774,7 +778,7 @@ impl VideoSink for HeadlessVideoSink {
                     inner.video.push(VideoCapture {
                         stream: self.stream_index, codec: self.codec.clone(), pixel_format: self.pixel_format,
                         width: self.width, height: self.height, frame_md5: Vec::new(), pts: Vec::new(),
-                        shown_at: Vec::new(), flushes: Vec::new(),
+                        shown_at: Vec::new(), flushes: Vec::new(), previews: Vec::new(),
                     });
                 }
                 self.configured = true;
