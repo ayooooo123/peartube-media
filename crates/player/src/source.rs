@@ -453,7 +453,14 @@ impl Read for ReadAheadSource {
             // hook runs unlocked, so look again before waiting.
             if !state.starved {
                 if state.probing_file() {
-                    state.file_request = Some(buf.len().clamp(FILE_PREFIX, CHUNK_SIZE));
+                    let served = (state.head_pos - state.tail_pos) as usize;
+                    let mut request = buf.len().clamp(FILE_PREFIX, CHUNK_SIZE);
+                    // Coalesce small reads after a sustained prefix. Leave
+                    // the last block on demand so a probe cannot start a fill.
+                    if served >= CHUNK_SIZE / 2 {
+                        request = request.max((CHUNK_SIZE - FILE_PREFIX).saturating_sub(served));
+                    }
+                    state.file_request = Some(request);
                     self.shared.worker_cv.notify_one();
                 }
                 self.shared.set_starved(&mut state, true);
@@ -1552,6 +1559,26 @@ mod tests {
         assert!(ahead <= 24 * MIB, "file prefetched {ahead} bytes ahead of the reader");
         assert!(ahead >= 23 * MIB, "refill left only {ahead} bytes ahead of the reader");
         state.head_pos
+    }
+
+    #[test]
+    fn local_file_coalesces_after_probe_but_waits_for_last_block() {
+        let mut source = local_bytes(false);
+        let mut buf = vec![0; CHUNK_SIZE / 2];
+        for pos in [0, 36 * 1024 * 1024] {
+            source.seek(SeekFrom::Start(pos)).unwrap();
+            source.read_exact(&mut buf).unwrap();
+            let cursor = pos + buf.len() as u64;
+            assert_eq!(source.shared.state.lock().head_pos, cursor);
+            source.seek(SeekFrom::Start(pos)).unwrap();
+            source.read_exact(&mut buf).unwrap();
+            source.read_exact(&mut buf[..2 * FILE_PREFIX]).unwrap();
+            let head = source.shared.state.lock().head_pos;
+            assert!(head > cursor + (2 * FILE_PREFIX) as u64);
+            assert!(head < pos + CHUNK_SIZE as u64);
+            source.read_exact(&mut buf).unwrap();
+            parked_file_head(&source, pos + 24 * 1024 * 1024);
+        }
     }
 
     #[test]
