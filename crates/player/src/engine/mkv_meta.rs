@@ -199,7 +199,7 @@ struct MkvRichDemuxer {
     /// Sorted, deduplicated `CueTime` timestamps (in nanoseconds) per stream
     /// index for tracks that have direct, non-virtual `CueClusterPosition`
     /// entries. Empty when the track has no usable cues of its own.
-    track_cue_times_ns: Vec<Vec<u64>>,
+    track_cue_times_ns: Option<Vec<Vec<u64>>>,
     /// Segment duration in nanoseconds, when declared.
     duration_ns: Option<u64>,
     active_streams: Option<Vec<u32>>,
@@ -221,7 +221,7 @@ impl MkvRichDemuxer {
         let Some(stream) = self.streams.get(stream_index as usize) else {
             return false;
         };
-        let Some(times) = self.track_cue_times_ns.get(stream_index as usize) else {
+        let Some(times) = self.track_cue_times_ns.as_ref().and_then(|all| all.get(stream_index as usize)) else {
             return false;
         };
         if times.is_empty() {
@@ -382,6 +382,10 @@ impl Demuxer for MkvRichDemuxer {
     }
 
     fn seek_to(&mut self, stream_index: u32, timestamp: i64) -> Result<i64> {
+        if self.track_cue_times_ns.is_none() {
+            self.inner.load_index()?;
+            self.track_cue_times_ns = Some(collect_track_cue_times_ns(&self.inner, self.streams.len()));
+        }
         self.buffered.clear();
         self.last_metadata = PacketMetadata::default();
         if self.has_usable_cue_for(stream_index, timestamp) {
@@ -458,10 +462,9 @@ fn open_mkv_enriched_inner(
     codecs: &dyn CodecResolver,
     max_cue_verify_bytes: usize,
 ) -> Result<(MkvRichDemuxer, Vec<Chapter>)> {
-    let inner = oxideav_mkv::demux::open_typed(input, codecs)?;
+    let inner = oxideav_mkv::demux::open_for_playback(input, codecs)?;
     let mut streams = inner.streams().to_vec();
     let mut t35_add_ids = vec![None; streams.len()];
-    let track_cue_times_ns = collect_track_cue_times_ns(&inner, streams.len());
 
     for s in &mut streams {
         let idx = s.index;
@@ -517,7 +520,7 @@ fn open_mkv_enriched_inner(
             inner,
             streams,
             t35_add_ids,
-            track_cue_times_ns,
+            track_cue_times_ns: None,
             duration_ns,
             active_streams: None,
             buffered: VecDeque::new(),
@@ -696,6 +699,21 @@ mod tests {
 
     #[test]
     fn open_mkv_enriched_uses_index_seek_precision_without_per_block_scan() {
+        check_index_seek(false, None);
+        check_index_seek(true, None);
+    }
+
+    #[test]
+    fn first_seek_surfaces_an_unreadable_tail_before_replaying_media() {
+        check_index_seek(true, Some(std::io::ErrorKind::TimedOut));
+    }
+
+    #[test]
+    fn unsupported_live_seek_keeps_the_forward_cursor_available() {
+        check_index_seek(true, Some(std::io::ErrorKind::Unsupported));
+    }
+
+    fn check_index_seek(trailing: bool, failure: Option<std::io::ErrorKind>) {
         use std::io::{Read, Seek, SeekFrom};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -703,10 +721,14 @@ mod tests {
         struct CountingReadSeek {
             inner: Cursor<Vec<u8>>,
             seeks: Arc<AtomicUsize>,
+            unavailable_from: Option<(u64, std::io::ErrorKind)>,
         }
 
         impl Read for CountingReadSeek {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if let Some((at, kind)) = self.unavailable_from && self.inner.position() >= at {
+                    return Err(std::io::Error::new(kind, "index unavailable"));
+                }
                 self.inner.read(buf)
             }
         }
@@ -785,16 +807,23 @@ mod tests {
             let cp = elem(0xBB, &[elem_uint(0xB3, 0), tp].concat());
             elem(0x1C53_BB6B, &cp)
         };
-        let cues_len = build_cues(0).len();
-        let cluster_rel = (info.len() + tracks.len() + cues_len) as u32;
+        let head = |offset: u32| elem(0x114D_9B74, &elem(0x4DBB, &[
+            elem(0x53AB, &0x1C53_BB6Bu32.to_be_bytes()), elem(0x53AC, &offset.to_be_bytes()),
+        ].concat()));
+        let prefix = if trailing { head(0).len() } else { build_cues(0).len() };
+        let cluster_rel = (info.len() + tracks.len() + prefix) as u32;
         let cues = build_cues(cluster_rel);
-        assert_eq!(cues.len(), cues_len);
-
-        let segment = elem(0x1853_8067, &[info, tracks, cues, cluster].concat());
-        let mkv_bytes = [ebml_hdr, segment].concat();
+        let cues_len = cues.len();
+        let body = if trailing {
+            [head(cluster_rel + cluster.len() as u32), info, tracks, cluster, cues].concat()
+        } else {
+            [info, tracks, cues, cluster].concat()
+        };
+        let mkv_bytes = [ebml_hdr, elem(0x1853_8067, &body)].concat();
 
         let seeks = Arc::new(AtomicUsize::new(0));
         let input = CountingReadSeek {
+            unavailable_from: failure.map(|kind| ((mkv_bytes.len() - cues_len) as u64, kind)),
             inner: Cursor::new(mkv_bytes),
             seeks: Arc::clone(&seeks),
         };
@@ -807,6 +836,50 @@ mod tests {
         let _ = dmx.next_packet().expect("initial packet");
         seeks.store(0, Ordering::SeqCst);
 
+        if let Some(kind) = failure {
+            use super::super::{Lane, PipelineThread, PlayerOptions, Run, do_seek, run_and_join, smoothness_tests};
+            let shared = smoothness_tests::test_shared();
+            shared.request_seek(Duration::from_millis(3500));
+            let streams = dmx.streams().to_vec();
+            let tb = streams[0].time_base;
+            let audio = Lane::new();
+            let mut run = Run {
+                shared: &shared, demuxer: &mut *dmx, streams: &streams,
+                options: &PlayerOptions::default(), select_gen: shared.select_gen.load(Ordering::SeqCst),
+                video_lane: &Lane::new(), audio_lane: &audio, sub_lane: &Lane::new(),
+                demux_cv: &Arc::default(), video_tb: tb, audio_tb: tb, sub_tb: tb,
+                current_video: Some(0), current_audio: None, current_subtitle: None,
+                video_thread: None, audio_thread: None, sub_thread: None,
+                replay: VecDeque::new(), subtitle_read_ahead: Vec::new(),
+                last_non_audio: None, refresh_until: None,
+            };
+            if kind == std::io::ErrorKind::Unsupported {
+                let target = shared.seek_target.lock().unwrap();
+                do_seek(&mut run, target, shared.seek_gen.load(Ordering::SeqCst), &mut false);
+                assert!(shared.state.lock().error.is_none());
+                assert_eq!(run.demuxer.next_packet().unwrap().pts, Some(1000));
+                return;
+            }
+            shared.state.lock().error = Some("other track unavailable".into());
+            let waiting = Arc::clone(&audio);
+            let (done, result) = std::sync::mpsc::channel();
+            run.audio_thread = Some(PipelineThread::spawn("waiting-audio", move |retired| {
+                let mut queue = waiting.queue.lock();
+                let until = std::time::Instant::now() + Duration::from_secs(2);
+                while !retired.load(Ordering::SeqCst) {
+                    if waiting.cv.wait_until(&mut queue, until).timed_out() {
+                        break;
+                    }
+                }
+                done.send(retired.load(Ordering::SeqCst)).unwrap();
+            }));
+            run_and_join(&mut run);
+            assert!(result.recv().unwrap(), "audio was not retired");
+            let state = shared.state.lock();
+            assert!(state.error.as_deref().is_some_and(|e| e.contains("index unavailable")));
+            assert!(!state.playing);
+            return;
+        }
         let landed = dmx.seek_to(0, 3500).expect("seek to 3500 ms");
         let pkt = dmx.next_packet().expect("packet after seek");
 
@@ -817,7 +890,7 @@ mod tests {
         assert_eq!(pkt.pts, Some(0));
         assert!(pkt.flags.keyframe);
         assert!(
-            seeks.load(Ordering::SeqCst) <= 1,
+            seeks.load(Ordering::SeqCst) <= if trailing { 2 } else { 1 },
             "index-precision seek must not issue per-block seeks across large frames (got {})",
             seeks.load(Ordering::SeqCst)
         );
