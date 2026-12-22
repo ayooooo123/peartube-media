@@ -95,6 +95,8 @@ pub(super) struct Transport {
     started: bool,
     /// Between retiring one audio consumer and publishing its replacement.
     switching_audio: bool,
+    #[cfg(test)]
+    pub(super) tail_waiter: Option<std::sync::mpsc::Sender<()>>,
     /// Playback ended or failed: the clock stops for good.
     done: bool,
     /// The clock runs (not paused, not buffering, not done): the free clock
@@ -127,6 +129,8 @@ impl Transport {
             video_catchup_until: None,
             started: false,
             switching_audio: false,
+            #[cfg(test)]
+            tail_waiter: None,
             done: false,
             running: false,
             seek_gen: 0,
@@ -209,10 +213,6 @@ impl Drop for Live {
                 p.requires_picture = false;
             }
         });
-        // The last audio sample need not change the clock's run state.
-        if pipe == Pipe::Audio {
-            self.shared.transport_cv.notify_all();
-        }
     }
 }
 
@@ -226,6 +226,12 @@ impl SharedState {
         while !self.superseded(generation, retired)
             && (t.switching_audio || t.pipe(Pipe::Audio).live != 0)
         {
+            // Signal under the same lock the track change, seek or final
+            // audio drop must take. No test can race ahead of the wait.
+            #[cfg(test)]
+            if let Some(parked) = t.tail_waiter.take() {
+                parked.send(()).unwrap();
+            }
             self.transport_cv.wait(&mut t);
         }
         self.seek_changed(generation)
