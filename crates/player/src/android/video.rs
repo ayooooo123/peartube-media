@@ -1074,6 +1074,7 @@ impl CodecMeta {
                 crate::headers::codec::Framing::LengthPrefixed(self.nal_length_size as u8)
             },
             convert_p7_to_81: self.convert_p7_to_81,
+            strip_hdr10_plus: self.mime == "video/dolby-vision",
         }
     }
 }
@@ -1781,26 +1782,20 @@ fn queue_picture(
         "video/av01" => Some("av1"),
         _ => None,
     };
-    if let Some(cid) = hdr_codec {
-        let framing = crate::headers::codec::Framing::AnnexB;
-        if !meta.has_hdr_static_info {
-            let (mdcv, clli) =
-                crate::headers::codec::extract_hdr_static_metadata(cid, &data, framing);
-            if let Some(static_info) = build_cta861_hdr_static_info(mdcv, clli) {
-                let mut hdr_params = MediaFormat::new();
-                hdr_params.set_buffer("hdr-static-info", &static_info);
-                let _ = codec.set_parameters(hdr_params);
-                meta.has_hdr_static_info = true;
-                backend.set_video_hdr(true);
-            }
-        }
-        if cid != "avc"
-            && let Some(t35) =
-                crate::headers::codec::extract_hdr10_plus_t35(cid, &data, framing)
-        {
+    if let Some(cid) = hdr_codec
+        && !meta.has_hdr_static_info
+    {
+        let (mdcv, clli) = crate::headers::codec::extract_hdr_static_metadata(
+            cid,
+            &data,
+            crate::headers::codec::Framing::AnnexB,
+        );
+        if let Some(static_info) = build_cta861_hdr_static_info(mdcv, clli) {
             let mut hdr_params = MediaFormat::new();
-            hdr_params.set_buffer("hdr10-plus-info", &t35);
+            hdr_params.set_buffer("hdr-static-info", &static_info);
             let _ = codec.set_parameters(hdr_params);
+            meta.has_hdr_static_info = true;
+            backend.set_video_hdr(true);
         }
     }
     write_bytes_to_uninit(raw_dest, &data);
