@@ -213,7 +213,7 @@ oxideav-http = { git = "https://github.com/ayooooo123/oxideav-http", rev = "047f
 oxideav-iff = { git = "https://github.com/ayooooo123/oxideav-iff", rev = "fa6119eb5c3478208fdef52821b367e5082192f0" }
 oxideav-indeo = { git = "https://github.com/ayooooo123/oxideav-indeo", rev = "ca8e1d9f987b9079df2d1038a263301d38b07f01" }
 oxideav-mjpeg = { git = "https://github.com/ayooooo123/oxideav-mjpeg", rev = "ddb2b67ed81b29d25815e854cc004abb28e4022e" }
-oxideav-mkv = { git = "https://github.com/ayooooo123/oxideav-mkv", rev = "8e7039b3506ce96123a99ca228a4be1e6ed5d02d" }
+oxideav-mkv = { path = "../pt-recover-wf16" }
 oxideav-mov = { git = "https://github.com/ayooooo123/oxideav-mov", rev = "3ce9088b21e5eb27fb2f5ea9dca7d0d2df9b008b" }
 oxideav-mp2 = { git = "https://github.com/OxideAV/oxideav-mp2", rev = "9ffa87e917072288cd34af1dbed7d588d7902d92" }
 oxideav-mp3 = { git = "https://github.com/ayooooo123/oxideav-mp3", rev = "13a559afa158446acba15fa6740d9c07ca068f43" }
