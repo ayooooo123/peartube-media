@@ -621,7 +621,7 @@ fn worker_loop(
 ) {
     let mut failure_start: Option<std::time::Instant> = None;
     let mut backoff = Duration::from_millis(50);
-    let mut temp_buf = vec![0u8; CHUNK_SIZE];
+    let mut temp_buf = Vec::new();
     let mut refilling = true;
     let mut needs_realign = false;
 
@@ -732,7 +732,8 @@ fn worker_loop(
 
         let ahead_room = (max_ahead.saturating_sub(ahead) as usize).max(forward_need as usize);
         let write_room = (state.capacity - buffered).min(ahead_room);
-        let chunk = if state.probing_file() { state.file_request.unwrap() } else { CHUNK_SIZE };
+        let probing = state.probing_file();
+        let chunk = if probing { state.file_request.unwrap() } else { CHUNK_SIZE };
         let read_amount = chunk.min(write_room);
         let ring_write_offset = ((state.ring_start as u64 + (state.head_pos - state.tail_pos))
             % state.capacity as u64) as usize;
@@ -784,7 +785,26 @@ fn worker_loop(
             continue;
         }
 
-        let read_result = source_io(&mut state, || reader.read(&mut temp_buf[..read_amount]));
+        let read_result = if probing {
+            // The only reader requested these bytes at the head and cannot
+            // consume or seek until we publish them. The first two chunks
+            // after a reset always fit before the end of the ring.
+            let mut ring = std::mem::take(&mut state.buffer);
+            let result = source_io(&mut state, || {
+                reader.read(&mut ring[ring_write_offset..ring_write_offset + read_amount])
+            });
+            if !state.stop {
+                state.buffer = ring;
+            }
+            result
+        } else {
+            source_io(&mut state, || {
+                if temp_buf.is_empty() {
+                    temp_buf = vec![0; CHUNK_SIZE];
+                }
+                reader.read(&mut temp_buf[..read_amount])
+            })
+        };
         if state.stop {
             break;
         }
@@ -814,12 +834,14 @@ fn worker_loop(
                 if let Some(request) = &mut state.file_request {
                     *request = 0;
                 }
-                let first_chunk = n.min(state.capacity - ring_write_offset);
-                state.buffer[ring_write_offset..ring_write_offset + first_chunk]
-                    .copy_from_slice(&temp_buf[..first_chunk]);
-                if n > first_chunk {
-                    let second_chunk = n - first_chunk;
-                    state.buffer[..second_chunk].copy_from_slice(&temp_buf[first_chunk..n]);
+                if !probing {
+                    let first_chunk = n.min(state.capacity - ring_write_offset);
+                    state.buffer[ring_write_offset..ring_write_offset + first_chunk]
+                        .copy_from_slice(&temp_buf[..first_chunk]);
+                    if n > first_chunk {
+                        let second_chunk = n - first_chunk;
+                        state.buffer[..second_chunk].copy_from_slice(&temp_buf[first_chunk..n]);
+                    }
                 }
                 state.head_pos += n as u64;
                 failure_start = None;
