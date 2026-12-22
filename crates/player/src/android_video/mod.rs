@@ -11,4 +11,5 @@ pub(crate) mod dovi;
 pub(crate) mod rate;
 pub(crate) mod release;
 pub(crate) mod stamps;
+pub(crate) mod switches;
 pub(crate) mod trace;

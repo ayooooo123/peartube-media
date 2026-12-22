@@ -13,6 +13,7 @@ use crate::android_video::dovi::{android_profile, profile_level_keys};
 use crate::android_video::rate::{FormatNumber, open_with_rate, rate_keys};
 use crate::android_video::release::{Release, release};
 use crate::android_video::stamps::InputStamps;
+use crate::android_video::switches::{dolby_vision_off, trace_on};
 use crate::android_video::trace::Trace;
 use crate::backend::{
     Clock, FrameDecision, FrameRateMode, PictureReady, PreparedFrameId, ProducerId, SinkError, VideoControl,
@@ -2946,7 +2947,7 @@ fn configure_and_start_codec(
     // `debug.peartube.dv=0` plays the HDR10 or HLG base layer of profile 8 on the
     // plain HEVC decoder, to tell faults of the Dolby Vision path from others.
     // Some chips apply an RPU in that decoder too, so no picture keeps its RPU.
-    let dv_off = super::audio::debug_switch(c"debug.peartube.dv") == Some(b'0');
+    let dv_off = dolby_vision_off(&super::audio::system_property(c"debug.peartube.dv"));
     if dv_off {
         video_log("debug.peartube.dv=0: Dolby Vision decoder off, RPU removed");
     }
@@ -3148,7 +3149,7 @@ fn extract_csd(mime: &str, extradata: &[u8]) -> (Vec<u8>, Vec<u8>, usize, bool) 
 
 /// The buffer trace of a codec that just opened, when the switch is on.
 fn open_trace() -> Option<Trace> {
-    (super::audio::debug_switch(c"debug.peartube.video") == Some(b'1')).then(Trace::default)
+    trace_on(&super::audio::system_property(c"debug.peartube.video")).then(Trace::default)
 }
 
 fn video_log(msg: &str) {
