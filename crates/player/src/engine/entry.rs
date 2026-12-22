@@ -94,14 +94,22 @@ pub(super) fn entry(params: &CodecParameters, data: &[u8]) -> Entry {
 /// - HEVC: see [`hevc_non_reference`].
 /// - AV1: see [`av1_non_reference`].
 ///
-/// False for anything else, and for anything that does not parse.
+/// False for anything else, for anything that does not parse, and for a
+/// packet that also carries parameter sets (H.264, HEVC) or a sequence
+/// header (AV1): the pictures after it need those. In doubt a picture is
+/// decoded: a wrong skip damages pictures, a missed one only costs time.
 ///
-/// One per stream: it keeps what the stream's packets tell, the HEVC top
-/// temporal sub-layer of an in-band SPS where the extradata has none
-/// (MPEG-TS). A seek decodes from a keyframe, which carries the SPS there.
+/// One per stream: it keeps what the stream's packets tell. A seek decodes
+/// from a keyframe, which carries both of these in a stream that repeats
+/// them (MPEG-TS has no extradata).
 #[derive(Default)]
 pub(super) struct NonReference {
+    /// HEVC: the highest top temporal sub-layer an SPS in a packet told.
     hevc_top: Option<u8>,
+    /// AV1: the sequence header in force, which is the last one a packet
+    /// carried, else the av1C record's. The outer None: not looked for
+    /// yet. The inner None: it did not parse, or there is none.
+    av1_sequence: Option<Option<SequenceHeader>>,
 }
 
 impl NonReference {
@@ -111,81 +119,111 @@ impl NonReference {
         match params.codec_id.as_str() {
             "h264" => {
                 let unit = h264_access_unit(params, data);
-                unit.picture && !unit.reference
+                unit.picture && !unit.reference && !unit.parameter_sets
             }
             "hevc" | "h265" => hevc_non_reference(params, data, &mut self.hevc_top),
-            "av1" => av1_non_reference(params, data),
+            "av1" => av1_non_reference(params, data, &mut self.av1_sequence),
             _ => false,
         }
     }
 }
 
-/// HEVC: every slice is a sub-layer non-reference picture (TRAIL_N, TSA_N,
-/// STSA_N, RADL_N, RASL_N, RSV_VCL_N10/12/14) in the stream's highest
-/// temporal sub-layer. Pictures of a higher sub-layer may predict from a
-/// sub-layer non-reference picture, so one below the top is decoded. The
-/// top sub-layer comes from the hvcC record's `numTemporalLayers` or from an
-/// SPS (`sps_max_sub_layers_minus1`) in the extradata or in this or an
-/// earlier packet (`in_band`); with neither, nothing is skipped. Such a
-/// picture is not `prevTid0Pic` either (H.265 8.3.1), so later picture
-/// order counts do not depend on it.
+/// HEVC: the packet has a slice, and every NAL unit in it is one of these,
+/// with a valid header and in layer 0 (`nuh_layer_id` 0):
+/// - a slice of a sub-layer non-reference picture (TRAIL_N, TSA_N, STSA_N,
+///   RADL_N, RASL_N) in the stream's highest temporal sub-layer, all of one
+///   `TemporalId`. Pictures of a higher sub-layer may predict from a
+///   sub-layer non-reference picture, so one below the top is decoded. Such
+///   a picture is not `prevTid0Pic` either (H.265 8.3.1), so later picture
+///   order counts do not depend on it.
+/// - an access unit delimiter, filler data, an SEI, or a Dolby Vision RPU
+///   (type 62). The player reads each RPU on its own, for the picture it
+///   comes with, so a skipped picture's RPU is not missed.
+///
+/// Anything else keeps the packet:
+/// - a VPS, SPS or PPS, which the pictures after it need;
+/// - a Dolby Vision enhancement layer, as NAL unit type 63 (the wrapper is
+///   not opened) or as NAL units of another layer. A second decoder reads
+///   it, and its pictures have references of their own;
+/// - an end of sequence or of bitstream, which changes how the next
+///   picture is decoded;
+/// - a reserved or unspecified type, a header with `forbidden_zero_bit`
+///   set or `nuh_temporal_id_plus1` 0, and a NAL unit shorter than its
+///   header.
+///
+/// The top sub-layer is the highest that any of these tells: the hvcC
+/// record's `numTemporalLayers`, an SPS (`sps_max_sub_layers_minus1`) in
+/// the extradata, and each SPS in this or an earlier packet (`in_band`).
+/// One too high only keeps pictures; one too low skips pictures that
+/// others predict from, so a later or damaged SPS never lowers it. With
+/// none, nothing is skipped.
 fn hevc_non_reference(params: &CodecParameters, data: &[u8], in_band: &mut Option<u8>) -> bool {
-    let mut top = in_band.or_else(|| hevc_top_sub_layer(&params.extradata));
+    let mut skip = true;
     let mut temporal_id = None;
     for nal in nals(data, hevc_framing(&params.extradata)) {
-        if nal.len() < 2 {
-            continue;
-        }
-        match (nal[0] >> 1) & 0x3F {
-            // An SPS ahead of the slices.
-            33 if nal.len() > 2 => {
-                *in_band = Some((nal[2] >> 1) & 7);
-                top = *in_band;
-            }
-            kind @ 0..=14 if kind % 2 == 0 => {
-                let Some(id) = (nal[1] & 7).checked_sub(1) else { return false };
-                if temporal_id.is_some_and(|t| t != id) {
-                    return false;
-                }
-                temporal_id = Some(id);
-            }
-            // Any other slice: a reference picture or an IRAP picture.
-            0..=31 => return false,
-            _ => {}
+        // Every SPS is read, whatever else the packet holds: one missed
+        // could leave the top sub-layer too low.
+        *in_band = (*in_band).max(hevc_sps_top(nal));
+        match hevc_nal_header(nal) {
+            // TRAIL_N, TSA_N, STSA_N, RADL_N, RASL_N
+            Some((0 | 2 | 4 | 6 | 8, 0, id)) if temporal_id.is_none_or(|t| t == id) => temporal_id = Some(id),
+            // AUD, filler data, prefix and suffix SEI, Dolby Vision RPU
+            Some((35 | 38 | 39 | 40 | 62, 0, _)) => {}
+            _ => skip = false,
         }
     }
-    temporal_id.is_some() && temporal_id == top
+    skip && temporal_id.is_some() && temporal_id == (*in_band).max(hevc_top_sub_layer(&params.extradata))
 }
 
-/// The highest `TemporalId` of an HEVC stream, from its extradata: an hvcC
-/// record's `numTemporalLayers` when it is known (not 0), else
-/// `sps_max_sub_layers_minus1` of an SPS in the record's arrays or in Annex
-/// B extradata.
+/// An HEVC NAL unit header (H.265 7.3.1.2): `nal_unit_type`, `nuh_layer_id`
+/// and `TemporalId`. None for a NAL unit shorter than its header, one with
+/// `forbidden_zero_bit` set, and one with `nuh_temporal_id_plus1` 0.
+fn hevc_nal_header(nal: &[u8]) -> Option<(u8, u8, u8)> {
+    let &[first, second, ..] = nal else { return None };
+    let temporal_id = (second & 7).checked_sub(1)?;
+    (first & 0x80 == 0).then_some(((first >> 1) & 0x3F, ((first & 1) << 5) | (second >> 3), temporal_id))
+}
+
+/// The length of the shortest NAL unit that can be an HEVC SPS: the header
+/// (2 bytes), the byte with `sps_max_sub_layers_minus1`, the general
+/// `profile_tier_level` (12 bytes) and a byte of what follows.
+const HEVC_SPS_MIN_LEN: usize = 16;
+
+/// `sps_max_sub_layers_minus1` of `nal` when it is an SPS of layer 0 with a
+/// valid header, long enough to be whole, and the value is not the
+/// reserved 7. Anything else teaches nothing.
+fn hevc_sps_top(nal: &[u8]) -> Option<u8> {
+    let top = (nal.get(2)? >> 1) & 7;
+    (nal.len() >= HEVC_SPS_MIN_LEN && top < 7 && hevc_nal_header(nal) == Some((33, 0, 0))).then_some(top)
+}
+
+/// The highest `TemporalId` of an HEVC stream, from its extradata: the
+/// highest of an hvcC record's `numTemporalLayers` (when it is known, not
+/// 0) and `sps_max_sub_layers_minus1` of each SPS in the record's arrays,
+/// or of each SPS in Annex B extradata. Arrays that end early keep what
+/// was read before the end.
 fn hevc_top_sub_layer(extradata: &[u8]) -> Option<u8> {
-    let sps_top = |nal: &[u8]| (nal.len() > 2 && (nal[0] >> 1) & 0x3F == 33).then(|| (nal[2] >> 1) & 7);
     match hevc_framing(extradata) {
-        Framing::AnnexB => nals(extradata, Framing::AnnexB).into_iter().find_map(sps_top),
+        Framing::AnnexB => nals(extradata, Framing::AnnexB).into_iter().filter_map(hevc_sps_top).max(),
         Framing::Length(_) => {
-            let layers = (extradata[21] >> 3) & 7;
-            if layers > 0 {
-                return Some(layers - 1);
-            }
+            let mut top = ((extradata[21] >> 3) & 7).checked_sub(1);
             // configurationVersion .. lengthSizeMinusOne, then numOfArrays
             // arrays of (type byte, u16 count, count u16-length NAL units).
-            let mut at = 23;
-            for _ in 0..*extradata.get(22)? {
-                let count = u16::from_be_bytes([*extradata.get(at + 1)?, *extradata.get(at + 2)?]);
-                at += 3;
-                for _ in 0..count {
-                    let len = usize::from(u16::from_be_bytes([*extradata.get(at)?, *extradata.get(at + 1)?]));
-                    let nal = extradata.get(at + 2..at + 2 + len)?;
-                    if let Some(top) = sps_top(nal) {
-                        return Some(top);
+            let mut arrays = || {
+                let mut at = 23;
+                for _ in 0..*extradata.get(22)? {
+                    let count = u16::from_be_bytes([*extradata.get(at + 1)?, *extradata.get(at + 2)?]);
+                    at += 3;
+                    for _ in 0..count {
+                        let len = usize::from(u16::from_be_bytes([*extradata.get(at)?, *extradata.get(at + 1)?]));
+                        top = top.max(hevc_sps_top(extradata.get(at + 2..at + 2 + len)?));
+                        at += 2 + len;
                     }
-                    at += 2 + len;
                 }
-            }
-            None
+                Some(())
+            };
+            arrays();
+            top
         }
     }
 }
@@ -197,35 +235,56 @@ fn hevc_top_sub_layer(extradata: &[u8]) -> Option<u8> {
 /// deltas, film grain, global motion) in the slots (H.264's and HEVC's
 /// rule, as FFmpeg's libdav1d skip filter applies it). VP9 is not
 /// skipped: a frame there can save probability contexts without refreshing a
-/// reference. The sequence header comes from the packet or the av1C record.
-fn av1_non_reference(params: &CodecParameters, data: &[u8]) -> bool {
-    let mut seq: Option<SequenceHeader> = None;
+/// reference.
+///
+/// The frame headers are read with the sequence header in force
+/// (`sequence`): the last one a packet carried, else the av1C record's.
+/// One that does not parse leaves none in force, the record's neither,
+/// until a packet carries a whole one. With none, nothing is skipped.
+///
+/// The packet is kept as well when:
+/// - it carries a sequence header, which the frames after it need;
+/// - the OBU walk does not read it to its end (`obu_forbidden_bit`, a size
+///   past the end, a missing extension byte): what the rest holds is
+///   unknown;
+/// - it has an OBU that is not a temporal delimiter, frame header, frame,
+///   redundant frame header, tile group, metadata or padding.
+fn av1_non_reference(params: &CodecParameters, data: &[u8], sequence: &mut Option<Option<SequenceHeader>>) -> bool {
+    let mut skip = true;
     let mut frames = false;
+    let mut read = 0;
     for unit in obu_units(data) {
+        read += unit.bytes.len();
         match unit.kind {
-            1 => seq = parse_sequence_header(unit.payload).ok(),
-            // OBU_FRAME_HEADER, OBU_FRAME
-            3 | 6 => {
-                if seq.is_none() {
-                    seq = av1_record(&params.extradata)
+            // OBU_SEQUENCE_HEADER
+            1 => {
+                *sequence = Some(parse_sequence_header(unit.payload).ok());
+                skip = false;
+            }
+            // OBU_FRAME_HEADER, OBU_FRAME, OBU_REDUNDANT_FRAME_HEADER
+            3 | 6 | 7 if skip => {
+                let seq = sequence.get_or_insert_with(|| {
+                    av1_record(&params.extradata)
                         .and_then(|record| obu_units(&record[4..]).find(|u| u.kind == 1))
-                        .and_then(|u| parse_sequence_header(u.payload).ok());
-                }
-                let Some(seq) = seq.as_ref() else { return false };
+                        .and_then(|u| parse_sequence_header(u.payload).ok())
+                });
                 // obu_extension_header: temporal_id f(3), spatial_id f(2)
                 let (temporal, spatial) = match unit.bytes {
                     [header, ext, ..] if header & 4 != 0 => (ext >> 5, (ext >> 3) & 3),
                     _ => (0, 0),
                 };
-                if av1_refresh_frame_flags(unit.payload, seq, temporal, spatial) != Some(0) {
-                    return false;
-                }
+                let refresh = seq.as_ref().and_then(|seq| av1_refresh_frame_flags(unit.payload, seq, temporal, spatial));
+                skip = refresh == Some(0);
                 frames = true;
             }
-            _ => {}
+            // OBU_TEMPORAL_DELIMITER, OBU_TILE_GROUP, OBU_METADATA,
+            // OBU_PADDING, and the frames of a packet that is kept anyway.
+            2..=7 | 15 => {}
+            // OBU_TILE_LIST and the reserved types.
+            _ => skip = false,
         }
     }
-    frames
+    skip && frames && read == data.len()
 }
 
 /// `refresh_frame_flags` of an AV1 `uncompressed_header()` (AV1 5.9.2) of
@@ -355,6 +414,8 @@ struct AccessUnit {
     picture: bool,
     /// A slice has `nal_ref_idc` above zero.
     reference: bool,
+    /// It has an SPS, a PPS, an SPS extension or a subset SPS.
+    parameter_sets: bool,
     /// It has an IDR slice.
     idr: bool,
     /// Its recovery-point SEI's `recovery_frame_cnt`; FFmpeg ignores one of
@@ -377,6 +438,7 @@ fn h264_access_unit(params: &CodecParameters, data: &[u8]) -> AccessUnit {
             6 if unit.recovery.is_none() => {
                 unit.recovery = sei_payload(&rbsp(&nal[1..]), 6).and_then(ue).filter(|&count| count < 1 << 16);
             }
+            7 | 8 | 13 | 15 => unit.parameter_sets = true,
             _ => {}
         }
     }
