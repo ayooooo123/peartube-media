@@ -841,7 +841,7 @@ fn av1_config(params: &CodecParameters, first_keyframe: &[u8]) -> Option<VideoCo
 
 /// The `av1C` record body in the extradata: Matroska `V_AV1` CodecPrivate is the body; some MP4
 /// paths hand over the whole `av1C` box.
-fn av1_record(extra: &[u8]) -> Option<&[u8]> {
+pub(crate) fn av1_record(extra: &[u8]) -> Option<&[u8]> {
     if extra.len() >= 4 && extra[0] == 0x81 {
         return Some(extra);
     }
@@ -856,16 +856,16 @@ fn av1_record(extra: &[u8]) -> Option<&[u8]> {
 }
 
 /// An OBU in a low-overhead AV1 bytestream.
-struct ObuUnit<'a> {
-    kind: u8,
-    payload: &'a [u8],
+pub(crate) struct ObuUnit<'a> {
+    pub(crate) kind: u8,
+    pub(crate) payload: &'a [u8],
     /// The whole unit, header and size field included.
-    bytes: &'a [u8],
+    pub(crate) bytes: &'a [u8],
 }
 
 /// Walks the OBUs of `data`. The last unit may omit its size field (allowed in a sample, though
 /// not in configOBUs).
-fn obu_units(data: &[u8]) -> impl Iterator<Item = ObuUnit<'_>> {
+pub(crate) fn obu_units(data: &[u8]) -> impl Iterator<Item = ObuUnit<'_>> {
     let mut pos = 0usize;
     std::iter::from_fn(move || {
         if pos >= data.len() {
