@@ -3912,8 +3912,10 @@ struct VideoSession {
     request: VideoRequest,
     first_picture_observed: Arc<AtomicBool>,
     first_picture_reported: bool,
-    /// Original seek/startup deadline for the current episode.
+    /// Startup or seek deadline. Only advancing software preroll can move it.
     deadline: Instant,
+    /// Highest timed picture decoded before this user seek's presentation floor.
+    preroll_pts: Option<i64>,
     /// When set, an outage/recovery episode is pending and retains this allowance.
     recovery_deadline: Option<Instant>,
     control: Arc<PipelineVideoControl>,
@@ -4013,6 +4015,7 @@ impl VideoSession {
             first_picture_observed: observation,
             first_picture_reported: false,
             deadline,
+            preroll_pts: None,
             recovery_deadline: None,
             control,
             sw_decoder: None,
@@ -4050,6 +4053,31 @@ impl VideoSession {
 
     fn effective_deadline(&self) -> Instant {
         self.recovery_deadline.unwrap_or(self.deadline)
+    }
+
+    fn readiness_expired(&self) -> bool {
+        self.control.active_now() >= self.effective_deadline()
+            && !self.control.cancelled(self.producer, self.seek_generation)
+    }
+
+    /// A long GOP can take many active seconds to decode. Bound the time
+    /// without forward progress, not the time spent decoding the whole GOP.
+    fn note_preroll_progress(&mut self, pts: i64, now: Instant) {
+        if self.first_picture_reported
+            || self.preroll_pts.is_some_and(|high| pts <= high)
+            || now >= self.effective_deadline()
+            || self.control.cancelled(self.producer, self.seek_generation)
+        {
+            return;
+        }
+        if self.preroll_pts.replace(pts).is_some() {
+            self.deadline = now + READY_TIMEOUT;
+            // Software fallback and format changes can mark the same pending
+            // user seek as a recovery episode. Keep its allowance in sync.
+            if self.recovery_deadline.is_some() {
+                self.recovery_deadline = Some(self.deadline);
+            }
+        }
     }
 
     /// Fresh outage/format after healthy playback: new five-active-second episode.
@@ -4136,6 +4164,7 @@ impl VideoSession {
     ) {
         self.seek_generation = new_seek;
         self.deadline = new_deadline;
+        self.preroll_pts = None;
         if is_recovery {
             self.recovery_deadline = Some(new_deadline);
         } else {
@@ -4788,7 +4817,13 @@ impl VideoSession {
                     self.pending_format_change = Some(Arc::new(self.decoded_params.clone()));
                 }
 
-                if before_seek_target(shared, frame_pts_secs, self.seek_generation, &mut self.shown_seek) {
+                if let Some(origin) =
+                    preroll_origin(shared, frame_pts_secs, self.seek_generation, &mut self.shown_seek)
+                {
+                    // Neither inferred timestamps nor internal recovery can buy more time.
+                    if origin == SeekOrigin::User && vf.pts.is_some() {
+                        self.note_preroll_progress(ticks, shared.active_now());
+                    }
                     return Ok(true);
                 }
                 if let Some(floor) = self.replay_present_from {
@@ -5402,9 +5437,7 @@ fn run_video_thread(
 
         session.observe_readiness(&shared);
 
-        if (session.mode.is_none() || !session.first_picture_reported)
-            && session.control.active_now() >= session.effective_deadline()
-        {
+        if (session.mode.is_none() || !session.first_picture_reported) && session.readiness_expired() {
             if session.rescue_silent_platform_decoder(&mut *sink, &shared, &stream) {
                 if shared.state.lock().video.is_none() || shared.failed.load(Ordering::SeqCst) {
                     return;
@@ -5650,7 +5683,7 @@ fn step_video_phase(
                 }
 
                 let waiting = !session.first_picture_reported;
-                if waiting && session.control.active_now() >= session.effective_deadline() {
+                if waiting && session.readiness_expired() {
                     if session.rescue_silent_platform_decoder(sink, shared, stream) {
                         if shared.state.lock().video.is_none() || shared.failed.load(Ordering::SeqCst) {
                             return PhaseStep::Return;
@@ -5712,7 +5745,7 @@ fn step_video_phase(
                         if let Some(pkt) = pkt_opt {
                             session.retained_packet = Some(QueuedPacket { packet: pkt, metadata });
                         }
-                        if waiting && session.control.active_now() >= session.effective_deadline() {
+                        if waiting && session.readiness_expired() {
                             set_error(
                                 shared,
                                 "platform video decoder stalled before its first presentable picture"
@@ -5912,9 +5945,7 @@ fn step_video_phase(
                     PhaseStep::Return
                 }
                 FinishPoll::Pending(finish) => {
-                    if !session.first_picture_reported
-                        && session.control.active_now() >= session.effective_deadline()
-                    {
+                    if !session.first_picture_reported && session.readiness_expired() {
                         if session.rescue_silent_platform_decoder(sink, shared, stream) {
                             if shared.state.lock().video.is_none()
                                 || shared.failed.load(Ordering::SeqCst)
@@ -5945,7 +5976,7 @@ fn step_video_phase(
             {
                 session.observe_readiness(shared);
                 if !session.first_picture_reported {
-                    if session.control.active_now() >= session.effective_deadline() {
+                    if session.readiness_expired() {
                         if session.rescue_silent_platform_decoder(sink, shared, stream) {
                             if shared.state.lock().video.is_none()
                                 || shared.failed.load(Ordering::SeqCst)
@@ -6031,23 +6062,23 @@ impl FrameClock {
     }
 }
 
-/// Whether a frame at `pts_secs` precedes where the video of the latest
-/// seek shows from (its target, or a later recovery) while this pipeline
-/// has shown nothing since it (`shown_seek` is the newest seek generation
-/// it has shown a frame for). Such frames are dropped; the first frame at
-/// or after that point closes the window.
-fn before_seek_target(shared: &SharedState, pts_secs: f64, seen_seek: u64, shown_seek: &mut u64) -> bool {
-    let Some(seek) = *shared.active_seek.lock() else {
-        return false;
-    };
-    if seek.generation > *shown_seek && pts_secs < seek.show_from {
-        return true;
+/// Drop pictures before this seek's presentation floor (target or later
+/// recovery point). The first picture at or after it closes the window.
+fn preroll_origin(
+    shared: &SharedState,
+    pts_secs: f64,
+    seen_seek: u64,
+    shown_seek: &mut u64,
+) -> Option<SeekOrigin> {
+    let seek = (*shared.active_seek.lock())?;
+    if seek.generation == seen_seek && seen_seek > *shown_seek && pts_secs < seek.show_from {
+        return Some(seek.origin);
     }
     *shown_seek = seen_seek;
-    false
+    None
 }
 
-/// Whether `packet` holds a picture `before_seek_target` would drop once
+/// Whether `packet` holds a picture `preroll_origin` would drop once
 /// decoded and that no other picture predicts from
 /// (`entry::non_reference`): such a picture is not decoded at all, so the
 /// pictures a seek decodes before its target cost less.
@@ -8529,6 +8560,78 @@ mod platform_sw_fallback_tests {
             assert_eq!(rust_opens(), 1);
             assert_eq!(frames.lock().len(), 1);
             assert_eq!(pushed_frames.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn software_seek_deadline_tracks_progress_then_expires_on_stall() {
+        let (stream, shared) = make_video_stream_and_shared(true);
+        shared.set_paused(true); // Freeze the active clock at the end of the simulated seek.
+        shared.seek_gen.store(1, Ordering::SeqCst);
+        let retired = Arc::new(AtomicBool::new(false));
+        let end = shared.active_now();
+        let start = end - Duration::from_secs(13);
+        let mut session = VideoSession::new(&stream, &shared, &retired, 1, 1, start + READY_TIMEOUT, false);
+        session.note_preroll_progress(100, start + Duration::from_secs(1));
+        assert_eq!(session.effective_deadline(), start + READY_TIMEOUT);
+        session.note_preroll_progress(200, start + Duration::from_secs(4));
+        session.note_preroll_progress(300, start + Duration::from_secs(8));
+        assert_eq!(session.effective_deadline(), end, "long GOP outlives the original budget");
+
+        for pts in [300, 100, 200] {
+            session.note_preroll_progress(pts, end - Duration::from_secs(1));
+        }
+        session.note_preroll_progress(400, end);
+        assert!(session.readiness_expired(), "reordered, duplicate or late pictures cannot revive a stall");
+
+        shared.seek_gen.store(2, Ordering::SeqCst);
+        assert!(!session.readiness_expired(), "a superseded timeout must not fail the new seek");
+        session.new_producer_for_seek(2, end + Duration::from_secs(1), false, &shared);
+        session.note_preroll_progress(0, end);
+        session.note_preroll_progress(1, end);
+        assert_eq!(session.effective_deadline(), end + READY_TIMEOUT, "backwards seek starts fresh");
+    }
+
+    #[test]
+    fn software_seek_only_credits_timed_user_preroll_before_the_target() {
+        let (stream, shared) = make_video_stream_and_shared(true);
+        shared.set_paused(true);
+        shared.seek_gen.store(1, Ordering::SeqCst);
+        let now = shared.active_now();
+        let deadline = now + Duration::from_secs(1);
+        for (origin, cancelled) in [
+            (SeekOrigin::User, false),
+            (SeekOrigin::User, true),
+            (SeekOrigin::InternalRecovery { deadline }, false),
+        ] {
+            *shared.active_seek.lock() = Some(Seek { generation: 1, target: 1.0, show_from: 1.0, origin });
+            let retired = Arc::new(AtomicBool::new(false));
+            let mut session = VideoSession::new(&stream, &shared, &retired, 1, 1, deadline, false);
+            session.sw_decoder = Some(open_dummy_sw_decoder(&stream.params).unwrap());
+            session.new_producer_for_software_fallback(&shared);
+            session.mode = Some(VideoMode::Frames);
+            session.frame_format = Some(stream.params.clone());
+            let decode = |session: &mut VideoSession, pts| {
+                let mut packet = make_keyframe_packet(0).packet;
+                packet.pts = pts;
+                session.frame_clock.note_duration(packet.duration);
+                session.sw_decoder.as_mut().unwrap().send_packet(&packet).unwrap();
+                assert!(session.drain_one_decoder_frame(&shared, &stream).unwrap());
+            };
+            decode(&mut session, Some(100));
+            decode(&mut session, None);
+            assert_eq!(session.effective_deadline(), deadline, "inferred time is not progress");
+            retired.store(cancelled, Ordering::SeqCst);
+            decode(&mut session, Some(500));
+            assert!(session.retained_frame.is_none());
+            let expected = if origin == SeekOrigin::User && !cancelled { now + READY_TIMEOUT } else { deadline };
+            assert_eq!(session.effective_deadline(), expected);
+            if !cancelled {
+                decode(&mut session, Some(1000));
+                assert_eq!(session.retained_frame.as_ref().unwrap().pts, Duration::from_secs(1));
+                assert_eq!(session.effective_deadline(), expected);
+                assert!(!session.first_picture_reported, "only the sink can signal readiness");
+            }
         }
     }
 
