@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use bytes::BytesMut;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
 pub const RING_CAPACITY: usize = 64 * 1024 * 1024; // 64 MiB
@@ -138,7 +139,10 @@ enum ReadPolicy {
 }
 
 struct RingState {
-    buffer: Vec<u8>,
+    buffer: BytesMut,
+    // While the file worker fills free space it owns just that slice.
+    // Already published bytes stay readable on either side of it.
+    after_write: BytesMut,
     capacity: usize,
     // None for streams. During header probes a file waits for the
     // consumer to request bytes rather than reading after every seek.
@@ -178,6 +182,15 @@ type StarveHook = Arc<dyn Fn(bool) + Send + Sync>;
 type StopHook = Arc<dyn Fn() + Send + Sync>;
 
 impl RingState {
+    fn published(&self, at: usize, len: usize) -> &[u8] {
+        if at < self.buffer.len() {
+            &self.buffer[at..at + len]
+        } else {
+            let start = at - (self.capacity - self.after_write.len());
+            &self.after_write[start..start + len]
+        }
+    }
+
     fn probing_file(&self) -> bool {
         self.file_request.is_some() && self.head_pos - self.tail_pos < CHUNK_SIZE as u64
     }
@@ -327,7 +340,8 @@ impl ReadAheadSource {
         };
         let shared = Arc::new(SharedRing {
             state: Mutex::new(RingState {
-                buffer: vec![0u8; capacity],
+                buffer: BytesMut::zeroed(capacity),
+                after_write: BytesMut::new(),
                 capacity,
                 file_request,
                 tail_pos: 0,
@@ -389,8 +403,10 @@ impl Drop for ReadAheadSource {
                 // The worker sits in a read or seek of the underlying source,
                 // which over a stalled network returns only when the peer
                 // sends or gives up: leave it (it exits as soon as the call
-                // returns, without touching the ring) and free the ring now.
-                state.buffer = Vec::new();
+                // returns). A file read holds the shared allocation until
+                // it returns; a stream read uses separate scratch space.
+                state.buffer = BytesMut::new();
+                state.after_write = BytesMut::new();
             }
             should_join
         };
@@ -422,10 +438,10 @@ impl Read for ReadAheadSource {
                     % state.capacity as u64) as usize;
 
                 let first_chunk = to_read.min(state.capacity - offset);
-                buf[..first_chunk].copy_from_slice(&state.buffer[offset..offset + first_chunk]);
+                buf[..first_chunk].copy_from_slice(state.published(offset, first_chunk));
                 if to_read > first_chunk {
                     let second_chunk = to_read - first_chunk;
-                    buf[first_chunk..to_read].copy_from_slice(&state.buffer[..second_chunk]);
+                    buf[first_chunk..to_read].copy_from_slice(state.published(0, second_chunk));
                 }
                 state.cur_pos += to_read as u64;
                 // Wake the read-ahead worker once the forward window drops by
@@ -621,11 +637,15 @@ fn worker_loop(
 ) {
     let mut failure_start: Option<std::time::Instant> = None;
     let mut backoff = Duration::from_millis(50);
-    let mut temp_buf = vec![0u8; CHUNK_SIZE];
+    let mut temp_buf = Vec::new();
     let mut refilling = true;
     let mut needs_realign = false;
 
     let mut state = shared.state.lock();
+    let file = state.file_request.is_some();
+    if !file {
+        temp_buf = vec![0; CHUNK_SIZE];
+    }
     loop {
         if state.stop {
             break;
@@ -784,7 +804,22 @@ fn worker_loop(
             continue;
         }
 
-        let read_result = source_io(&mut state, || reader.read(&mut temp_buf[..read_amount]));
+        let read_result = if file {
+            // The next read starts at zero if this one reaches the seam.
+            // Split at the physical boundaries, not the logical cursor: the
+            // caller can rewind through published data while I/O blocks.
+            let mut dst = state.buffer.split_off(ring_write_offset);
+            state.after_write = dst.split_off(read_amount.min(dst.len()));
+            let result = source_io(&mut state, || reader.read(&mut dst));
+            let after = std::mem::take(&mut state.after_write);
+            if !state.stop {
+                state.buffer.unsplit(dst);
+                state.buffer.unsplit(after);
+            }
+            result
+        } else {
+            source_io(&mut state, || reader.read(&mut temp_buf[..read_amount]))
+        };
         if state.stop {
             break;
         }
@@ -814,12 +849,14 @@ fn worker_loop(
                 if let Some(request) = &mut state.file_request {
                     *request = 0;
                 }
-                let first_chunk = n.min(state.capacity - ring_write_offset);
-                state.buffer[ring_write_offset..ring_write_offset + first_chunk]
-                    .copy_from_slice(&temp_buf[..first_chunk]);
-                if n > first_chunk {
-                    let second_chunk = n - first_chunk;
-                    state.buffer[..second_chunk].copy_from_slice(&temp_buf[first_chunk..n]);
+                if !file {
+                    let first_chunk = n.min(state.capacity - ring_write_offset);
+                    state.buffer[ring_write_offset..ring_write_offset + first_chunk]
+                        .copy_from_slice(&temp_buf[..first_chunk]);
+                    if n > first_chunk {
+                        let second_chunk = n - first_chunk;
+                        state.buffer[..second_chunk].copy_from_slice(&temp_buf[first_chunk..n]);
+                    }
                 }
                 state.head_pos += n as u64;
                 failure_start = None;
