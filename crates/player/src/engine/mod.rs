@@ -2199,12 +2199,9 @@ fn do_seek(run: &mut Run<'_>, pending: SeekTarget, generation: u64, eof: &mut bo
     // Convert to the seek stream's time base. The demuxer seeks the video
     // stream when present, else audio, else stream 0.
     let seek_stream = run.current_video.or(run.current_audio).unwrap_or(0);
-    let tb = run
-        .streams
-        .iter()
-        .find(|s| s.index == seek_stream)
-        .map(|s| s.time_base)
-        .unwrap_or_else(|| TimeBase::new(1, 1000));
+    let streams = run.streams;
+    let selected = streams.iter().find(|s| s.index == seek_stream);
+    let tb = selected.map(|s| s.time_base).unwrap_or_else(|| TimeBase::new(1, 1000));
     let ticks = tb.ticks_of(target.as_secs_f64());
 
     // `seek_target` keeps the newest request: the generation decides what
@@ -2245,7 +2242,7 @@ fn do_seek(run: &mut Run<'_>, pending: SeekTarget, generation: u64, eof: &mut bo
         } else if matches!(pending.origin, SeekOrigin::InternalRecovery { .. }) {
             // None show_from is valid (refresh / recovery-before-target). Validate
             // the already-selected replay landing; do not consume the next GOP.
-            if let Some(stream) = run.streams.iter().find(|s| s.index == seek_stream) {
+            if let Some(stream) = selected {
                 if entry::checked(&stream.params) {
                     if let Some(kind) = first_replay_entry(run, seek_stream, &stream.params) {
                         if matches!(kind, entry::Entry::Dependent) {
@@ -2262,7 +2259,9 @@ fn do_seek(run: &mut Run<'_>, pending: SeekTarget, generation: u64, eof: &mut bo
                 }
             }
         }
-        plan_seek_skips(run, seek_stream, generation);
+        if let Some(stream) = selected {
+            plan_seek_skips(shared, stream, generation, &mut run.replay, || read_packet(run.demuxer));
+        }
     }
 }
 
@@ -2274,10 +2273,13 @@ fn do_seek(run: &mut Run<'_>, pending: SeekTarget, generation: u64, eof: &mut bo
 /// `VIDEO_MAX_BYTES` of video; where it stops early, every picture a later
 /// packet may predict from is decoded. Reading the packets up to the
 /// target first delays no shown picture: the target needs them all read.
-fn plan_seek_skips(run: &mut Run<'_>, video: u32, generation: u64) {
-    let shared = run.shared;
-    let streams = run.streams;
-    let Some(stream) = streams.iter().find(|s| s.index == video) else { return };
+fn plan_seek_skips(
+    shared: &SharedState,
+    stream: &StreamInfo,
+    generation: u64,
+    replay: &mut VecDeque<Read>,
+    mut read_next: impl FnMut() -> Read,
+) {
     let Some(mut closure) = entry::Closure::new(&stream.params) else { return };
     let Some(show_from) = shared.active_seek.lock().filter(|s| s.generation == generation).map(|s| s.show_from) else {
         return;
@@ -2285,21 +2287,16 @@ fn plan_seek_skips(run: &mut Run<'_>, video: u32, generation: u64) {
     let mut window: Vec<Option<i64>> = Vec::new();
     let (mut at, mut bytes) = (0, 0usize);
     while !closure.settled() {
-        if at == run.replay.len() {
+        if at == replay.len() {
             if at >= ENTRY_READ_LIMIT || bytes > VIDEO_MAX_BYTES {
                 break;
             }
-            let read = read_packet(run.demuxer);
-            let more = matches!(read, Ok(Ok(_)));
-            run.replay.push_back(read);
-            if !more {
-                break;
-            }
+            replay.push_back(read_next());
         }
-        let Ok(Ok(q)) = &run.replay[at] else { break };
+        let Ok(Ok(q)) = &replay[at] else { break };
         at += 1;
         let random_access = q.packet.flags.keyframe || q.metadata.container_keyframe;
-        if q.packet.stream_index != video || (window.is_empty() && !random_access) {
+        if q.packet.stream_index != stream.index || (window.is_empty() && !random_access) {
             continue;
         }
         bytes += q.packet.data.len();
@@ -5087,6 +5084,14 @@ impl VideoSession {
             decoder.receive_decoded()
         }));
         match recv {
+            Ok(Ok(DecodedFrame::Owned(Frame::Preroll { pts, duration }))) => {
+                // Clock continuity only. A marker buys no readiness or
+                // timeout credit, and carries the producing input's duration.
+                self.frame_clock.note_duration(duration);
+                let ticks = self.frame_clock.time(Some(pts), self.packet_pts_seed.take());
+                self.scrub.skipped(stream.time_base.seconds_of(ticks));
+                Ok(true)
+            }
             Ok(Ok(DecodedFrame::Owned(Frame::StreamParams(params)))) => {
                 let mut changed = self.output_watch.observe(decoder.as_ref(), &mut self.decoded_params);
                 changed |= self.decoded_params.merge_output_params(&params);
@@ -5128,6 +5133,11 @@ impl VideoSession {
                 format_changed |= self.frame_format.is_none();
 
                 let seed = self.packet_pts_seed.take();
+                if decoder.provides_output_timing()
+                    && let SoftwareFrame::Picture(picture) = &vf
+                {
+                    self.frame_clock.note_duration(picture.duration_ticks());
+                }
                 let ticks = self.frame_clock.time(vf.pts(), seed);
                 let frame_pts_secs = stream.time_base.seconds_of(ticks).max(0.0);
                 let pts = Duration::from_secs_f64(frame_pts_secs);
@@ -5891,7 +5901,12 @@ fn step_video_phase(
             if let Some(end) = packet_end_secs(&packet) {
                 session.last_end = session.last_end.max(Duration::from_secs_f64(end.max(0.0)));
             }
-            session.frame_clock.note_duration(packet.duration);
+            // Only a decoder that reports timing in display order can
+            // replace packet timing. Other decoders still need the seed.
+            let ordered_clock = session.sw_decoder.as_ref().is_some_and(|d| d.provides_output_timing());
+            if !ordered_clock {
+                session.frame_clock.note_duration(packet.duration);
+            }
 
             let random_access = packet.flags.keyframe || metadata.container_keyframe;
             if session.need_keyframe && !random_access {
@@ -6130,21 +6145,33 @@ fn step_video_phase(
                         session.parallel_preroll = parallel_preview_preroll(stream, &packet, seek);
                     }
                 }
-                if skips_before_target(shared, stream, &packet, session.shown_seek, &mut session.non_reference) {
-                    if let Some(pts) = packet.pts {
-                        session.scrub.skipped(stream.time_base.seconds_of(pts));
+                let mut packet = packet;
+                let work = match packet.pts {
+                    Some(pts) if session.shown_seek < session.seek_generation => {
+                        preroll_work(shared, stream, session, &packet, pts)
                     }
+                    _ => PrerollWork::Decode,
+                };
+                if work == PrerollWork::Skip {
+                    session.scrub.skipped(stream.time_base.seconds_of(packet.pts.unwrap()));
                     if cache_after_send {
                         session.gop_cache.record(Cow::Owned(QueuedPacket { packet, metadata }), stream.time_base);
                     }
                     return PhaseStep::Continue(VideoPhase::Feeding(feeding));
                 }
                 // Carry packet PTS for untimed decoded pictures.
-                session.packet_pts_seed = packet.pts;
+                session.packet_pts_seed = if ordered_clock { None } else { packet.pts };
                 let send_res = if let Some(fel) = session.fel_composer.as_mut() {
                     let bl_pkt = fel.feed_stdl_packet(&packet);
                     let decoder = session.sw_decoder.as_mut().unwrap();
                     std::panic::catch_unwind(AssertUnwindSafe(|| decoder.send_packet(&bl_pkt)))
+                } else if work == PrerollWork::ReferencesOnly {
+                    let decoder = session.sw_decoder.as_mut().unwrap();
+                    let mut input = packet.into_shared();
+                    input.preroll = true;
+                    let result = std::panic::catch_unwind(AssertUnwindSafe(|| decoder.send_shared_packet(input.clone())));
+                    packet = input.into_packet();
+                    result
                 } else {
                     let decoder = session.sw_decoder.as_mut().unwrap();
                     std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -6416,22 +6443,49 @@ fn preroll_origin(
     None
 }
 
-/// Whether `packet` holds a picture `preroll_origin` would drop once
-/// decoded and that no picture shown predicts from (`SeekSkips`, else
-/// `entry::NonReference`): such a picture is not decoded at all, so the
-/// pictures a seek decodes before its target cost less.
-fn skips_before_target(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrerollWork {
+    Decode,
+    ReferencesOnly,
+    Skip,
+}
+
+fn preroll_work(
     shared: &SharedState,
     stream: &StreamInfo,
+    session: &mut VideoSession,
     packet: &Packet,
-    shown_seek: u64,
-    non_reference: &mut entry::NonReference,
-) -> bool {
-    let Some(pts) = packet.pts else { return false };
-    let Some(seek) = *shared.active_seek.lock() else { return false };
-    seek.generation > shown_seek
-        && stream.time_base.seconds_of(pts) < seek.show_from
-        && (shared.seek_skips.lock().skips(seek.generation, pts) || non_reference.check(&stream.params, &packet.data))
+    pts: i64,
+) -> PrerollWork {
+    let Some(seek) = *shared.active_seek.lock() else { return PrerollWork::Decode };
+    let time = stream.time_base.seconds_of(pts);
+    if seek.generation != session.seek_generation || time >= seek.show_from {
+        return PrerollWork::Decode;
+    }
+    // AV1 packets can have zero, one, or multiple presentations. Only
+    // the decoder can account for them before an untimed landing.
+    if stream.params.codec_id.as_str() != "av1"
+        && (shared.seek_skips.lock().skips(seek.generation, pts)
+            || session.non_reference.check(&stream.params, &packet.data))
+    {
+        return PrerollWork::Skip;
+    }
+    // An AV1 temporal unit can contain both a needed hidden reference
+    // and a disposable picture. Leave that distinction to the decoder.
+    // Preserve the landing's immediate scrub history, and keep decoding
+    // regular timed pictures: sending packets alone is not seek progress.
+    if stream.params.codec_id.as_str() == "av1"
+        && !packet.flags.discard
+        && seek.origin == SeekOrigin::User
+        && !session.need_keyframe
+        && time + 0.5 < seek.show_from
+        && session.preroll_pts.is_some_and(|last| {
+            pts > last && stream.time_base.seconds_of(pts.saturating_sub(last)) < 0.5
+        })
+    {
+        return PrerollWork::ReferencesOnly;
+    }
+    PrerollWork::Decode
 }
 
 /// Where the video of seek generation `generation` shows from: the latest
@@ -8323,7 +8377,7 @@ mod platform_sw_fallback_tests {
 
     struct DummySwVideoDecoder {
         id: CodecId,
-        pending: Option<VideoFrame>,
+        pending: Option<Frame>,
     }
 
     impl Decoder for DummySwVideoDecoder {
@@ -8332,22 +8386,28 @@ mod platform_sw_fallback_tests {
         }
 
         fn send_packet(&mut self, packet: &Packet) -> oxideav_core::Result<()> {
-            self.pending = Some(VideoFrame {
+            self.pending = Some(Frame::Video(VideoFrame {
                 pts: packet.pts,
                 planes: vec![
                     VideoPlane { stride: 2, data: vec![0; 4] },
                     VideoPlane { stride: 1, data: vec![0; 1] },
                     VideoPlane { stride: 1, data: vec![0; 1] },
                 ],
-            });
+            }));
             Ok(())
         }
 
+        fn send_shared_packet(&mut self, packet: oxideav_core::SharedPacket) -> oxideav_core::Result<()> {
+            if packet.preroll && let Some(pts) = packet.pts {
+                self.pending = Some(Frame::Preroll { pts, duration: packet.duration });
+                Ok(())
+            } else {
+                self.send_packet(&packet.into_packet())
+            }
+        }
+
         fn receive_frame(&mut self) -> oxideav_core::Result<Frame> {
-            self.pending
-                .take()
-                .map(Frame::Video)
-                .ok_or(oxideav_core::Error::NeedMore)
+            self.pending.take().ok_or(oxideav_core::Error::NeedMore)
         }
 
         fn output_video_dimensions(&self) -> Option<(u32, u32)> {
@@ -8805,6 +8865,235 @@ mod platform_sw_fallback_tests {
         session.note_preroll_progress(0, end);
         session.note_preroll_progress(1, end);
         assert_eq!(session.effective_deadline(), end + READY_TIMEOUT, "backwards seek starts fresh");
+    }
+
+    #[test]
+    fn seek_reads_ahead_only_for_a_packet_plan_the_decoder_can_use() {
+        let (mut stream, shared) = make_video_stream_and_shared(false);
+        shared.seek_gen.store(1, Ordering::SeqCst);
+        *shared.active_seek.lock() = Some(Seek {
+            generation: 1, origin: SeekOrigin::User, target: 3.0, show_from: 3.0,
+        });
+        for codec in ["hevc", "h265", "h264", "av1"] {
+            stream.params = CodecParameters::video(CodecId::new(codec));
+            let mut replay = VecDeque::new();
+            let mut reads = 0;
+            plan_seek_skips(&shared, &stream, 1, &mut replay, || {
+                reads += 1;
+                Ok(Err(oxideav_core::Error::Eof))
+            });
+            if matches!(codec, "hevc" | "h265") {
+                assert_eq!(reads, 1);
+                assert!(matches!(replay.pop_front(), Some(Ok(Err(oxideav_core::Error::Eof)))));
+            } else {
+                assert_eq!(reads, 0, "{codec}: blocked on an unused packet plan");
+            }
+            assert!(replay.is_empty());
+        }
+    }
+
+    #[test]
+    fn interrupted_seek_does_not_read_a_second_packet_or_publish_a_plan() {
+        for stop in [false, true] {
+            let (stream, shared) = make_video_stream_and_shared(false);
+            shared.seek_gen.store(1, Ordering::SeqCst);
+            *shared.active_seek.lock() = Some(Seek {
+                generation: 1, origin: SeekOrigin::User, target: 3.0, show_from: 3.0,
+            });
+            let mut replay = VecDeque::new();
+            let mut reads = 0;
+            plan_seek_skips(&shared, &stream, 1, &mut replay, || {
+                reads += 1;
+                if reads > 1 { return Ok(Err(oxideav_core::Error::Eof)); }
+                if stop {
+                    shared.stopped.store(true, Ordering::SeqCst);
+                } else {
+                    shared.seek_gen.store(2, Ordering::SeqCst);
+                }
+                Ok(Ok(QueuedPacket {
+                    packet: Packet::new(1, stream.time_base, Vec::new()),
+                    metadata: PacketMetadata::default(),
+                }))
+            });
+            assert_eq!(reads, 1, "stop={stop}");
+            assert_eq!(shared.seek_skips.lock().generation, 0);
+            assert!(matches!(replay.pop_front(), Some(Ok(Ok(q))) if q.packet.stream_index == 1));
+            assert!(replay.is_empty());
+        }
+    }
+
+    #[test]
+    fn av1_preroll_keeps_progress_and_the_scrub_landing() {
+        let (mut stream, shared) = make_video_stream_and_shared(false);
+        stream.params.codec_id = CodecId::new("av1");
+        shared.seek_gen.store(1, Ordering::SeqCst);
+        let retired = Arc::new(AtomicBool::new(false));
+        let deadline = shared.active_now() + READY_TIMEOUT;
+        let mut s = VideoSession::new(&stream, &shared, &retired, 1, 1, deadline, false);
+        let seek = Seek { generation: 1, origin: SeekOrigin::User, target: 3.0, show_from: 3.0 };
+        *shared.active_seek.lock() = Some(seek);
+        let work = |s: &mut VideoSession, pts| {
+            let mut p = make_keyframe_packet(pts).packet;
+            p.flags.keyframe = false;
+            // show_existing_frame from slot zero is not a disposable unit.
+            p.data = vec![0x1a, 0x01, 0x88];
+            preroll_work(&shared, &stream, s, &p, pts)
+        };
+        assert_eq!(work(&mut s, 2100), PrerollWork::Decode);
+        s.preroll_pts = Some(2000);
+        assert_eq!(work(&mut s, 2100), PrerollWork::ReferencesOnly);
+        assert_eq!(work(&mut s, 2000), PrerollWork::Decode);
+        for pts in [2500, 2999, 3000, 3001] {
+            assert_eq!(work(&mut s, pts), PrerollWork::Decode);
+        }
+        for last in [1000, i64::MIN] {
+            s.preroll_pts = Some(last);
+            assert_eq!(work(&mut s, 2100), PrerollWork::Decode);
+        }
+        *shared.active_seek.lock() = Some(Seek { generation: 2, ..seek });
+        s.preroll_pts = Some(2000);
+        assert_eq!(work(&mut s, 2100), PrerollWork::Decode);
+    }
+
+    #[test]
+    fn av1_decoder_without_output_timing_keeps_the_packet_duration() {
+        let (mut stream, shared) = make_video_stream_and_shared(false);
+        stream.params.codec_id = CodecId::new("av1");
+        let retired = Arc::new(AtomicBool::new(false));
+        let deadline = shared.active_now() + READY_TIMEOUT;
+        let mut s = VideoSession::new(&stream, &shared, &retired, 1, 1, deadline, false);
+        s.sw_decoder = Some(Box::new(DummySwVideoDecoder {
+            id: stream.params.codec_id.clone(), pending: None,
+        }));
+        s.mode = Some(VideoMode::Frames);
+        s.frame_format = Some(stream.params.clone());
+        for pts in [Some(2000), None] {
+            let mut p = make_keyframe_packet(0);
+            p.packet.pts = pts;
+            p.packet.dts = pts;
+            p.packet.duration = pts.map(|_| 100);
+            s.replay_queue.push_back(p);
+        }
+        let lane = Lane::new();
+        let wake = Condvar::new();
+        let mut sink = MockPlatformSink::new(FailurePoint::SilentTimeout, false);
+        let mut phase = VideoPhase::feeding();
+        let mut starved = false;
+        for expected in [2000, 2100] {
+            let step = step_video_phase(phase, &mut s, &mut sink, &lane, &wake, &stream,
+                &shared, false, &retired, &mut starved);
+            let PhaseStep::Continue(next) = step else { panic!("decoder stopped") };
+            phase = next;
+            assert_eq!(s.retained_frame.take().unwrap().pts, Duration::from_millis(expected));
+        }
+    }
+
+    #[test]
+    fn av1_untimed_seek_lands_on_the_same_pixels_after_worker_lookahead() {
+        let (mut stream, shared) = make_video_stream_and_shared(false);
+        stream.params = CodecParameters::video(CodecId::new("av1"));
+        stream.params.width = Some(16);
+        stream.params.height = Some(16);
+        stream.params.pixel_format = Some(PixelFormat::Yuv420P);
+        shared.set_paused(true);
+        shared.seek_gen.store(1, Ordering::SeqCst);
+        let mut encoder = oxideav_av1::registry::make_encoder(&stream.params).unwrap();
+        let mut input = Vec::new();
+        for i in 0..8 {
+            let plane = |stride, value| VideoPlane { stride, data: vec![value; stride * stride] };
+            encoder.send_frame(&Frame::Video(VideoFrame {
+                pts: None,
+                planes: vec![plane(16, 24 + 24 * i), plane(8, 128), plane(8, 128)],
+            })).unwrap();
+            let mut packet = encoder.receive_packet().unwrap();
+            packet.time_base = stream.time_base;
+            packet.pts = [2000, 2100].get(i as usize).copied();
+            packet.dts = packet.pts;
+            packet.duration = Some(if i < 2 { 100 } else { 300 });
+            input.push(packet);
+        }
+        // Decode the expected sixth picture independently. The fourth
+        // untimed frame is at 3.1s: 2.1 + 0.1 + 3 * 0.3.
+        let mut full = oxideav_av1::registry::make_decoder(&stream.params).unwrap();
+        full.send_packet(&input[5]).unwrap();
+        let Frame::Video(expected) = full.receive_frame().unwrap() else { panic!("missing key") };
+        let retired = Arc::new(AtomicBool::new(false));
+        let deadline = shared.active_now() + READY_TIMEOUT;
+        for threads in [1, 4] {
+            for origin in [SeekOrigin::InternalRecovery { deadline }, SeekOrigin::User] {
+                *shared.active_seek.lock() = Some(Seek { generation: 1, target: 3.0, show_from: 3.0, origin });
+                let mut s = VideoSession::new(&stream, &shared, &retired, 1, 1, deadline, false);
+                let mut decoder = oxideav_av1::registry::make_decoder(&stream.params).unwrap();
+                decoder.set_execution_context(&oxideav_core::ExecutionContext::with_threads(threads));
+                s.sw_decoder = Some(decoder);
+                s.mode = Some(VideoMode::Frames);
+                s.frame_format = Some(stream.params.clone());
+                s.replay_queue.extend(input.iter().cloned().map(|packet| QueuedPacket {
+                    packet, metadata: PacketMetadata::default(),
+                }));
+                s.lane_eof = true;
+                let lane = Lane::new();
+                let wake = Condvar::new();
+                let mut sink = MockPlatformSink::new(FailurePoint::SilentTimeout, false);
+                let mut phase = VideoPhase::feeding();
+                let mut starved = false;
+                for _ in 0..32 {
+                    let step = step_video_phase(phase, &mut s, &mut sink, &lane, &wake, &stream,
+                        &shared, false, &retired, &mut starved);
+                    let PhaseStep::Continue(next) = step else { panic!("aborted before landing") };
+                    phase = next;
+                    if s.retained_frame.is_some() { break; }
+                }
+                let landed = s.retained_frame.take().expect("no landing");
+                assert_eq!(landed.pts, Duration::from_millis(3100));
+                let RetainedFramePayload::Frame(frame) = landed.payload else { panic!("not a decoded frame") };
+                let actual = frame.into_owned();
+                assert_eq!(actual.planes.len(), expected.planes.len());
+                for (got, want) in actual.planes.iter().zip(&expected.planes) {
+                    assert_eq!(got.stride, want.stride);
+                    assert_eq!(got.data, want.data);
+                }
+                assert_eq!(s.preroll_pts, (origin == SeekOrigin::User).then_some(2000));
+                assert!(!s.first_picture_reported);
+            }
+        }
+    }
+
+    #[test]
+    fn omitted_picture_advances_the_untimed_landing_without_buying_readiness() {
+        let (stream, shared) = make_video_stream_and_shared(true);
+        shared.set_paused(true);
+        shared.seek_gen.store(1, Ordering::SeqCst);
+        *shared.active_seek.lock() = Some(Seek { generation: 1, target: 3.0, show_from: 3.0, origin: SeekOrigin::User });
+        let deadline = shared.active_now() + Duration::from_secs(1);
+        let retired = Arc::new(AtomicBool::new(false));
+        let mut s = VideoSession::new(&stream, &shared, &retired, 1, 1, deadline, false);
+        s.sw_decoder = Some(open_dummy_sw_decoder(&stream.params).unwrap());
+        s.new_producer_for_software_fallback(&shared);
+        s.mode = Some(VideoMode::Frames);
+        s.frame_format = Some(stream.params.clone());
+        s.frame_clock.note_duration(Some(100));
+        let send = |s: &mut VideoSession, pts, preroll| {
+            let mut input = make_keyframe_packet(0).packet.into_shared();
+            input.pts = pts;
+            input.duration = Some(100);
+            input.preroll = preroll;
+            s.packet_pts_seed = pts;
+            s.sw_decoder.as_mut().unwrap().send_shared_packet(input).unwrap();
+            assert!(s.drain_one_decoder_frame(&shared, &stream).unwrap());
+        };
+        send(&mut s, Some(2000), false);
+        send(&mut s, Some(2100), true);
+        for _ in 0..8 {
+            send(&mut s, None, false);
+            assert!(s.retained_frame.is_none());
+        }
+        assert_eq!(s.preroll_pts, Some(2000));
+        assert_eq!(s.effective_deadline(), deadline);
+        assert!(!s.first_picture_reported);
+        send(&mut s, None, false);
+        assert_eq!(s.retained_frame.as_ref().unwrap().pts, Duration::from_secs(3));
+        assert!(!s.first_picture_reported);
     }
 
     #[test]
