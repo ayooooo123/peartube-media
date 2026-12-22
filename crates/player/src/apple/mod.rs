@@ -5,6 +5,9 @@
 //! the synchronizer's timebase.
 
 pub mod audio;
+#[cfg(test)]
+#[path = "../../../../../pt-hdmi-red/crates/player/src/apple/audio.rs"]
+mod audio_pinned;
 pub mod clock;
 pub mod subtitles;
 pub mod util;
