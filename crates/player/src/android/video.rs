@@ -9,6 +9,7 @@ use super::vsync::{VsyncPacer, release_lead_ns};
 use crate::android_hdr::{SwColor, SwFrameShape, SwStandard, SwSurface, SwSurfaceState, HdrTransfer};
 use crate::android_paused_frame::{PaintedSurface, PausedHold};
 use crate::android_video::access_unit::InputPlan;
+use crate::android_video::rate::{FormatNumber, open_with_rate, rate_keys};
 use crate::android_video::stamps::InputStamps;
 use crate::backend::{
     Clock, FrameDecision, FrameRateMode, PictureReady, PreparedFrameId, ProducerId, SinkError, VideoControl,
@@ -2847,7 +2848,7 @@ fn configure_and_start_codec(
 
     let (csd0, csd1, nal_len_size, packets_annex_b) = extract_csd(base_mime, &params.extradata);
 
-    let build_media_format = |target_mime: &str, dovi_rec: Option<&[u8; 24]>| -> (MediaFormat, bool) {
+    let build_media_format = |target_mime: &str, dovi_rec: Option<&[u8; 24]>, rate: bool| -> (MediaFormat, bool) {
         let mut format = MediaFormat::new();
         format.set_str("mime", target_mime);
         if let Some(w) = params.width {
@@ -2871,7 +2872,27 @@ fn configure_and_start_codec(
             format.set_buffer("csd-2", rec);
         }
         let has_hdr_static = apply_android_hdr_and_color_keys(&mut format, params, parsed_cfg.as_ref());
+        if rate {
+            for (key, value) in rate_keys(nominal_fps) {
+                match value {
+                    FormatNumber::Int(value) => format.set_i32(key, value),
+                    FormatNumber::Float(value) => format.set_f32(key, value),
+                }
+            }
+        } else {
+            video_log("decoder refused the format with rate keys; trying without them");
+        }
         (format, has_hdr_static)
+    };
+    let start = |codec: MediaCodec, format: &MediaFormat| -> Result<MediaCodec, VideoError> {
+        codec
+            .configure(format, Some(window), MediaCodecDirection::Decoder)
+            .map_err(|e| VideoError::Sink(SinkError::Fallback(format!("configure: {e:?}"))))?;
+        check_current()?;
+        codec
+            .start()
+            .map_err(|e| VideoError::Sink(SinkError::Fallback(format!("start: {e:?}"))))?;
+        Ok(codec)
     };
 
     // Prefer a hardware Dolby Vision decoder whose advertised `CodecProfileLevel` matches the
@@ -2884,10 +2905,13 @@ fn configure_and_start_codec(
     if !force_software && base_mime == "video/hevc" {
         if let Some(dv) = &dovi_cfg {
             if let Some((dv_name, max_level)) = find_dolby_vision_decoder(dv.profile) {
-                if let Some(dv_codec) = MediaCodec::from_codec_name(&dv_name) {
+                let opened = open_with_rate(|rate| {
+                    let dv_codec = MediaCodec::from_codec_name(&dv_name).ok_or_else(|| {
+                        VideoError::Sink(SinkError::Fallback("create failed".into()))
+                    })?;
                     check_current()?;
                     let (mut dv_fmt, has_hdr_static_info) =
-                        build_media_format("video/dolby-vision", Some(&dv.record));
+                        build_media_format("video/dolby-vision", Some(&dv.record), rate);
                     if let Some(android_profile) = android_dolby_vision_profile(dv.profile) {
                         dv_fmt.set_i32("profile", android_profile);
                     }
@@ -2899,113 +2923,93 @@ fn configure_and_start_codec(
                         };
                         dv_fmt.set_i32("level", clamped);
                     }
-                    if dv_codec.configure(&dv_fmt, Some(window), MediaCodecDirection::Decoder).is_ok() {
-                        check_current()?;
-                        if dv_codec.start().is_ok() {
-                            video_log(&format!(
-                                "started DV decoder {dv_name} (profile={}, level={}, p7_to_81={convert_p7_to_81})",
-                                dv.profile, dv.level
-                            ));
-                            return Ok(CodecSession {
-                                codec: dv_codec,
-                                meta: CodecMeta {
-                                    mime: "video/dolby-vision".to_string(),
-                                    width: params.width.unwrap_or(0),
-                                    height: params.height.unwrap_or(0),
-                                    csd0,
-                                    csd1,
-                                    nal_length_size: nal_len_size,
-                                    packets_are_annex_b: packets_annex_b,
-                                    bound_surface_id: surface_id,
-                                    output_revision,
-                                    prefer_software: false,
-                                    has_seen_output: false,
-                                    csd_progress: CsdProgress::Done,
-                                    current_producer: request.producer,
-                                    codec_epoch,
-                                    convert_p7_to_81,
-                                    has_hdr_static_info,
-                                    nominal_fps,
-                                    stamps: InputStamps::default(),
-                                    needs_flush: false,
-                                },
-                            });
-                        } else {
-                            video_log(&format!(
-                                "DV decoder {dv_name} start failed; falling back to video/hevc"
-                            ));
-                        }
-                    } else {
+                    Ok((start(dv_codec, &dv_fmt)?, has_hdr_static_info))
+                });
+                match opened {
+                    Ok((dv_codec, has_hdr_static_info)) => {
                         video_log(&format!(
-                            "DV decoder {dv_name} configure failed; falling back to video/hevc"
+                            "started DV decoder {dv_name} (profile={}, level={}, p7_to_81={convert_p7_to_81})",
+                            dv.profile, dv.level
                         ));
+                        return Ok(CodecSession {
+                            codec: dv_codec,
+                            meta: CodecMeta {
+                                mime: "video/dolby-vision".to_string(),
+                                width: params.width.unwrap_or(0),
+                                height: params.height.unwrap_or(0),
+                                csd0,
+                                csd1,
+                                nal_length_size: nal_len_size,
+                                packets_are_annex_b: packets_annex_b,
+                                bound_surface_id: surface_id,
+                                output_revision,
+                                prefer_software: false,
+                                has_seen_output: false,
+                                csd_progress: CsdProgress::Done,
+                                current_producer: request.producer,
+                                codec_epoch,
+                                convert_p7_to_81,
+                                has_hdr_static_info,
+                                nominal_fps,
+                                stamps: InputStamps::default(),
+                                needs_flush: false,
+                            },
+                        });
                     }
+                    Err(VideoError::Sink(SinkError::Fallback(e))) => video_log(&format!(
+                        "DV decoder {dv_name}: {e}; falling back to video/hevc"
+                    )),
+                    Err(e) => return Err(e),
                 }
             }
         }
     }
 
-    let codec = if force_software {
-        let dav1d = (base_mime == "video/av01").then(|| MediaCodec::from_codec_name(DAV1D_DECODER)).flatten();
-        match dav1d.or_else(|| software_decoder_name(base_mime).and_then(MediaCodec::from_codec_name)) {
-            Some(c) => c,
-            None => return Err(VideoError::Unsupported),
-        }
-    } else {
-        match MediaCodec::from_decoder_type(base_mime) {
-            // With no AV1 hardware, Android picks its libgav1 component; its dav1d one is faster.
-            Some(c) if base_mime == "video/av01" && c.name().is_ok_and(|n| n == "c2.android.av1.decoder") => {
-                MediaCodec::from_codec_name(DAV1D_DECODER).unwrap_or(c)
+    let (codec, has_hdr_static_info) = open_with_rate(|rate| {
+        let codec = if force_software {
+            let dav1d = (base_mime == "video/av01").then(|| MediaCodec::from_codec_name(DAV1D_DECODER)).flatten();
+            match dav1d.or_else(|| software_decoder_name(base_mime).and_then(MediaCodec::from_codec_name)) {
+                Some(c) => c,
+                None => return Err(VideoError::Unsupported),
             }
-            Some(c) => c,
-            None => return Err(VideoError::Unsupported),
-        }
-    };
-    check_current()?;
-
-    let (format, has_hdr_static_info) = build_media_format(base_mime, None);
-    check_current()?;
-
-    match codec.configure(&format, Some(window), MediaCodecDirection::Decoder) {
-        Ok(()) => {}
-        Err(e) => {
-            return Err(VideoError::Sink(SinkError::Fallback(format!(
-                "configure: {e:?}"
-            ))));
-        }
-    }
-
-    check_current()?;
-
-    match codec.start() {
-        Ok(()) => Ok(CodecSession {
-            codec,
-            meta: CodecMeta {
-                mime: base_mime.to_string(),
-                width: params.width.unwrap_or(0),
-                height: params.height.unwrap_or(0),
-                csd0,
-                csd1,
-                nal_length_size: nal_len_size,
-                packets_are_annex_b: packets_annex_b,
-                bound_surface_id: surface_id,
-                output_revision,
-                prefer_software: force_software,
-                has_seen_output: false,
-                csd_progress: CsdProgress::Done,
-                current_producer: request.producer,
-                codec_epoch,
-                convert_p7_to_81,
-                has_hdr_static_info,
-                nominal_fps,
-                stamps: InputStamps::default(),
-                needs_flush: false,
-            },
-        }),
-        Err(e) => Err(VideoError::Sink(SinkError::Fallback(format!(
-            "start: {e:?}"
-        )))),
-    }
+        } else {
+            match MediaCodec::from_decoder_type(base_mime) {
+                // With no AV1 hardware, Android picks its libgav1 component; its dav1d one is faster.
+                Some(c) if base_mime == "video/av01" && c.name().is_ok_and(|n| n == "c2.android.av1.decoder") => {
+                    MediaCodec::from_codec_name(DAV1D_DECODER).unwrap_or(c)
+                }
+                Some(c) => c,
+                None => return Err(VideoError::Unsupported),
+            }
+        };
+        check_current()?;
+        let (format, has_hdr_static_info) = build_media_format(base_mime, None, rate);
+        Ok((start(codec, &format)?, has_hdr_static_info))
+    })?;
+    Ok(CodecSession {
+        codec,
+        meta: CodecMeta {
+            mime: base_mime.to_string(),
+            width: params.width.unwrap_or(0),
+            height: params.height.unwrap_or(0),
+            csd0,
+            csd1,
+            nal_length_size: nal_len_size,
+            packets_are_annex_b: packets_annex_b,
+            bound_surface_id: surface_id,
+            output_revision,
+            prefer_software: force_software,
+            has_seen_output: false,
+            csd_progress: CsdProgress::Done,
+            current_producer: request.producer,
+            codec_epoch,
+            convert_p7_to_81,
+            has_hdr_static_info,
+            nominal_fps,
+            stamps: InputStamps::default(),
+            needs_flush: false,
+        },
+    })
 }
 
 fn resolve_nominal_fps(params: &CodecParameters) -> Option<f32> {
