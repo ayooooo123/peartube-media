@@ -3654,6 +3654,12 @@ impl VideoControl for PipelineVideoControl {
             shared.condvar.notify_all();
         }
     }
+
+    fn frame_dropped(&self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.state.lock().dropped_frames += 1;
+        }
+    }
 }
 
 static NEXT_PRODUCER_ID: AtomicU64 = AtomicU64::new(1);
@@ -8370,6 +8376,23 @@ mod platform_sw_fallback_tests {
         assert_eq!(sink.decisions, [(token, FrameDecision::Discard)]);
         assert_eq!(shared.state.lock().dropped_frames, 2);
         assert!(session.retained_frame.is_none());
+    }
+
+    /// The app reads `State::dropped_frames`; the platform decoder reports to
+    /// it through the control of its request.
+    #[test]
+    fn late_platform_decoder_pictures_reach_the_drop_count() {
+        let (_, shared) = make_video_stream_and_shared(false);
+        let control = PipelineVideoControl::new(
+            &shared,
+            &Arc::new(AtomicBool::new(false)),
+            ProducerId(1),
+        );
+        shared.state.lock().dropped_frames = 1;
+        for _ in 0..3 {
+            control.frame_dropped();
+        }
+        assert_eq!(shared.state.lock().dropped_frames, 4);
     }
 
     fn make_keyframe_packet(pts_ms: i64) -> QueuedPacket {

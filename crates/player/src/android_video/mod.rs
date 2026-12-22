@@ -8,4 +8,5 @@
 
 pub(crate) mod access_unit;
 pub(crate) mod rate;
+pub(crate) mod release;
 pub(crate) mod stamps;

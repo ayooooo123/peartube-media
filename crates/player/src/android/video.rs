@@ -10,6 +10,7 @@ use crate::android_hdr::{SwColor, SwFrameShape, SwStandard, SwSurface, SwSurface
 use crate::android_paused_frame::{PaintedSurface, PausedHold};
 use crate::android_video::access_unit::InputPlan;
 use crate::android_video::rate::{FormatNumber, open_with_rate, rate_keys};
+use crate::android_video::release::{Release, release};
 use crate::android_video::stamps::InputStamps;
 use crate::backend::{
     Clock, FrameDecision, FrameRateMode, PictureReady, PreparedFrameId, ProducerId, SinkError, VideoControl,
@@ -1577,8 +1578,12 @@ fn run_codec_session(
                 }
                 let vsync = backend.display_vsync();
                 let lead_ns = release_lead_ns(vsync);
-                if target < now - 65_000_000 {
+                let decision = release(target, now, lead_ns);
+                if decision == Release::Late {
                     let held_buf = held_output.take().unwrap();
+                    if let Some(req) = &req_opt {
+                        req.control.frame_dropped();
+                    }
                     if let Err(e) = codec.release_output_buffer(held_buf.buffer, false) {
                         mailbox.set_async_error(
                             producer,
@@ -1593,7 +1598,7 @@ fn run_codec_session(
                             mailbox.confirm_eos(producer);
                         }
                     }
-                } else if target <= now + lead_ns {
+                } else if decision == Release::Show {
                     let held_buf = held_output.take().unwrap();
                     let present_ns = vsync_pacer.adjust(target, vsync);
                     match codec.release_output_buffer_at_time(held_buf.buffer, present_ns) {
