@@ -677,6 +677,14 @@ impl SharedState {
         self.state.lock().position = to;
         notify_changed(self);
     }
+
+    // Entry scans can cross many network reads. Once another seek owns
+    // the cursor, finish the in-flight read but do not start the next one.
+    fn scan_cancelled(&self, generation: u64) -> bool {
+        self.seek_gen.load(Ordering::SeqCst) != generation
+            || self.stopped.load(Ordering::SeqCst)
+            || self.failed.load(Ordering::SeqCst)
+    }
 }
 
 enum MediaInput {
@@ -970,13 +978,25 @@ fn notify_changed_now(shared: &SharedState) {
 }
 
 fn set_error(shared: &SharedState, err: String) {
+    fail_playback(shared, err, None);
+}
+
+fn fail_playback(shared: &SharedState, err: String, seek: Option<u64>) {
     {
-        let mut st = shared.state.lock();
-        if st.error.is_none() {
-            st.error = Some(err.clone());
-            st.playing = false;
+        // Serialize the decision with publication of a replacement target.
+        // Release both locks before stopping the clock or notifying callers.
+        let _target = seek.map(|_| shared.seek_target.lock());
+        if seek.is_some_and(|generation| {
+            shared.seek_gen.load(Ordering::SeqCst) != generation || shared.stopped.load(Ordering::SeqCst)
+        }) {
+            return;
         }
-        shared.failed.store(true, Ordering::SeqCst);
+        let mut st = shared.state.lock();
+        // A recoverable track warning must not hide the first fatal error.
+        if !shared.failed.swap(true, Ordering::SeqCst) {
+            st.error = Some(err.clone());
+        }
+        st.playing = false;
     }
     shared.finish();
     (shared.on_event)(Event::Error(err));
@@ -1372,24 +1392,7 @@ fn run_player_pipeline(
 
     // 8. From here the buffering hold follows the pipelines' data.
     shared.pipelines_started();
-    run_demux_loop(&mut run);
-
-    // Subtitles never hold the end of a playback with video or audio: a
-    // state still up when those have played (its end can be minutes or
-    // hours out) comes down with them. Alone, subtitles play to their last
-    // end; without realtime nothing waits on the clock and the pipeline
-    // ends once its lane has drained.
-    let paced = run.video_thread.is_some() || run.audio_thread.is_some();
-    for thread in [run.video_thread.take(), run.audio_thread.take()].into_iter().flatten() {
-        thread.join();
-    }
-    if let Some(subtitles) = run.sub_thread.take() {
-        if paced && realtime {
-            subtitles.retire(&shared, &sub_lane);
-        } else {
-            subtitles.join();
-        }
-    }
+    run_and_join(&mut run);
     // Everything has played: the idle audio output stops with the clock.
     if let Some(sink) = shared.audio_sink.lock().as_mut() {
         sink.pause();
@@ -1943,6 +1946,28 @@ fn read_packet(demuxer: &mut dyn Demuxer) -> Read {
 /// lead a stream, so a stream without one in its first packets has none.
 const SHAPE_PACKETS: u32 = 64;
 
+fn run_and_join(run: &mut Run<'_>) {
+    run_demux_loop(run);
+    // On failure the lanes may never get an end marker. Wake consumers
+    // waiting on either their input or the paused presentation clock.
+    let failed = run.shared.failed.load(Ordering::SeqCst);
+    let paced = run.options.realtime && (run.video_thread.is_some() || run.audio_thread.is_some());
+    for (thread, lane, retire) in [
+        (run.video_thread.take(), run.video_lane, failed),
+        (run.audio_thread.take(), run.audio_lane, failed),
+        // Subtitles do not hold up the end of real-time audio or video.
+        (run.sub_thread.take(), run.sub_lane, failed || paced),
+    ] {
+        if let Some(thread) = thread {
+            if retire {
+                thread.retire(run.shared, lane);
+            } else {
+                thread.join();
+            }
+        }
+    }
+}
+
 fn run_demux_loop(run: &mut Run<'_>) {
     let shared = run.shared;
     let mut active: Vec<u32> = [run.current_video, run.current_audio, run.current_subtitle]
@@ -1974,10 +1999,10 @@ fn run_demux_loop(run: &mut Run<'_>) {
     if shared.seek_target.lock().is_none() {
         if let Some(stream) = streams.iter().find(|s| Some(s.index) == run.current_video) {
             if entry::checked(&stream.params)
-                && matches!(read_to_random_access(run, stream.index, &stream.params),
+                && matches!(read_to_random_access(run, stream.index, &stream.params, 0),
                     Some((_, _, entry::Entry::Recovery { .. })))
             {
-                if let Some(pts) = read_to_recovery(run, stream.index, &stream.params) {
+                if let Some(pts) = read_to_recovery(run, stream.index, &stream.params, 0) {
                     *shared.active_seek.lock() = Some(Seek {
                         generation: 0,
                         target: 0.0,
@@ -1989,7 +2014,7 @@ fn run_demux_loop(run: &mut Run<'_>) {
         }
     }
 
-    while !shared.stopped.load(Ordering::SeqCst) {
+    while !shared.stopped.load(Ordering::SeqCst) && !shared.failed.load(Ordering::SeqCst) {
         // Selection switch: replace the changed pipelines.
         let gen_now = shared.select_gen.load(Ordering::SeqCst);
         if gen_now != run.select_gen {
@@ -2011,6 +2036,12 @@ fn run_demux_loop(run: &mut Run<'_>) {
             let applied = (*shared.active_seek.lock()).map(|sk| sk.generation) == Some(latest);
             if !applied {
                 do_seek(run, target, latest, &mut eof);
+                if shared.failed.load(Ordering::SeqCst) || shared.stopped.load(Ordering::SeqCst) {
+                    return;
+                }
+                if shared.seek_gen.load(Ordering::SeqCst) != latest {
+                    continue;
+                }
             }
         }
 
@@ -2225,17 +2256,27 @@ fn do_seek(run: &mut Run<'_>, pending: SeekTarget, generation: u64, eof: &mut bo
     *eof = false;
     shared.demux_seeked(generation);
 
-    let seek_ok = seek(run, seek_stream, ticks);
-    if shared.seek_gen.load(Ordering::SeqCst) != generation {
+    let result = seek(run, seek_stream, ticks);
+    if shared.scan_cancelled(generation) {
         return;
     }
+    // A transport failure can leave the old cursor intact (for example
+    // when a remote index is first read). Do not play from it under the
+    // new clock. Unsupported seeks still permit forward-only preroll.
+    if let Err(oxideav_core::Error::Io(e)) = &result
+        && e.kind() != std::io::ErrorKind::Unsupported
+    {
+        fail_playback(shared, format!("seek error: {e}"), Some(generation));
+        return;
+    }
+    let seek_ok = result.is_ok();
     if !seek_ok && matches!(pending.origin, SeekOrigin::InternalRecovery { .. }) {
         set_error(run.shared, "internal video recovery seek failed".into());
         return;
     }
     if seek_ok && Some(seek_stream) == run.current_video {
-        let entered = enter_video(run, seek_stream, target.as_secs_f64(), ticks);
-        if shared.seek_gen.load(Ordering::SeqCst) != generation {
+        let entered = enter_video(run, seek_stream, target.as_secs_f64(), ticks, generation);
+        if shared.scan_cancelled(generation) {
             return;
         }
         if let Some(recovered) = entered {
@@ -2285,6 +2326,9 @@ fn plan_seek_skips(run: &mut Run<'_>, video: u32, generation: u64) {
     let mut window: Vec<Option<i64>> = Vec::new();
     let (mut at, mut bytes) = (0, 0usize);
     while !closure.settled() {
+        if shared.scan_cancelled(generation) {
+            return;
+        }
         if at == run.replay.len() {
             if at >= ENTRY_READ_LIMIT || bytes > VIDEO_MAX_BYTES {
                 break;
@@ -2324,17 +2368,15 @@ fn plan_seek_skips(run: &mut Run<'_>, video: u32, generation: u64) {
     *shared.seek_skips.lock() = SeekSkips { generation, pts };
 }
 
-/// `Demuxer::seek_to`; false when it failed. A panic is the playback's
-/// error.
-fn seek(run: &mut Run<'_>, stream: u32, ticks: i64) -> bool {
-    match std::panic::catch_unwind(AssertUnwindSafe(|| run.demuxer.seek_to(stream, ticks))) {
-        Ok(Ok(_)) => true,
-        Ok(Err(_)) => false,
-        Err(_) => {
-            set_error(run.shared, "demuxer panicked during seek".into());
-            false
-        }
-    }
+/// Preserve source errors for requested seeks. A panic also ends playback
+/// when it occurs in a best-effort probe for an earlier keyframe.
+fn seek(run: &mut Run<'_>, stream: u32, ticks: i64) -> oxideav_core::Result<i64> {
+    std::panic::catch_unwind(AssertUnwindSafe(|| run.demuxer.seek_to(stream, ticks)))
+        .unwrap_or_else(|_| {
+            let message = "demuxer panicked during seek";
+            set_error(run.shared, message.into());
+            Err(oxideav_core::Error::invalid(message))
+        })
 }
 
 /// After the demuxer landed for a seek to `target` (seconds; `ticks` in the
@@ -2347,7 +2389,7 @@ fn seek(run: &mut Run<'_>, stream: u32, ticks: i64) -> bool {
 /// when that is past the target: the seek could not go back past a
 /// recovery point that recovers later, and its pictures before then are
 /// never shown, as FFmpeg's decoder outputs none of them.
-fn enter_video(run: &mut Run<'_>, video: u32, target: f64, ticks: i64) -> Option<i64> {
+fn enter_video(run: &mut Run<'_>, video: u32, target: f64, ticks: i64, generation: u64) -> Option<i64> {
     let streams = run.streams;
     let stream = streams.iter().find(|s| s.index == video)?;
     if !entry::checked(&stream.params) {
@@ -2359,19 +2401,22 @@ fn enter_video(run: &mut Run<'_>, video: u32, target: f64, ticks: i64) -> Option
     let mut first: Option<Option<i64>> = None;
     let mut previous: Option<i64> = None;
     loop {
-        let (key, pts, kind) = read_to_random_access(run, video, params)?;
+        let (key, pts, kind) = read_to_random_access(run, video, params, generation)?;
         let key = key?;
         let pts = pts?;
         let recovers = match kind {
             // A Refresh landing shown after the target (decode-order files indexed by dts) must walk back like a Dependent landing.
             entry::Entry::Refresh if pts > ticks => None,
             entry::Entry::Refresh => return None,
-            entry::Entry::Recovery { .. } => match read_to_recovery(run, video, params) {
+            entry::Entry::Recovery { .. } => match read_to_recovery(run, video, params, generation) {
                 Some(recovered) if recovered <= ticks => return None,
                 recovered => recovered,
             },
             entry::Entry::Dependent => None,
         };
+        if run.shared.scan_cancelled(generation) {
+            return None;
+        }
         let first_recovers = *first.get_or_insert(recovers);
         if tb.seconds_of(key) <= target - entry::LOOKBACK_SECS {
             return late(recovers);
@@ -2383,16 +2428,19 @@ fn enter_video(run: &mut Run<'_>, video: u32, target: f64, ticks: i64) -> Option
             // first.
             Some(e) if key > e => {
                 run.replay.clear();
-                seek(run, video, ticks);
+                let _ = seek(run, video, ticks);
                 return late(first_recovers);
             }
             _ => {}
         }
         previous = Some(key);
         run.replay.clear();
-        if !seek(run, video, key - 1) {
+        if seek(run, video, key - 1).is_err() {
+            if run.shared.scan_cancelled(generation) {
+                return None;
+            }
             run.replay.clear();
-            seek(run, video, ticks);
+            let _ = seek(run, video, ticks);
             return late(first_recovers);
         }
     }
@@ -2408,9 +2456,12 @@ const ENTRY_READ_LIMIT: usize = 4096;
 /// walk-back seek key; its pts, the presentation time it is shown at; and
 /// what decoding from it gives. `None` when the reads ended or reached
 /// `ENTRY_READ_LIMIT` packets or `VIDEO_MAX_BYTES` first.
-fn read_to_random_access(run: &mut Run<'_>, video: u32, params: &CodecParameters) -> Option<(Option<i64>, Option<i64>, entry::Entry)> {
+fn read_to_random_access(run: &mut Run<'_>, video: u32, params: &CodecParameters, generation: u64) -> Option<(Option<i64>, Option<i64>, entry::Entry)> {
     let mut bytes = 0usize;
     for _ in 0..ENTRY_READ_LIMIT {
+        if run.shared.scan_cancelled(generation) {
+            return None;
+        }
         let read = read_packet(run.demuxer);
         let found = match &read {
             Ok(Ok(q)) if q.packet.stream_index == video && (q.packet.flags.keyframe || q.metadata.container_keyframe) => {
@@ -2454,7 +2505,7 @@ fn first_replay_entry(run: &Run<'_>, video: u32, params: &CodecParameters) -> Op
 /// the picture where it recovers (`entry::Recovery`): that picture's pts.
 /// `None` when the reads ended or reached `ENTRY_READ_LIMIT` packets or
 /// `VIDEO_MAX_BYTES` first.
-fn read_to_recovery(run: &mut Run<'_>, video: u32, params: &CodecParameters) -> Option<i64> {
+fn read_to_recovery(run: &mut Run<'_>, video: u32, params: &CodecParameters, generation: u64) -> Option<i64> {
     let mut recovery = entry::Recovery::new();
     match run.replay.back() {
         Some(Ok(Ok(q))) if recovery.recovered(params, &q.packet.data) => return q.packet.pts,
@@ -2463,6 +2514,9 @@ fn read_to_recovery(run: &mut Run<'_>, video: u32, params: &CodecParameters) -> 
     }
     let mut bytes = 0usize;
     for _ in 0..ENTRY_READ_LIMIT {
+        if run.shared.scan_cancelled(generation) {
+            return None;
+        }
         let read = read_packet(run.demuxer);
         let found = match &read {
             Ok(Ok(q)) => {
@@ -2483,6 +2537,29 @@ fn read_to_recovery(run: &mut Run<'_>, video: u32, params: &CodecParameters) -> 
         }
     }
     None
+}
+
+/// A track change can spend a network round trip finding the audio
+/// restart. Only refresh the position that the demuxer actually applied.
+/// A pending or intervening seek will restart the new audio lane itself.
+fn refresh_audio(
+    shared: &SharedState,
+    restart: impl FnOnce(Duration) -> Option<PacketFence>,
+) -> Option<(PacketFence, Duration)> {
+    let generation = shared.active_seek.lock().map_or(0, |seek| seek.generation);
+    if shared.seek_gen.load(Ordering::SeqCst) != generation {
+        return None;
+    }
+    let target = shared.master.now().unwrap_or_default();
+    let Some(fence) = restart(target) else {
+        shared.request_audio_recovery_seek(target, generation);
+        return None;
+    };
+    if shared.seek_gen.load(Ordering::SeqCst) != generation {
+        return None;
+    }
+    shared.pipe_pending(Pipe::Audio, generation);
+    Some((fence, target))
 }
 
 /// Switch the selected pipeline while keeping already-delivered picture and
@@ -2562,23 +2639,18 @@ fn apply_selection_switch(run: &mut Run<'_>, active: &mut Vec<u32>) {
         let stream = find_stream(run.streams, run.current_audio)
             .filter(|s| s.params.media_type == MediaType::Audio);
         if let Some(stream) = stream {
-            let target = shared.master.now().unwrap_or_default();
-            let refresh = if !sub_changed && run.replay.is_empty() {
-                run.current_video.zip(run.last_non_audio)
-                    .filter(|(_, fence)| Some(fence.0) == run.current_video
-                        || run.subtitle_read_ahead.iter().any(|(index, _)| *index == fence.0))
-                    .filter(|(video, _)| seek(run, *video, run.video_tb.ticks_of(target.as_secs_f64())))
-                    .map(|(_, fence)| fence)
-            } else {
-                None
-            };
-            if let Some(fence) = refresh {
-                run.refresh_until = Some(fence);
-                shared.pipe_pending(Pipe::Audio, shared.seek_gen.load(Ordering::SeqCst));
-            } else {
-                shared.request_seek(target);
-            }
-            run.audio_thread = Some(spawn_audio(shared, stream, run.audio_lane, run.demux_cv, realtime, refresh.map(|_| target)));
+            let refresh = refresh_audio(shared, |target| {
+                if sub_changed || !run.replay.is_empty() {
+                    return None;
+                }
+                let video = run.current_video?;
+                let fence = run.last_non_audio.filter(|f| f.0 == video
+                    || run.subtitle_read_ahead.iter().any(|(index, _)| *index == f.0))?;
+                seek(run, video, run.video_tb.ticks_of(target.as_secs_f64())).ok()?;
+                Some(fence)
+            });
+            run.refresh_until = refresh.map(|(fence, _)| fence);
+            run.audio_thread = Some(spawn_audio(shared, stream, run.audio_lane, run.demux_cv, realtime, refresh.map(|(_, target)| target)));
         }
     }
     // Subtitles beside video or audio, running or new, end with them.
@@ -8776,6 +8848,119 @@ mod platform_sw_fallback_tests {
             assert_eq!(frames.lock().len(), 1);
             assert_eq!(pushed_frames.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[test]
+    fn software_seek_supersedes_an_audio_refresh_even_if_the_index_read_fails() {
+        let shared = smoothness_tests::test_shared();
+        let replacement = Duration::from_secs(40);
+        assert!(refresh_audio(&shared, |_| {
+            shared.request_seek(replacement);
+            None
+        }).is_none());
+        assert_eq!(shared.seek_gen.load(Ordering::SeqCst), 1);
+        assert_eq!(shared.seek_target.lock().unwrap().target, replacement);
+        assert!(refresh_audio(&shared, |_| panic!("pending user seek owns the cursor")).is_none());
+        let shared = smoothness_tests::test_shared();
+        assert!(refresh_audio(&shared, |_| None).is_none());
+        assert_eq!(shared.seek_gen.load(Ordering::SeqCst), 1);
+        assert_eq!(shared.seek_target.lock().unwrap().target, Duration::ZERO);
+    }
+
+    #[test]
+    fn replacement_seek_stops_the_old_entry_scan_after_the_inflight_read() {
+        // H.264 searches for random access. AV1 starts in the dependency
+        // planner. Both must leave the cursor to the replacement seek.
+        struct Source {
+            shared: Arc<SharedState>,
+            stream: StreamInfo,
+            replace: bool,
+            recovery: bool,
+            base: i64,
+            reads: usize,
+        }
+        impl Demuxer for Source {
+            fn format_name(&self) -> &str { "matroska" }
+            fn streams(&self) -> &[StreamInfo] { std::slice::from_ref(&self.stream) }
+            fn seek_to(&mut self, _: u32, pts: i64) -> oxideav_core::Result<i64> {
+                self.base = pts;
+                self.reads = 0;
+                Ok(pts)
+            }
+            fn next_packet(&mut self) -> oxideav_core::Result<Packet> {
+                if self.reads == 4 {
+                    return Err(oxideav_core::Error::Eof);
+                }
+                self.reads += 1;
+                if self.reads == (if self.recovery { 2 } else { 1 }) && std::mem::take(&mut self.replace) {
+                    self.shared.request_seek(Duration::from_secs(4));
+                }
+                let mut packet = make_keyframe_packet(self.base).packet;
+                packet.flags.keyframe = self.reads == (if self.recovery { 1 } else { 4 });
+                packet.data = if self.recovery && self.reads == 1 {
+                    // recovery_frame_cnt = 2, followed by a reference slice.
+                    vec![0, 0, 1, 6, 6, 1, 0x71, 0x80, 0, 0, 1, 0x41, 0x9a, 0]
+                } else if self.recovery {
+                    vec![0, 0, 1, 0x41, 0x9a, 0]
+                } else if self.stream.params.codec_id.as_str() == "av1" {
+                    vec![0x1a, 1, 0x88]
+                } else {
+                    vec![0, 0, 1, 0x65, 0x88, 0x80]
+                };
+                Ok(packet)
+            }
+        }
+
+        for (codec, recovery) in [("h264", false), ("h264", true), ("av1", false)] {
+            for replace in [false, true] {
+                let (mut stream, shared) = make_video_stream_and_shared(false);
+                stream.params.codec_id = CodecId::new(codec);
+                let tb = stream.time_base;
+                let mut source = Source {
+                    shared: shared.clone(), stream: stream.clone(), replace, recovery, base: 0, reads: 0,
+                };
+                shared.request_seek(Duration::from_secs(1));
+                let mut run = Run {
+                    shared: &shared, demuxer: &mut source, streams: &[stream],
+                    options: &PlayerOptions::default(), select_gen: shared.select_gen.load(Ordering::SeqCst),
+                    video_lane: &Lane::new(), audio_lane: &Lane::new(), sub_lane: &Lane::new(),
+                    demux_cv: &Arc::default(), video_tb: tb, audio_tb: tb, sub_tb: tb,
+                    current_video: Some(0), current_audio: None, current_subtitle: None,
+                    video_thread: None, audio_thread: None, sub_thread: None,
+                    replay: VecDeque::new(), subtitle_read_ahead: Vec::new(),
+                    last_non_audio: None, refresh_until: None,
+                };
+                let first = shared.seek_target.lock().unwrap();
+                do_seek(&mut run, first, 1, &mut false);
+                if replace {
+                    assert_eq!(run.replay.len(), if recovery { 2 } else { 1 }, "{codec}: continued a superseded scan");
+                    let latest = shared.seek_target.lock().unwrap();
+                    assert_eq!(latest.target, Duration::from_secs(4));
+                    do_seek(&mut run, latest, 2, &mut false);
+                }
+                let pts = if replace { 4000 } else { 1000 };
+                assert_eq!(run.replay.len(), if recovery { 3 } else { 4 }, "{codec}: incomplete current scan");
+                assert!(run.replay.iter().all(|r| matches!(r, Ok(Ok(q)) if q.packet.pts == Some(pts))));
+                let key = if recovery { run.replay.front() } else { run.replay.back() };
+                assert!(matches!(key, Some(Ok(Ok(q))) if q.packet.flags.keyframe));
+            }
+        }
+    }
+
+    #[test]
+    fn software_seek_ignores_a_transport_failure_after_replacement() {
+        let shared = smoothness_tests::test_shared();
+        shared.request_seek(Duration::from_secs(1));
+        let first = shared.seek_gen.load(Ordering::SeqCst);
+        shared.request_seek(Duration::from_secs(2));
+        fail_playback(&shared, "old range unavailable".into(), Some(first));
+        assert!(!shared.finished());
+        assert!(shared.state.lock().error.is_none());
+        assert_eq!(shared.seek_target.lock().unwrap().target, Duration::from_secs(2));
+        let latest = shared.seek_gen.load(Ordering::SeqCst);
+        fail_playback(&shared, "new range unavailable".into(), Some(latest));
+        assert!(shared.finished());
+        assert_eq!(shared.state.lock().error.as_deref(), Some("new range unavailable"));
     }
 
     #[test]
