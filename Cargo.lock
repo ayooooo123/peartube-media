@@ -1716,6 +1716,7 @@ version = "0.4.1"
 dependencies = [
  "audio-trim",
  "block2",
+ "bytes",
  "codecs",
  "dispatch2",
  "jni",

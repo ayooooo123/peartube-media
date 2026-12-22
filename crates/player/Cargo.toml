@@ -19,6 +19,7 @@ https = ["oxideav-http/tls"]
 
 [dependencies]
 audio-trim = { path = "../audio-trim" }
+bytes = "1"
 oxideav-core.workspace = true
 oxideav-http.workspace = true
 md5 = "0.7"
