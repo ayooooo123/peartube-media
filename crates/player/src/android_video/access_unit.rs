@@ -17,8 +17,19 @@ pub(crate) struct InputPlan {
     /// disturbs some of them (androidx/media#1895, #3085), so it is removed.
     /// Every other decoder reads HDR10+ from the bitstream, and only there.
     pub strip_hdr10_plus: bool,
-    /// The decoder applies Dolby Vision metadata, so no picture may lack it.
-    pub repeat_rpu: bool,
+    pub rpu: RpuRule,
+}
+
+/// What happens to Dolby Vision metadata (RPU). A stream shows it on every
+/// picture or on none: some chips apply it in their plain HEVC decoder too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RpuRule {
+    /// Not HEVC.
+    Ignore,
+    /// Every picture has one. A picture without gets the last one again.
+    EveryPicture,
+    /// No picture has one, nor an enhancement layer: the base layer plays alone.
+    Remove,
 }
 
 /// The Dolby Vision metadata (RPU NAL unit) of the last picture.
@@ -45,6 +56,20 @@ impl LastRpu {
     }
 }
 
+/// The packet without RPU and enhancement layer. `None`: it has neither.
+fn base_layer(packet: &[u8], framing: Framing) -> Option<Vec<u8>> {
+    let is_base = |nal: &&[u8]| !matches!((nal[0] >> 1) & 0x3F, 62 | 63);
+    let nals = extract_nals(packet, framing);
+    if nals.iter().all(is_base) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(packet.len());
+    for nal in nals.into_iter().filter(is_base) {
+        push_nal(&mut out, nal, framing);
+    }
+    Some(out)
+}
+
 impl InputPlan {
     /// The bytes to queue for `packet`, in one buffer, as the packet is one picture.
     pub(crate) fn prepare<'a>(&self, packet: &'a [u8], rpu: &mut LastRpu) -> Cow<'a, [u8]> {
@@ -60,8 +85,14 @@ impl InputPlan {
             data = Cow::Owned(stripped);
         }
         rpu.repeated = false;
-        if self.repeat_rpu {
-            rpu.fill(&mut data, self.framing);
+        match self.rpu {
+            RpuRule::Ignore => {}
+            RpuRule::EveryPicture => rpu.fill(&mut data, self.framing),
+            RpuRule::Remove => {
+                if let Some(base) = base_layer(&data, self.framing) {
+                    data = Cow::Owned(base);
+                }
+            }
         }
         match self.framing {
             Framing::LengthPrefixed(size) => {
@@ -85,7 +116,12 @@ mod tests {
 
     /// The plan for a Dolby Vision decoder.
     fn dolby_vision(framing: Framing) -> InputPlan {
-        InputPlan { framing, convert_p7_to_81: false, strip_hdr10_plus: true, repeat_rpu: true }
+        InputPlan {
+            framing,
+            convert_p7_to_81: false,
+            strip_hdr10_plus: true,
+            rpu: RpuRule::EveryPicture,
+        }
     }
 
     fn length_prefixed(nals: &[Vec<u8>]) -> Vec<u8> {
@@ -147,9 +183,37 @@ mod tests {
             assert_eq!(&*plan.prepare(&pack(&first), &mut last), annex_b(&first));
             assert!(!last.repeated);
 
-            let hevc = InputPlan { repeat_rpu: false, ..plan };
-            assert_eq!(&*hevc.prepare(&pack(&bare), &mut last), annex_b(&bare));
+            let other = InputPlan { rpu: RpuRule::Ignore, ..plan };
+            assert_eq!(&*other.prepare(&pack(&bare), &mut last), annex_b(&bare));
             assert!(!last.repeated);
+        }
+    }
+
+    /// With Dolby Vision off, no picture may carry a trace of it, whether the
+    /// container says profile 8 or 7.
+    #[test]
+    fn the_base_layer_alone_has_no_rpu_and_no_enhancement_layer() {
+        let base = [nal(39, 0, &[5, 1, 1, 0x80]), nal(1, 0, &[1; 9])];
+        let mut full = base.to_vec();
+        full.push(nal(63, 0, &[2; 9]));
+        full.push(nal(62, 0, &[0x19, 3, 0x80]));
+        for convert_p7_to_81 in [false, true] {
+            for (framing, pack) in [
+                (Framing::LengthPrefixed(4), length_prefixed as fn(&[Vec<u8>]) -> Vec<u8>),
+                (Framing::AnnexB, annex_b),
+            ] {
+                let plan = InputPlan {
+                    framing,
+                    convert_p7_to_81,
+                    strip_hdr10_plus: false,
+                    rpu: RpuRule::Remove,
+                };
+                let mut last = LastRpu::default();
+                for packet in [&full[..], &base[..]] {
+                    assert_eq!(&*plan.prepare(&pack(packet), &mut last), annex_b(&base));
+                    assert!(!last.repeated);
+                }
+            }
         }
     }
 
@@ -228,7 +292,7 @@ mod tests {
             framing: Framing::LengthPrefixed(4),
             convert_p7_to_81: false,
             strip_hdr10_plus: false,
-            repeat_rpu: false,
+            rpu: RpuRule::EveryPicture,
         };
         assert_eq!(
             &*plan.prepare(&length_prefixed(&with), &mut LastRpu::default()),

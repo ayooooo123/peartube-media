@@ -8,7 +8,7 @@ use super::surface::{SurfaceBinding, SurfaceBindingLease, SurfaceId};
 use super::vsync::{VsyncPacer, release_lead_ns};
 use crate::android_hdr::{SwColor, SwFrameShape, SwStandard, SwSurface, SwSurfaceState, HdrTransfer};
 use crate::android_paused_frame::{PaintedSurface, PausedHold};
-use crate::android_video::access_unit::{InputPlan, LastRpu};
+use crate::android_video::access_unit::{InputPlan, LastRpu, RpuRule};
 use crate::android_video::dovi::{android_profile, profile_level_keys};
 use crate::android_video::rate::{FormatNumber, open_with_rate, rate_keys};
 use crate::android_video::release::{Release, release};
@@ -1064,6 +1064,8 @@ struct CodecMeta {
     nominal_fps: Option<f32>,
     stamps: InputStamps,
     last_rpu: LastRpu,
+    /// `debug.peartube.dv` was 0 when the codec opened.
+    dv_off: bool,
     /// The codec gave out an input buffer for a picture or end of stream
     /// since it started or was last flushed.
     needs_flush: bool,
@@ -1081,7 +1083,11 @@ impl CodecMeta {
             },
             convert_p7_to_81: self.convert_p7_to_81,
             strip_hdr10_plus: self.mime == "video/dolby-vision",
-            repeat_rpu: self.mime == "video/dolby-vision",
+            rpu: match self.mime.as_str() {
+                "video/hevc" | "video/dolby-vision" if self.dv_off => RpuRule::Remove,
+                "video/hevc" | "video/dolby-vision" => RpuRule::EveryPicture,
+                _ => RpuRule::Ignore,
+            },
         }
     }
 
@@ -2939,9 +2945,10 @@ fn configure_and_start_codec(
     // `video/hevc` (HDR10 base layer).
     // `debug.peartube.dv=0` plays the HDR10 or HLG base layer of profile 8 on the
     // plain HEVC decoder, to tell faults of the Dolby Vision path from others.
+    // Some chips apply an RPU in that decoder too, so no picture keeps its RPU.
     let dv_off = super::audio::debug_switch(c"debug.peartube.dv") == Some(b'0');
     if dv_off {
-        video_log("debug.peartube.dv=0: Dolby Vision decoder off");
+        video_log("debug.peartube.dv=0: Dolby Vision decoder off, RPU removed");
     }
     if !force_software && !dv_off && base_mime == "video/hevc" {
         if let Some(dv) = &dovi_cfg {
@@ -2986,6 +2993,7 @@ fn configure_and_start_codec(
                                 nominal_fps,
                                 stamps: InputStamps::default(),
                                 last_rpu: LastRpu::default(),
+                                dv_off,
                                 needs_flush: false,
                                 trace: open_trace(),
                             },
@@ -3043,6 +3051,7 @@ fn configure_and_start_codec(
             nominal_fps,
             stamps: InputStamps::default(),
             last_rpu: LastRpu::default(),
+            dv_off,
             needs_flush: false,
             trace: open_trace(),
         },
