@@ -198,6 +198,17 @@ pub(crate) fn extract_nals<'a>(data: &'a [u8], framing: Framing) -> Vec<&'a [u8]
     nals
 }
 
+/// Appends one NAL unit to a packet with this framing.
+pub(crate) fn push_nal(packet: &mut Vec<u8>, nal: &[u8], framing: Framing) {
+    match framing {
+        Framing::AnnexB => packet.extend_from_slice(&[0, 0, 0, 1]),
+        Framing::LengthPrefixed(size) => {
+            packet.extend_from_slice(&(nal.len() as u32).to_be_bytes()[4 - usize::from(size)..]);
+        }
+    }
+    packet.extend_from_slice(nal);
+}
+
 fn unescape_rbsp(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut zeros = 0;
@@ -1103,13 +1114,7 @@ pub(crate) fn strip_hdr10_plus(packet: &[u8], framing: Framing) -> Option<Vec<u8
         if nal.is_empty() {
             continue;
         }
-        match framing {
-            Framing::AnnexB => out.extend_from_slice(&[0, 0, 0, 1]),
-            Framing::LengthPrefixed(size) => {
-                out.extend_from_slice(&(nal.len() as u32).to_be_bytes()[4 - usize::from(size)..]);
-            }
-        }
-        out.extend_from_slice(nal);
+        push_nal(&mut out, nal, framing);
     }
     Some(out)
 }

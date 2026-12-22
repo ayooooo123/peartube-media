@@ -8,7 +8,7 @@ use super::surface::{SurfaceBinding, SurfaceBindingLease, SurfaceId};
 use super::vsync::{VsyncPacer, release_lead_ns};
 use crate::android_hdr::{SwColor, SwFrameShape, SwStandard, SwSurface, SwSurfaceState, HdrTransfer};
 use crate::android_paused_frame::{PaintedSurface, PausedHold};
-use crate::android_video::access_unit::InputPlan;
+use crate::android_video::access_unit::{InputPlan, LastRpu};
 use crate::android_video::dovi::{android_profile, profile_level_keys};
 use crate::android_video::rate::{FormatNumber, open_with_rate, rate_keys};
 use crate::android_video::release::{Release, release};
@@ -1063,6 +1063,7 @@ struct CodecMeta {
     has_hdr_static_info: bool,
     nominal_fps: Option<f32>,
     stamps: InputStamps,
+    last_rpu: LastRpu,
     /// The codec gave out an input buffer for a picture or end of stream
     /// since it started or was last flushed.
     needs_flush: bool,
@@ -1080,6 +1081,7 @@ impl CodecMeta {
             },
             convert_p7_to_81: self.convert_p7_to_81,
             strip_hdr10_plus: self.mime == "video/dolby-vision",
+            repeat_rpu: self.mime == "video/dolby-vision",
         }
     }
 
@@ -1797,7 +1799,7 @@ fn queue_picture(
         return false;
     };
 
-    let data = meta.input_plan().prepare(&packet.data);
+    let data = meta.input_plan().prepare(&packet.data, &mut meta.last_rpu);
     let raw_dest = in_buf.buffer_mut();
     if raw_dest.len() < data.len() {
         fail("input buffer capacity too small".into());
@@ -1836,7 +1838,11 @@ fn queue_picture(
     if let Some(trace) = &mut meta.trace {
         let hevc = hdr_codec == Some("hevc");
         let reply = queued.as_ref().map_or_else(|e| format!("{e:?}"), |()| "ok".into());
-        video_log(&trace.input(us, packet.data.len(), &data, flags, hevc, &reply));
+        let mut line = trace.input(us, packet.data.len(), &data, flags, hevc, &reply);
+        if meta.last_rpu.repeated {
+            line.push_str(" rpu=repeat");
+        }
+        video_log(&line);
     }
     if let Err(e) = &queued {
         fail(format!("queue_input_buffer: {e:?}"));
@@ -2979,6 +2985,7 @@ fn configure_and_start_codec(
                                 has_hdr_static_info,
                                 nominal_fps,
                                 stamps: InputStamps::default(),
+                                last_rpu: LastRpu::default(),
                                 needs_flush: false,
                                 trace: open_trace(),
                             },
@@ -3035,6 +3042,7 @@ fn configure_and_start_codec(
             has_hdr_static_info,
             nominal_fps,
             stamps: InputStamps::default(),
+            last_rpu: LastRpu::default(),
             needs_flush: false,
             trace: open_trace(),
         },

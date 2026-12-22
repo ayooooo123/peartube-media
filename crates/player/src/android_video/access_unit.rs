@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use crate::annexb::convert_packet_to_annex_b;
-use crate::headers::codec::{Framing, strip_hdr10_plus};
+use crate::headers::codec::{Framing, extract_nals, push_nal, strip_hdr10_plus};
 use crate::headers::dovi_rpu::rewrite_p7_packet_to_p81;
 
 /// How the decoder in use wants its pictures.
@@ -17,11 +17,37 @@ pub(crate) struct InputPlan {
     /// disturbs some of them (androidx/media#1895, #3085), so it is removed.
     /// Every other decoder reads HDR10+ from the bitstream, and only there.
     pub strip_hdr10_plus: bool,
+    /// The decoder applies Dolby Vision metadata, so no picture may lack it.
+    pub repeat_rpu: bool,
+}
+
+/// The Dolby Vision metadata (RPU NAL unit) of the last picture.
+#[derive(Debug, Default)]
+pub(crate) struct LastRpu {
+    nal: Vec<u8>,
+    /// The picture just prepared had none and got this one.
+    pub repeated: bool,
+}
+
+impl LastRpu {
+    /// Keeps the RPU of `data`, or adds the last one: after a picture without
+    /// an RPU the TV leaves Dolby Vision, with a black screen both ways.
+    fn fill(&mut self, data: &mut Cow<'_, [u8]>, framing: Framing) {
+        let nals = extract_nals(data, framing);
+        let kind = |nal: &[u8]| (nal[0] >> 1) & 0x3F;
+        if let Some(rpu) = nals.iter().rfind(|nal| kind(nal) == 62) {
+            self.nal.clear();
+            self.nal.extend_from_slice(rpu);
+        } else if !self.nal.is_empty() && nals.iter().any(|nal| kind(nal) < 32) {
+            push_nal(data.to_mut(), &self.nal, framing);
+            self.repeated = true;
+        }
+    }
 }
 
 impl InputPlan {
     /// The bytes to queue for `packet`, in one buffer, as the packet is one picture.
-    pub(crate) fn prepare<'a>(&self, packet: &'a [u8]) -> Cow<'a, [u8]> {
+    pub(crate) fn prepare<'a>(&self, packet: &'a [u8], rpu: &mut LastRpu) -> Cow<'a, [u8]> {
         let mut data = Cow::Borrowed(packet);
         if self.convert_p7_to_81
             && let Some(rewritten) = rewrite_p7_packet_to_p81(&data, self.framing)
@@ -32,6 +58,10 @@ impl InputPlan {
             && let Some(stripped) = strip_hdr10_plus(&data, self.framing)
         {
             data = Cow::Owned(stripped);
+        }
+        rpu.repeated = false;
+        if self.repeat_rpu {
+            rpu.fill(&mut data, self.framing);
         }
         match self.framing {
             Framing::LengthPrefixed(size) => {
@@ -51,6 +81,11 @@ mod tests {
         let mut nal = vec![kind << 1, (layer << 3) | 1];
         nal.extend_from_slice(payload);
         nal
+    }
+
+    /// The plan for a Dolby Vision decoder.
+    fn dolby_vision(framing: Framing) -> InputPlan {
+        InputPlan { framing, convert_p7_to_81: false, strip_hdr10_plus: true, repeat_rpu: true }
     }
 
     fn length_prefixed(nals: &[Vec<u8>]) -> Vec<u8> {
@@ -75,20 +110,47 @@ mod tests {
             (Framing::LengthPrefixed(4), length_prefixed(&packet)),
             (Framing::AnnexB, annex_b(&packet)),
         ] {
-            let plan = InputPlan { framing, convert_p7_to_81: true, strip_hdr10_plus: true };
-            assert_eq!(&*plan.prepare(&bytes), annex_b(&base));
+            let plan = InputPlan { convert_p7_to_81: true, ..dolby_vision(framing) };
+            assert_eq!(&*plan.prepare(&bytes, &mut LastRpu::default()), annex_b(&base));
         }
     }
 
     #[test]
     fn a_packet_that_needs_no_change_is_not_copied() {
         let bytes = annex_b(&[nal(1, 0, &[7; 9])]);
-        let plan = InputPlan {
-            framing: Framing::AnnexB,
-            convert_p7_to_81: false,
-            strip_hdr10_plus: true,
-        };
-        assert!(matches!(plan.prepare(&bytes), Cow::Borrowed(_)));
+        let plan = dolby_vision(Framing::AnnexB);
+        assert!(matches!(plan.prepare(&bytes, &mut LastRpu::default()), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_picture_without_an_rpu_gets_the_last_one() {
+        let rpu = |n: u8| nal(62, 0, &[0x19, n, 0x80]);
+        let picture = |n: u8| nal(1, 0, &[n; 9]);
+        let first = [picture(1), rpu(1)];
+        let bare = [picture(2)];
+        let filled = [picture(2), rpu(1)];
+        for (framing, pack) in [
+            (Framing::LengthPrefixed(4), length_prefixed as fn(&[Vec<u8>]) -> Vec<u8>),
+            (Framing::AnnexB, annex_b),
+        ] {
+            let plan = dolby_vision(framing);
+            let mut last = LastRpu::default();
+            // Before the first RPU there is nothing to repeat.
+            assert_eq!(&*plan.prepare(&pack(&bare), &mut last), annex_b(&bare));
+            assert!(!last.repeated);
+            assert_eq!(&*plan.prepare(&pack(&first), &mut last), annex_b(&first));
+            assert!(!last.repeated);
+            for _ in 0..2 {
+                assert_eq!(&*plan.prepare(&pack(&bare), &mut last), annex_b(&filled));
+                assert!(last.repeated);
+            }
+            assert_eq!(&*plan.prepare(&pack(&first), &mut last), annex_b(&first));
+            assert!(!last.repeated);
+
+            let hevc = InputPlan { repeat_rpu: false, ..plan };
+            assert_eq!(&*hevc.prepare(&pack(&bare), &mut last), annex_b(&bare));
+            assert!(!last.repeated);
+        }
     }
 
     /// An SEI message of `kind`.
@@ -150,8 +212,12 @@ mod tests {
             (Framing::LengthPrefixed(4), length_prefixed(&with)),
             (Framing::AnnexB, annex_b(&with)),
         ] {
-            let plan = InputPlan { framing, convert_p7_to_81: false, strip_hdr10_plus: true };
-            assert_eq!(&*plan.prepare(&bytes), annex_b(&without), "{framing:?}");
+            let plan = dolby_vision(framing);
+            assert_eq!(
+                &*plan.prepare(&bytes, &mut LastRpu::default()),
+                annex_b(&without),
+                "{framing:?}"
+            );
         }
     }
 
@@ -162,8 +228,12 @@ mod tests {
             framing: Framing::LengthPrefixed(4),
             convert_p7_to_81: false,
             strip_hdr10_plus: false,
+            repeat_rpu: false,
         };
-        assert_eq!(&*plan.prepare(&length_prefixed(&with)), annex_b(&with));
+        assert_eq!(
+            &*plan.prepare(&length_prefixed(&with), &mut LastRpu::default()),
+            annex_b(&with)
+        );
     }
 
     /// A damaged size must not lose the bytes behind it.
@@ -171,11 +241,7 @@ mod tests {
     fn an_sei_message_with_a_wrong_size_stays() {
         let broken = nal(39, 0, &[4, 200, 0xB5, 0x01, 0x80]);
         let bytes = annex_b(&[broken]);
-        let plan = InputPlan {
-            framing: Framing::AnnexB,
-            convert_p7_to_81: false,
-            strip_hdr10_plus: true,
-        };
-        assert_eq!(&*plan.prepare(&bytes), bytes);
+        let plan = dolby_vision(Framing::AnnexB);
+        assert_eq!(&*plan.prepare(&bytes, &mut LastRpu::default()), bytes);
     }
 }
