@@ -1,0 +1,10 @@
+//! Pure Android policy for hardware video: what the decoder gets for each
+//! picture.
+//!
+//! Kept outside `#[cfg(target_os = "android")]` so host `cargo test` exercises it.
+
+#![forbid(unsafe_code)]
+#![cfg_attr(not(target_os = "android"), allow(dead_code))]
+
+pub(crate) mod access_unit;
+pub(crate) mod stamps;

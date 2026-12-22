@@ -8,7 +8,8 @@ use super::surface::{SurfaceBinding, SurfaceBindingLease, SurfaceId};
 use super::vsync::{VsyncPacer, release_lead_ns};
 use crate::android_hdr::{SwColor, SwFrameShape, SwStandard, SwSurface, SwSurfaceState, HdrTransfer};
 use crate::android_paused_frame::{PaintedSurface, PausedHold};
-use crate::annexb::convert_packet_to_annex_b;
+use crate::android_video::access_unit::InputPlan;
+use crate::android_video::stamps::InputStamps;
 use crate::backend::{
     Clock, FrameDecision, FrameRateMode, PictureReady, PreparedFrameId, ProducerId, SinkError, VideoControl,
     VideoError, VideoMode, VideoOutput, VideoRequest, VideoSink, VideoTarget,
@@ -1057,6 +1058,23 @@ struct CodecMeta {
     convert_p7_to_81: bool,
     has_hdr_static_info: bool,
     nominal_fps: Option<f32>,
+    stamps: InputStamps,
+    /// The codec gave out an input buffer for a picture or end of stream
+    /// since it started or was last flushed.
+    needs_flush: bool,
+}
+
+impl CodecMeta {
+    fn input_plan(&self) -> InputPlan {
+        InputPlan {
+            framing: if self.packets_are_annex_b {
+                crate::headers::codec::Framing::AnnexB
+            } else {
+                crate::headers::codec::Framing::LengthPrefixed(self.nal_length_size as u8)
+            },
+            convert_p7_to_81: self.convert_p7_to_81,
+        }
+    }
 }
 
 struct CodecSession {
@@ -1335,9 +1353,15 @@ fn run_codec_session(
                             *eos_input_queued = None;
                             *accepted_in_flight = false;
                             vsync_pacer.reset();
-                            match codec.flush() {
+                            // Before the first picture the codec holds only its config data.
+                            // A flush would queue that data a second time.
+                            let flushed = meta.needs_flush;
+                            let reset = if flushed { codec.flush() } else { Ok(()) };
+                            match reset {
                                 Ok(()) => {
-                                    if !meta.has_seen_output {
+                                    meta.needs_flush = false;
+                                    meta.stamps.clear();
+                                    if flushed && !meta.has_seen_output {
                                         // Early CSD only before first output (C11).
                                         meta.csd_progress = if !meta.csd0.is_empty() {
                                             CsdProgress::Need0
@@ -1606,254 +1630,30 @@ fn run_codec_session(
 
         if csd_ready {
             // Snapshot under a short lock; never hold mailbox.state across take/native (C6/C8).
-            let pending_producer = {
+            let pending = {
                 let state = mailbox.state.lock();
-                state.input.as_ref().map(|i| i.producer())
+                state
+                    .input
+                    .as_ref()
+                    .map(|i| (i.producer(), matches!(i, MailboxInput::Packet { .. })))
             };
-            if let Some(held_peek) = pending_producer {
-                if held_peek != meta.current_producer {
-                    if let Some(stale) = mailbox.take_input_for_owner() {
-                        mailbox.discard_owner_input(stale);
+            if let Some((producer, is_packet)) = pending {
+                let stale = producer != meta.current_producer
+                    || !is_packet
+                    || req_opt.as_ref().is_some_and(|req| {
+                        req.control.cancelled(producer, req.seek_generation)
+                            || req.output_revision != backend.video_output().revision
+                    });
+                if stale {
+                    if let Some(held) = mailbox.take_input_for_owner() {
+                        mailbox.discard_owner_input(held);
                     }
                 } else if let Some(req) = &req_opt {
-                    if req.control.cancelled(held_peek, req.seek_generation)
-                        || req.output_revision != backend.video_output().revision
-                    {
-                        if let Some(stale) = mailbox.take_input_for_owner() {
-                            mailbox.discard_owner_input(stale);
-                        }
-                    } else if eos_requested == Some(held_peek) {
-                        // Drain admitted input before empty EOS (C5) — fall through to queue with possible EOS flag.
-                        match codec.dequeue_input_buffer(Duration::ZERO) {
-                            Ok(DequeuedInputBufferResult::Buffer(mut in_buf)) => {
-                                if let Some(OwnerHeldInput {
-                                    input:
-                                        MailboxInput::Packet {
-                                            packet,
-                                            pts,
-                                            random_access,
-                                            producer,
-                                        },
-                                }) = mailbox.take_input_for_owner()
-                                {
-                                    if !request_still_valid(
-                                        backend,
-                                        mailbox,
-                                        req,
-                                        meta.bound_surface_id,
-                                        meta.codec_epoch,
-                                    ) {
-                                        mailbox.discard_owner_input(OwnerHeldInput {
-                                            input: MailboxInput::Packet {
-                                                producer,
-                                                packet,
-                                                pts,
-                                                random_access,
-                                            },
-                                        });
-                                    } else {
-                                        let annex_b_data = if !meta.packets_are_annex_b {
-                                            convert_packet_to_annex_b(
-                                                &packet.data,
-                                                meta.nal_length_size,
-                                            )
-                                        } else {
-                                            packet.data
-                                        };
-                                        let raw_dest = in_buf.buffer_mut();
-                                        if raw_dest.len() < annex_b_data.len() {
-                                            mailbox.set_async_error(
-                                                producer,
-                                                VideoError::Sink(SinkError::Fallback(
-                                                    "input buffer capacity too small".into(),
-                                                )),
-                                            );
-                                            drop(annex_b_data);
-                                            mailbox.release_input_credit();
-                                        } else {
-                                            write_bytes_to_uninit(raw_dest, &annex_b_data);
-                                            let pts_us = pts.as_micros() as u64;
-                                            // Preserve payload through final input; EOS flag on last admitted (C5).
-                                            let mut flags = if random_access {
-                                                BUFFER_FLAG_KEY_FRAME
-                                            } else {
-                                                0
-                                            };
-                                            flags |= BUFFER_FLAG_END_OF_STREAM;
-                                            match codec.queue_input_buffer(
-                                                in_buf,
-                                                0,
-                                                annex_b_data.len(),
-                                                pts_us,
-                                                flags,
-                                            ) {
-                                                Ok(()) => {
-                                                    drop(annex_b_data);
-                                                    mailbox.release_input_credit();
-                                                    *eos_input_queued =
-                                                        Some((producer, meta.codec_epoch));
-                                                    *accepted_in_flight = true;
-                                                }
-                                                Err(e) => {
-                                                    mailbox.set_async_error(
-                                                        producer,
-                                                        VideoError::Sink(SinkError::Fallback(
-                                                            format!("queue_input_buffer: {e:?}"),
-                                                        )),
-                                                    );
-                                                    drop(annex_b_data);
-                                                    mailbox.release_input_credit();
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(DequeuedInputBufferResult::TryAgainLater) => {}
-                            Err(e) => {
-                                mailbox.set_async_error(
-                                    held_peek,
-                                    VideoError::Sink(SinkError::Fallback(format!(
-                                        "dequeue_input_buffer: {e:?}"
-                                    ))),
-                                );
-                            }
-                        }
-                    } else {
-                        match codec.dequeue_input_buffer(Duration::ZERO) {
-                            Ok(DequeuedInputBufferResult::Buffer(mut in_buf)) => {
-                                if let Some(OwnerHeldInput {
-                                    input:
-                                        MailboxInput::Packet {
-                                            packet,
-                                            pts,
-                                            random_access,
-                                            producer,
-                                        },
-                                }) = mailbox.take_input_for_owner()
-                                {
-                                    if !request_still_valid(
-                                        backend,
-                                        mailbox,
-                                        req,
-                                        meta.bound_surface_id,
-                                        meta.codec_epoch,
-                                    ) {
-                                        mailbox.discard_owner_input(OwnerHeldInput {
-                                            input: MailboxInput::Packet {
-                                                producer,
-                                                packet,
-                                                pts,
-                                                random_access,
-                                            },
-                                        });
-                                    } else {
-                                        let source_bytes: std::borrow::Cow<'_, [u8]> = if meta.convert_p7_to_81 {
-                                            let framing = if meta.packets_are_annex_b {
-                                                crate::headers::codec::Framing::AnnexB
-                                            } else {
-                                                crate::headers::codec::Framing::LengthPrefixed(meta.nal_length_size as u8)
-                                            };
-                                            match crate::headers::dovi_rpu::rewrite_p7_packet_to_p81(&packet.data, framing) {
-                                                Some(rewritten) => std::borrow::Cow::Owned(rewritten),
-                                                None => std::borrow::Cow::Borrowed(&packet.data),
-                                            }
-                                        } else {
-                                            std::borrow::Cow::Borrowed(&packet.data)
-                                        };
-                                        let annex_b_data = if !meta.packets_are_annex_b {
-                                            convert_packet_to_annex_b(
-                                                &source_bytes,
-                                                meta.nal_length_size,
-                                            )
-                                        } else {
-                                            source_bytes.into_owned()
-                                        };
-                                        let raw_dest = in_buf.buffer_mut();
-                                        if raw_dest.len() < annex_b_data.len() {
-                                            mailbox.set_async_error(
-                                                producer,
-                                                VideoError::Sink(SinkError::Fallback(
-                                                    "input buffer capacity too small".into(),
-                                                )),
-                                            );
-                                            drop(annex_b_data);
-                                            mailbox.release_input_credit();
-                                        } else {
-                                            let hdr_codec = match meta.mime.as_str() {
-                                                "video/hevc" | "video/dolby-vision" => Some(("hevc", crate::headers::codec::Framing::AnnexB)),
-                                                "video/avc" => Some(("avc", crate::headers::codec::Framing::AnnexB)),
-                                                "video/av01" => Some(("av1", crate::headers::codec::Framing::AnnexB)),
-                                                _ => None,
-                                            };
-                                            if let Some((cid, frm)) = hdr_codec {
-                                                let probe_slice: &[u8] = if cid == "av1" { &packet.data } else { &annex_b_data };
-                                                if !meta.has_hdr_static_info {
-                                                    let (mdcv, clli) = crate::headers::codec::extract_hdr_static_metadata(cid, probe_slice, frm);
-                                                    if let Some(static_info) = build_cta861_hdr_static_info(mdcv, clli) {
-                                                        let mut hdr_params = MediaFormat::new();
-                                                        hdr_params.set_buffer("hdr-static-info", &static_info);
-                                                        let _ = codec.set_parameters(hdr_params);
-                                                        meta.has_hdr_static_info = true;
-                                                        backend.set_video_hdr(true);
-                                                    }
-                                                }
-                                                if cid != "avc" {
-                                                    if let Some(t35) = crate::headers::codec::extract_hdr10_plus_t35(cid, probe_slice, frm) {
-                                                        let mut hdr_params = MediaFormat::new();
-                                                        hdr_params.set_buffer("hdr10-plus-info", &t35);
-                                                        let _ = codec.set_parameters(hdr_params);
-                                                    }
-                                                }
-                                            }
-                                            write_bytes_to_uninit(raw_dest, &annex_b_data);
-                                            let pts_us = pts.as_micros() as u64;
-                                            let flags = if random_access {
-                                                BUFFER_FLAG_KEY_FRAME
-                                            } else {
-                                                0
-                                            };
-                                            match codec.queue_input_buffer(
-                                                in_buf,
-                                                0,
-                                                annex_b_data.len(),
-                                                pts_us,
-                                                flags,
-                                            ) {
-                                                Ok(()) => {
-                                                    drop(annex_b_data);
-                                                    mailbox.release_input_credit();
-                                                    *accepted_in_flight = true;
-                                                }
-                                                Err(e) => {
-                                                    mailbox.set_async_error(
-                                                        producer,
-                                                        VideoError::Sink(SinkError::Fallback(
-                                                            format!("queue_input_buffer: {e:?}"),
-                                                        )),
-                                                    );
-                                                    // Credit released after failed queue; error stays tagged.
-                                                    drop(annex_b_data);
-                                                    mailbox.release_input_credit();
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else if let Some(held) = mailbox.take_input_for_owner() {
-                                    // Non-packet while compressed: discard.
-                                    mailbox.discard_owner_input(held);
-                                    let _ = codec.queue_input_buffer(in_buf, 0, 0, 0, 0);
-                                }
-                            }
-                            Ok(DequeuedInputBufferResult::TryAgainLater) => {}
-                            Err(e) => {
-                                mailbox.set_async_error(
-                                    held_peek,
-                                    VideoError::Sink(SinkError::Fallback(format!(
-                                        "dequeue_input_buffer: {e:?}"
-                                    ))),
-                                );
-                            }
+                    let last = eos_requested == Some(producer);
+                    if queue_picture(codec, meta, backend, mailbox, req, last) {
+                        *accepted_in_flight = true;
+                        if last {
+                            *eos_input_queued = Some((producer, meta.codec_epoch));
                         }
                     }
                 }
@@ -1868,6 +1668,7 @@ fn run_codec_session(
             {
                 match codec.dequeue_input_buffer(Duration::ZERO) {
                     Ok(DequeuedInputBufferResult::Buffer(in_buf)) => {
+                        meta.needs_flush = true;
                         match codec.queue_input_buffer(
                             in_buf,
                             0,
@@ -1926,6 +1727,93 @@ fn run_codec_session(
         };
         mailbox.wait_owner(wait_timeout);
     }
+}
+
+/// Queues the mailbox packet as one input buffer when the codec has a free
+/// one. True when the codec took it. `last` also marks end of stream (C5).
+fn queue_picture(
+    codec: &MediaCodec,
+    meta: &mut CodecMeta,
+    backend: &BackendView,
+    mailbox: &VideoMailbox,
+    req: &VideoRequest,
+    last: bool,
+) -> bool {
+    let fail = |message: String| {
+        mailbox.set_async_error(
+            req.producer,
+            VideoError::Sink(SinkError::Fallback(message)),
+        );
+    };
+    let mut in_buf = match codec.dequeue_input_buffer(Duration::ZERO) {
+        Ok(DequeuedInputBufferResult::Buffer(buf)) => buf,
+        Ok(DequeuedInputBufferResult::TryAgainLater) => return false,
+        Err(e) => {
+            fail(format!("dequeue_input_buffer: {e:?}"));
+            return false;
+        }
+    };
+    // From here the codec needs a flush before other input, queued or not.
+    meta.needs_flush = true;
+    let Some(held) = mailbox.take_input_for_owner() else {
+        return false;
+    };
+    if !request_still_valid(backend, mailbox, req, meta.bound_surface_id, meta.codec_epoch) {
+        mailbox.discard_owner_input(held);
+        return false;
+    }
+    let MailboxInput::Packet { packet, pts, random_access, .. } = held.input else {
+        mailbox.release_input_credit();
+        return false;
+    };
+
+    let data = meta.input_plan().prepare(&packet.data);
+    let raw_dest = in_buf.buffer_mut();
+    if raw_dest.len() < data.len() {
+        fail("input buffer capacity too small".into());
+        mailbox.release_input_credit();
+        return false;
+    }
+    let hdr_codec = match meta.mime.as_str() {
+        "video/hevc" | "video/dolby-vision" => Some("hevc"),
+        "video/avc" => Some("avc"),
+        "video/av01" => Some("av1"),
+        _ => None,
+    };
+    if let Some(cid) = hdr_codec {
+        let framing = crate::headers::codec::Framing::AnnexB;
+        if !meta.has_hdr_static_info {
+            let (mdcv, clli) =
+                crate::headers::codec::extract_hdr_static_metadata(cid, &data, framing);
+            if let Some(static_info) = build_cta861_hdr_static_info(mdcv, clli) {
+                let mut hdr_params = MediaFormat::new();
+                hdr_params.set_buffer("hdr-static-info", &static_info);
+                let _ = codec.set_parameters(hdr_params);
+                meta.has_hdr_static_info = true;
+                backend.set_video_hdr(true);
+            }
+        }
+        if cid != "avc"
+            && let Some(t35) =
+                crate::headers::codec::extract_hdr10_plus_t35(cid, &data, framing)
+        {
+            let mut hdr_params = MediaFormat::new();
+            hdr_params.set_buffer("hdr10-plus-info", &t35);
+            let _ = codec.set_parameters(hdr_params);
+        }
+    }
+    write_bytes_to_uninit(raw_dest, &data);
+    let mut flags = if random_access { BUFFER_FLAG_KEY_FRAME } else { 0 };
+    if last {
+        flags |= BUFFER_FLAG_END_OF_STREAM;
+    }
+    let queued = codec.queue_input_buffer(in_buf, 0, data.len(), meta.stamps.next(pts), flags);
+    if let Err(e) = &queued {
+        fail(format!("queue_input_buffer: {e:?}"));
+    }
+    drop(data);
+    mailbox.release_input_credit();
+    queued.is_ok()
 }
 
 fn session_can_reuse(
@@ -3038,6 +2926,8 @@ fn configure_and_start_codec(
                                     convert_p7_to_81,
                                     has_hdr_static_info,
                                     nominal_fps,
+                                    stamps: InputStamps::default(),
+                                    needs_flush: false,
                                 },
                             });
                         } else {
@@ -3108,6 +2998,8 @@ fn configure_and_start_codec(
                 convert_p7_to_81,
                 has_hdr_static_info,
                 nominal_fps,
+                stamps: InputStamps::default(),
+                needs_flush: false,
             },
         }),
         Err(e) => Err(VideoError::Sink(SinkError::Fallback(format!(

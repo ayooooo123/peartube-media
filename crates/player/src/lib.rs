@@ -9,6 +9,8 @@ pub(crate) mod android_audio_policy;
 pub mod android_hdr;
 #[forbid(unsafe_code)]
 pub(crate) mod android_paused_frame;
+#[forbid(unsafe_code)]
+pub(crate) mod android_video;
 #[cfg(any(target_os = "android", target_os = "macos", target_os = "ios", test))]
 #[forbid(unsafe_code)]
 mod audio_mix;
