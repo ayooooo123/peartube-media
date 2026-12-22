@@ -6130,14 +6130,18 @@ fn step_video_phase(
                         session.parallel_preroll = parallel_preview_preroll(stream, &packet, seek);
                     }
                 }
-                if skips_before_target(shared, stream, &packet, session.shown_seek, &mut session.non_reference) {
-                    if let Some(pts) = packet.pts {
-                        session.scrub.skipped(stream.time_base.seconds_of(pts));
+                let mut packet = packet;
+                let discard = packet.flags.discard;
+                match seek_decode(session, shared, stream, &packet, realtime) {
+                    SeekDecode::Skip(pts) => {
+                        session.scrub.skipped(pts);
+                        if cache_after_send {
+                            session.gop_cache.record(Cow::Owned(QueuedPacket { packet, metadata }), stream.time_base);
+                        }
+                        return PhaseStep::Continue(VideoPhase::Feeding(feeding));
                     }
-                    if cache_after_send {
-                        session.gop_cache.record(Cow::Owned(QueuedPacket { packet, metadata }), stream.time_base);
-                    }
-                    return PhaseStep::Continue(VideoPhase::Feeding(feeding));
+                    SeekDecode::References => packet.flags.discard = true,
+                    SeekDecode::Full => {}
                 }
                 // Carry packet PTS for untimed decoded pictures.
                 session.packet_pts_seed = packet.pts;
@@ -6155,6 +6159,8 @@ fn step_video_phase(
                     }))
                 };
                 if cache_after_send {
+                    // A later surface replay has a different presentation floor.
+                    packet.flags.discard = discard;
                     session.gop_cache.record(Cow::Owned(QueuedPacket { packet, metadata }), stream.time_base);
                 }
                 match send_res {
@@ -6416,22 +6422,47 @@ fn preroll_origin(
     None
 }
 
-/// Whether `packet` holds a picture `preroll_origin` would drop once
-/// decoded and that no picture shown predicts from (`SeekSkips`, else
-/// `entry::NonReference`): such a picture is not decoded at all, so the
-/// pictures a seek decodes before its target cost less.
-fn skips_before_target(
+enum SeekDecode {
+    Full,
+    References,
+    Skip(f64),
+}
+
+/// A packet outside the prediction chain can be skipped altogether. An
+/// AV1 temporal unit still needed for prediction can update its slots
+/// without producing a separate display picture. The AV1 decoder stamps
+/// its output with this packet's PTS; do not assume that for reordered codecs.
+fn seek_decode(
+    session: &mut VideoSession,
     shared: &SharedState,
     stream: &StreamInfo,
     packet: &Packet,
-    shown_seek: u64,
-    non_reference: &mut entry::NonReference,
-) -> bool {
-    let Some(pts) = packet.pts else { return false };
-    let Some(seek) = *shared.active_seek.lock() else { return false };
-    seek.generation > shown_seek
-        && stream.time_base.seconds_of(pts) < seek.show_from
-        && (shared.seek_skips.lock().skips(seek.generation, pts) || non_reference.check(&stream.params, &packet.data))
+    realtime: bool,
+) -> SeekDecode {
+    if session.shown_seek >= session.seek_generation {
+        return SeekDecode::Full;
+    }
+    let Some(pts) = packet.pts else { return SeekDecode::Full };
+    let Some(seek) = *shared.active_seek.lock() else { return SeekDecode::Full };
+    let seconds = stream.time_base.seconds_of(pts);
+    if seek.generation != session.seek_generation || seconds >= seek.show_from {
+        return SeekDecode::Full;
+    }
+    if shared.seek_skips.lock().skips(seek.generation, pts) || session.non_reference.check(&stream.params, &packet.data) {
+        return SeekDecode::Skip(seconds);
+    }
+    // Preserve the ordinary scrub window. On long GOPs resume real
+    // output halfway through the readiness budget: only completed,
+    // advancing pictures can renew it, never packet submission.
+    if stream.params.codec_id.as_str() == "av1"
+        && pts >= 0
+        && seek.origin == SeekOrigin::User
+        && (!realtime || session.scrub.preview.is_some())
+        && session.effective_deadline().saturating_duration_since(shared.active_now()) > READY_TIMEOUT / 2
+    {
+        return SeekDecode::References;
+    }
+    SeekDecode::Full
 }
 
 /// Where the video of seek generation `generation` shows from: the latest
@@ -8776,6 +8807,33 @@ mod platform_sw_fallback_tests {
             assert_eq!(frames.lock().len(), 1);
             assert_eq!(pushed_frames.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[test]
+    fn software_seek_keeps_av1_landings_scrub_pictures_and_progress() {
+        let (mut stream, shared) = make_video_stream_and_shared(false);
+        stream.params.codec_id = CodecId::new("av1");
+        shared.set_paused(true);
+        shared.seek_gen.store(1, Ordering::SeqCst);
+        let seek = Seek { generation: 1, target: 1.0, show_from: 1.0, origin: SeekOrigin::User };
+        *shared.active_seek.lock() = Some(seek);
+        let retired = Arc::new(AtomicBool::new(false));
+        let now = shared.active_now();
+        let mut session = VideoSession::new(&stream, &shared, &retired, 1, 1, now + READY_TIMEOUT, false);
+        let packet = make_keyframe_packet(0).packet;
+        assert!(matches!(seek_decode(&mut session, &shared, &stream, &packet, false), SeekDecode::References));
+        assert!(matches!(seek_decode(&mut session, &shared, &stream, &packet, true), SeekDecode::Full));
+        for pts in [None, Some(1000), Some(1100)] {
+            let mut next = make_keyframe_packet(0).packet;
+            next.pts = pts;
+            assert!(matches!(seek_decode(&mut session, &shared, &stream, &next, false), SeekDecode::Full));
+        }
+        *shared.active_seek.lock() = Some(Seek { generation: 2, ..seek });
+        assert!(matches!(seek_decode(&mut session, &shared, &stream, &packet, false), SeekDecode::Full));
+        *shared.active_seek.lock() = Some(seek);
+        session.deadline = now + READY_TIMEOUT / 2;
+        assert!(matches!(seek_decode(&mut session, &shared, &stream, &packet, false), SeekDecode::Full));
+        assert_eq!(session.effective_deadline(), now + READY_TIMEOUT / 2);
     }
 
     #[test]

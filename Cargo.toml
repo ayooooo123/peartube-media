@@ -209,7 +209,7 @@ oxideav-h261 = { git = "https://github.com/ayooooo123/oxideav-h261", rev = "833e
 oxideav-h263 = { git = "https://github.com/ayooooo123/oxideav-h263", rev = "a8652597d2c6b41fe17988ebd07ffa251ed4155c" }
 oxideav-h264 = { git = "https://github.com/ayooooo123/oxideav-h264", rev = "186306cafd1807465969e4d8c76a0c9dcfafeba7" }
 oxideav-h265 = { git = "https://github.com/ayooooo123/oxideav-h265", rev = "5a53acc98f203a42e09faaa32b229c885cd13f1e" }
-oxideav-http = { git = "https://github.com/ayooooo123/oxideav-http", rev = "047f76161cbd960e5cff918df59c28d2224ba795" }
+oxideav-http = { path = "../pt-firstbyte-wf1" }
 oxideav-iff = { git = "https://github.com/ayooooo123/oxideav-iff", rev = "fa6119eb5c3478208fdef52821b367e5082192f0" }
 oxideav-indeo = { git = "https://github.com/ayooooo123/oxideav-indeo", rev = "ca8e1d9f987b9079df2d1038a263301d38b07f01" }
 oxideav-mjpeg = { git = "https://github.com/ayooooo123/oxideav-mjpeg", rev = "ddb2b67ed81b29d25815e854cc004abb28e4022e" }
