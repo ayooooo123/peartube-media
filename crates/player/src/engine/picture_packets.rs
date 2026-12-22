@@ -420,6 +420,26 @@ mod tests {
         assert_eq!(next(&mut *demuxer, framing).unwrap(), split_groups()[4]);
     }
 
+    /// A picture is held across calls while packets of other streams pass.
+    #[test]
+    fn a_seek_drops_a_picture_that_still_waits() {
+        let framing = Framing::LengthPrefixed(4);
+        let packet = |pts: i64, nals: &[(u8, u8)]| {
+            let mut packet = Packet::new(0, MS, bytes(nals, framing));
+            packet.pts = Some(pts);
+            (packet, PacketMetadata::default())
+        };
+        let mut stream = Stream::new(framing);
+        let mut ready = VecDeque::new();
+        stream.push(packet(0, &[(21, 1), (62, 2)]), &mut ready);
+        stream.push(packet(42, &[(1, 3)]), &mut ready);
+        assert_eq!(ready.len(), 1, "the picture at 42 ms waits");
+        stream.reset();
+        stream.push(packet(9_000, &[(21, 4), (62, 5)]), &mut ready);
+        let times: Vec<_> = ready.iter().map(|(packet, _)| packet.pts.unwrap()).collect();
+        assert_eq!(times, [0, 9_000]);
+    }
+
     #[test]
     fn a_stream_without_rpus_is_never_held() {
         let pictures: Vec<Fake> =
