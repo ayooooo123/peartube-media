@@ -22,6 +22,9 @@ use player::{Event, Headless, Player, PlayerOptions};
 pub const LAYER_1: u8 = 64;
 /// A NAL unit with no bytes.
 pub const NOTHING: Nal = (0xFF, 0);
+/// A length that goes past the end of the block, so nothing in it is readable.
+pub const DAMAGED: Nal = (0xFE, 0);
+const DAMAGED_BYTES: [u8; 8] = [0, 0, 1, 0, SLICE << 1, 1, 0xAA, 0x55];
 pub const SLICE: u8 = 1;
 pub const KEYFRAME: u8 = 21;
 pub const ENHANCEMENT_LAYER: u8 = 63;
@@ -39,6 +42,10 @@ fn encode(nals: &[Nal]) -> Vec<u8> {
     for &nal in nals {
         if nal == NOTHING {
             data.extend_from_slice(&[0; 4]);
+            continue;
+        }
+        if nal == DAMAGED {
+            data.extend_from_slice(&DAMAGED_BYTES);
             continue;
         }
         let (kind, picture) = nal;
@@ -163,7 +170,10 @@ impl VideoSink for Recorder {
         let mut nals = Vec::new();
         let mut rest = &data[..];
         while let Some((len, body)) = rest.split_first_chunk::<4>() {
-            let (nal, next) = body.split_at(u32::from_be_bytes(*len) as usize);
+            let Some((nal, next)) = body.split_at_checked(u32::from_be_bytes(*len) as usize) else {
+                nals.push(DAMAGED);
+                break;
+            };
             nals.push(match nal {
                 [] => NOTHING,
                 nal => (nal[0] >> 1 | if nal[1] >> 3 == 1 { LAYER_1 } else { 0 }, nal[4] - 1),
