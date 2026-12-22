@@ -1458,7 +1458,6 @@ dependencies = [
 [[package]]
 name = "oxideav-mkv"
 version = "0.0.12"
-source = "git+https://github.com/ayooooo123/oxideav-mkv?rev=8e7039b3506ce96123a99ca228a4be1e6ed5d02d#8e7039b3506ce96123a99ca228a4be1e6ed5d02d"
 dependencies = [
  "compcol",
  "oxideav-core",
