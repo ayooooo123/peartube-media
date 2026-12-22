@@ -595,6 +595,43 @@ impl SharedState {
         self.update(|t| t.demux_full = full);
     }
 
+    /// An unprepared picture owns no sink credit. Do not wait for credit
+    /// to discard it if the normal due-time check would already reject it.
+    pub(super) fn expired_before_prepare(
+        &self,
+        pts: Duration,
+        applied: Option<bool>,
+        seen_seek: u64,
+        retired: &AtomicBool,
+    ) -> bool {
+        let t = self.transport.lock();
+        matches!(self.video_time(&t, pts, applied, seen_seek, retired), Err(Due::Late))
+    }
+
+    fn video_time(
+        &self,
+        t: &Transport,
+        pts: Duration,
+        applied: Option<bool>,
+        seen_seek: u64,
+        retired: &AtomicBool,
+    ) -> Result<Duration, Due> {
+        if self.terminal(retired) {
+            return Err(Due::Abort);
+        }
+        if self.seek_changed(seen_seek)
+            || applied != Some(t.running)
+            || self.video_wake.load(Ordering::SeqCst)
+        {
+            return Err(Due::Resync);
+        }
+        let now = self.master.now().unwrap_or_default();
+        if now > pts.saturating_add(VIDEO_LEAD) || t.tail_limit.is_some_and(|limit| pts > limit) {
+            return Err(Due::Late);
+        }
+        Ok(now)
+    }
+
     /// Waits until a decoded video frame at `pts` should go to its sink:
     /// `lead` before `pts` on the clock (at most `VIDEO_LEAD`); more than
     /// `VIDEO_LEAD` past `pts` it is late. Re-reads the clock on every wake:
@@ -610,20 +647,10 @@ impl SharedState {
         let due = pts.saturating_sub(lead.min(VIDEO_LEAD));
         let mut t = self.transport.lock();
         loop {
-            if self.terminal(retired) {
-                return Due::Abort;
-            }
-            if self.seek_changed(seen_seek)
-                || applied != Some(t.running)
-                || self.video_wake.load(Ordering::SeqCst)
-            {
-                return Due::Resync;
-            }
-            let now = self.master.now().unwrap_or_default();
-            // Past the end's horizon a frame's stamp is bogus: drop it.
-            if now > pts + VIDEO_LEAD || t.tail_limit.is_some_and(|limit| pts > limit) {
-                return Due::Late;
-            }
+            let now = match self.video_time(&t, pts, applied, seen_seek, retired) {
+                Ok(now) => now,
+                Err(due) => return due,
+            };
             if t.video_catchup_until.is_some() && pts >= now {
                 // The caller retains this picture and clears the hold after
                 // restoring scheduling, before notifying the application.
