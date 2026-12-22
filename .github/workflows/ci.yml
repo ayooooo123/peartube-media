@@ -37,6 +37,11 @@ jobs:
       - name: Run Android paused-frame surface policy tests
         run: |
           cargo test -p player --lib -- android_paused_frame 2>&1 | tee /dev/stderr | grep -E '^test result: ok\. [1-9][0-9]* passed'
+      # Fails when no test runs, when a test fails, and when the build breaks.
+      - name: Run Android seek-preview surface policy tests
+        run: |
+          set -o pipefail
+          cargo test -p player --lib -- android_preview 2>&1 | tee /dev/stderr | grep -E '^test result: ok\. [1-9][0-9]* passed'
       - name: Run engine passthrough PCM fallback consumer tests
         run: cargo test -p player --lib -- passthrough_fallback
       - name: Run engine platform software fallback tests
