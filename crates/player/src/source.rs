@@ -8,6 +8,10 @@ use std::time::{Duration, Instant};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
 pub const RING_CAPACITY: usize = 64 * 1024 * 1024; // 64 MiB
+// Preserve the same history for cluster checks and interleaved tracks
+// on every reader. Local files need less speculative I/O ahead of it.
+const HISTORY: usize = RING_CAPACITY / 8;
+const FILE_CAPACITY: usize = 2 * HISTORY;
 const CHUNK_SIZE: usize = 512 * 1024; // 512 KiB per read (matches Hyperblobs block quantum)
 /// Refill hysteresis once the forward read-ahead window (`capacity - keep`) is
 /// full: resume reading as soon as the consumer advances by 1 MiB instead of
@@ -242,7 +246,9 @@ impl Blocks {
             return None;
         }
         let cur = cur_pos / BLOCK_SIZE;
-        let near = [cur, cur.saturating_add(1)].into_iter().find(|&i| self.wants(i));
+        let near = [cur, cur.saturating_add(1)]
+            .into_iter()
+            .find(|&i| self.wants(i));
         let (index, speculative) = if let Some(index) = near {
             self.make_room(cur, true);
             (index, false)
@@ -366,15 +372,15 @@ struct SharedRing {
 }
 
 impl SharedRing {
-    fn new(seekable: bool, on_stop: Option<StopHook>, blocks: Option<Blocks>) -> Arc<Self> {
+    fn new(seekable: bool, on_stop: Option<StopHook>, blocks: Option<Blocks>, capacity: usize) -> Arc<Self> {
         Arc::new(SharedRing {
             state: Mutex::new(RingState {
                 buffer: if blocks.is_some() {
                     Vec::new()
                 } else {
-                    vec![0u8; RING_CAPACITY]
+                    vec![0u8; capacity]
                 },
-                capacity: RING_CAPACITY,
+                capacity,
                 tail_pos: 0,
                 head_pos: 0,
                 cur_pos: 0,
@@ -473,6 +479,10 @@ impl SourceMonitor {
 pub struct ReadAheadSource {
     shared: Arc<SharedRing>,
     workers: Vec<JoinHandle<()>>,
+    // A fixed-length HTTP stream can answer a size query without
+    // moving the worker or evicting the opening range.
+    http_len: Option<u64>,
+    at_http_end: bool,
     /// True when the underlying source has a prompt cancel hook (such as
     /// [`ByteSource::cancel`]), so [`Drop`] joins the worker cleanly even if it
     /// was in I/O.
@@ -481,12 +491,16 @@ pub struct ReadAheadSource {
 
 impl ReadAheadSource {
     pub fn new(reader: Box<dyn ReadSeekSend>) -> Self {
-        Self::new_inner(reader, true, None, false, READ_RETRY_BUDGET)
+        Self::new_inner(reader, true, None, false, READ_RETRY_BUDGET, RING_CAPACITY)
+    }
+
+    fn new_file(reader: Box<dyn ReadSeekSend>) -> Self {
+        Self::new_inner(reader, true, None, false, READ_RETRY_BUDGET, FILE_CAPACITY)
     }
 
     #[cfg(test)]
     fn with_retry_budget(reader: Box<dyn ReadSeekSend>, retry_budget: Duration) -> Self {
-        Self::new_inner(reader, true, None, false, retry_budget)
+        Self::new_inner(reader, true, None, false, retry_budget, RING_CAPACITY)
     }
 
     /// Wraps a host-provided [`ByteSource`] with read-ahead buffering and wires
@@ -498,9 +512,9 @@ impl ReadAheadSource {
         let on_stop: StopHook = Arc::new(move || cancel_target.cancel());
         let Some(size) = source.size() else {
             let reader: Box<dyn ReadSeekSend> = Box::new(ByteSourceReader { source, pos: 0 });
-            return Self::new_inner(reader, false, Some(on_stop), true, READ_RETRY_BUDGET);
+            return Self::new_inner(reader, false, Some(on_stop), true, READ_RETRY_BUDGET, RING_CAPACITY);
         };
-        let shared = SharedRing::new(true, Some(on_stop), Some(Blocks::new(size)));
+        let shared = SharedRing::new(true, Some(on_stop), Some(Blocks::new(size)), RING_CAPACITY);
         let workers = (0..BLOCK_FETCHERS)
             .map(|_| {
                 let source = Arc::clone(&source);
@@ -513,12 +527,14 @@ impl ReadAheadSource {
         Self {
             shared,
             workers,
+            http_len: None,
+            at_http_end: false,
             join_on_stop: true,
         }
     }
 
     fn new_live(reader: Box<dyn ReadSeekSend>, on_stop: StopHook) -> Self {
-        Self::new_inner(reader, false, Some(on_stop), false, READ_RETRY_BUDGET)
+        Self::new_inner(reader, false, Some(on_stop), false, READ_RETRY_BUDGET, RING_CAPACITY)
     }
 
     fn new_inner(
@@ -527,8 +543,9 @@ impl ReadAheadSource {
         on_stop: Option<StopHook>,
         join_on_stop: bool,
         retry_budget: Duration,
+        capacity: usize,
     ) -> Self {
-        let shared = SharedRing::new(seekable, on_stop, None);
+        let shared = SharedRing::new(seekable, on_stop, None, capacity);
         let shared_clone = Arc::clone(&shared);
         let worker = spawn_worker("peartube-source-readahead", move || {
             worker_loop(reader, shared_clone, retry_budget)
@@ -536,6 +553,8 @@ impl ReadAheadSource {
         Self {
             shared,
             workers: vec![worker],
+            http_len: None,
+            at_http_end: false,
             join_on_stop,
         }
     }
@@ -598,6 +617,9 @@ impl Read for ReadAheadSource {
                 break Err(stopped_error());
             }
 
+            if self.at_http_end {
+                break Ok(0);
+            }
             if state.cur_pos < state.head_pos {
                 let available = (state.head_pos - state.cur_pos) as usize;
                 let to_read = buf.len().min(available);
@@ -615,8 +637,7 @@ impl Read for ReadAheadSource {
                 // `REFILL_HYSTERESIS` (1 MiB) so we neither ping-pong the ring
                 // mutex on tiny header reads nor sit idle for 8.5 MiB (~34 s)
                 // waiting for `keep` behind `cur_pos` to fill first.
-                let keep = (state.capacity / 8) as u64;
-                let max_ahead = (state.capacity as u64).saturating_sub(keep);
+                let max_ahead = (state.capacity - HISTORY) as u64;
                 let refill = (REFILL_HYSTERESIS as u64).min(max_ahead);
                 let ahead = state.head_pos.saturating_sub(state.cur_pos);
                 if max_ahead.saturating_sub(ahead) >= refill {
@@ -639,7 +660,9 @@ impl Read for ReadAheadSource {
                 self.shared.set_starved(&mut state, true);
                 continue;
             }
-            self.shared.consumer_cv.wait_for(&mut state, Duration::from_millis(100));
+            self.shared
+                .consumer_cv
+                .wait_for(&mut state, Duration::from_millis(100));
         };
         self.shared.set_starved(&mut state, false);
         result
@@ -647,7 +670,51 @@ impl Read for ReadAheadSource {
 }
 
 impl Seek for ReadAheadSource {
-    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+    fn seek(&mut self, mut pos: SeekFrom) -> std::io::Result<u64> {
+        if let Some(len) = self.http_len {
+            let query = self.at_http_end && matches!(pos, SeekFrom::Current(0));
+            let relative = match pos {
+                SeekFrom::End(d) => Some(d),
+                SeekFrom::Current(d) if self.at_http_end => Some(d),
+                _ => None,
+            };
+            if let Some(d) = relative {
+                let at = len.checked_add_signed(d).ok_or_else(|| {
+                    if self.shared.state.lock().stop {
+                        stopped_error()
+                    } else {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek out of range")
+                    }
+                })?;
+                pos = SeekFrom::Start(at);
+            }
+            if let SeekFrom::Start(at) = pos
+                && at >= len
+            {
+                let state = self.shared.state.lock();
+                if state.stop {
+                    return Err(stopped_error());
+                }
+                if at > len {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "seek past end",
+                    ));
+                }
+                if query || state.fatal_error.is_none() {
+                    self.at_http_end = true;
+                    return Ok(len);
+                }
+            }
+        }
+        let at = self.seek_reader(pos)?;
+        self.at_http_end = false;
+        Ok(at)
+    }
+}
+
+impl ReadAheadSource {
+    fn seek_reader(&self, pos: SeekFrom) -> std::io::Result<u64> {
         let mut state = self.shared.state.lock();
         if state.stop {
             return Err(stopped_error());
@@ -659,7 +726,10 @@ impl Seek for ReadAheadSource {
         let target = match pos {
             SeekFrom::Start(n) => Some(n),
             SeekFrom::Current(d) => Some(state.cur_pos.checked_add_signed(d).ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "relative seek out of range")
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "relative seek out of range",
+                )
             })?),
             SeekFrom::End(_) => None,
         };
@@ -739,12 +809,14 @@ impl Seek for ReadAheadSource {
             };
             state.forward_target = None;
             self.shared.set_starved(&mut state, false);
+            // The callback runs unlocked and can stop the source even
+            // after the requested range arrived.
+            if state.stop {
+                return Err(stopped_error());
+            }
             if drained {
                 self.shared.worker_cv.notify_one();
                 return Ok(target_pos);
-            }
-            if state.stop {
-                return Err(stopped_error());
             }
             if target_pos >= state.tail_pos && target_pos <= state.head_pos {
                 state.cur_pos = target_pos;
@@ -788,11 +860,7 @@ impl Seek for ReadAheadSource {
     }
 }
 
-fn worker_loop(
-    mut reader: Box<dyn ReadSeekSend>,
-    shared: Arc<SharedRing>,
-    retry_budget: Duration,
-) {
+fn worker_loop(mut reader: Box<dyn ReadSeekSend>, shared: Arc<SharedRing>, retry_budget: Duration) {
     let mut failure_start: Option<std::time::Instant> = None;
     let mut backoff = Duration::from_millis(50);
     let mut temp_buf = vec![0u8; CHUNK_SIZE];
@@ -844,13 +912,17 @@ fn worker_loop(
         }
 
         if state.suspended {
-            shared.worker_cv.wait_for(&mut state, Duration::from_millis(100));
+            shared
+                .worker_cv
+                .wait_for(&mut state, Duration::from_millis(100));
             continue;
         }
 
         if state.eof {
             // EOF stands until a seek or a reset; nothing to read.
-            shared.worker_cv.wait_for(&mut state, Duration::from_millis(100));
+            shared
+                .worker_cv
+                .wait_for(&mut state, Duration::from_millis(100));
             continue;
         }
 
@@ -861,13 +933,10 @@ fn worker_loop(
             continue;
         }
 
-        // Keep 1/8 of the ring (~8 MiB) warm behind the consumer's tongue so
-        // Cluster CRC probes and MP4 chunk interleaves never fall off the tail,
-        // and reserve that 1/8 ahead-cap (`max_ahead = capacity - keep`) so the
-        // worker resumes reading after only `REFILL_HYSTERESIS` (1 MiB) of
-        // consumer advance instead of sitting idle for 8.5 MiB (~34 s).
-        let keep = (state.capacity / 8) as u64;
-        let max_ahead = (state.capacity as u64).saturating_sub(keep);
+        // Reserve history even on the initial fill. The first refill
+        // can then start after only REFILL_HYSTERESIS bytes of progress.
+        let keep = HISTORY as u64;
+        let max_ahead = (state.capacity - HISTORY) as u64;
         let refill = (REFILL_HYSTERESIS as u64).min(max_ahead);
         let ahead = state.head_pos.saturating_sub(state.cur_pos);
         let forward_need = state
@@ -882,7 +951,9 @@ fn worker_loop(
             refilling = true;
         }
         if !refilling {
-            shared.worker_cv.wait_for(&mut state, Duration::from_millis(100));
+            shared
+                .worker_cv
+                .wait_for(&mut state, Duration::from_millis(100));
             continue;
         }
         if state.cur_pos > state.tail_pos.saturating_add(keep) {
@@ -892,7 +963,9 @@ fn worker_loop(
         }
         let buffered = (state.head_pos - state.tail_pos) as usize;
         if buffered >= state.capacity {
-            shared.worker_cv.wait_for(&mut state, Duration::from_millis(100));
+            shared
+                .worker_cv
+                .wait_for(&mut state, Duration::from_millis(100));
             continue;
         }
 
@@ -989,7 +1062,11 @@ fn worker_loop(
                     failure_start = Some(std::time::Instant::now());
                 }
                 let elapsed = failure_start.unwrap().elapsed();
-                if !is_suspended && elapsed >= retry_budget {
+                // A refused range cannot be recovered by reconnecting at
+                // the same offset. Park until an explicit seek or stop.
+                if e.kind() == std::io::ErrorKind::Unsupported
+                    || (!is_suspended && elapsed >= retry_budget)
+                {
                     state.fatal_error = Some(e.to_string());
                     shared.consumer_cv.notify_all();
                 } else {
@@ -1020,11 +1097,15 @@ fn read_blocks(
         let blocks = state.blocks.as_mut().expect("a block source");
         let index = pos / BLOCK_SIZE;
         let at = (pos % BLOCK_SIZE) as usize;
-        let copied = blocks.map.get_mut(&index).filter(|block| at < block.data.len()).map(|block| {
-            let n = buf.len().min(block.data.len() - at);
-            buf[..n].copy_from_slice(&block.data[at..at + n]);
-            n
-        });
+        let copied = blocks
+            .map
+            .get_mut(&index)
+            .filter(|block| at < block.data.len())
+            .map(|block| {
+                let n = buf.len().min(block.data.len() - at);
+                buf[..n].copy_from_slice(&block.data[at..at + n]);
+                n
+            });
         if let Some(n) = copied {
             blocks.clock += 1;
             let used = blocks.clock;
@@ -1050,7 +1131,9 @@ fn read_blocks(
             shared.set_starved(state, true);
             continue;
         }
-        shared.consumer_cv.wait_for(state, Duration::from_millis(100));
+        shared
+            .consumer_cv
+            .wait_for(state, Duration::from_millis(100));
     };
     shared.set_starved(state, false);
     result
@@ -1071,7 +1154,10 @@ fn seek_blocks(
         SeekFrom::End(d) => i128::from(size) + i128::from(d),
     };
     let target = u64::try_from(target).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek out of range of ByteSource")
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "seek out of range of ByteSource",
+        )
     })?;
     // A seek is the reader's retry: a parked error clears and failed
     // requests go out again at once.
@@ -1095,12 +1181,18 @@ fn fetch_loop(source: Arc<dyn ByteSource>, shared: Arc<SharedRing>, retry_budget
             None
         } else {
             let cur_pos = state.cur_pos;
-            state.blocks.as_mut().expect("a block source").start_fetch(cur_pos)
+            state
+                .blocks
+                .as_mut()
+                .expect("a block source")
+                .start_fetch(cur_pos)
         };
         let Some((index, from, len)) = job else {
             let wake = state.blocks.as_ref().and_then(|blocks| blocks.retry_at);
             let deadline = Instant::now() + Duration::from_millis(100);
-            shared.worker_cv.wait_until(&mut state, wake.map_or(deadline, |at| at.min(deadline)));
+            shared
+                .worker_cv
+                .wait_until(&mut state, wake.map_or(deadline, |at| at.min(deadline)));
             continue;
         };
         let got = MutexGuard::unlocked(&mut state, || source.read_at(from, &mut buf[..len]));
@@ -1132,7 +1224,11 @@ fn source_io<T>(state: &mut MutexGuard<'_, RingState>, call: impl FnOnce() -> T)
 /// fragment. `None` when `url` names no `.idx`.
 pub fn vobsub_stream_url(url: &str) -> Option<String> {
     let http = url.starts_with("http://") || url.starts_with("https://");
-    let end = if http { url.find(['?', '#']).unwrap_or(url.len()) } else { url.len() };
+    let end = if http {
+        url.find(['?', '#']).unwrap_or(url.len())
+    } else {
+        url.len()
+    };
     let (path, rest) = url.split_at(end);
     let at = path.len().checked_sub(4)?;
     let ext = path.get(at..)?;
@@ -1151,8 +1247,13 @@ pub fn vobsub_stream_url(url: &str) -> Option<String> {
 /// are satisfied out of the 64 MiB ring buffer in RAM, while `SeekFrom::End(_)`
 /// returns `Unsupported` so MPEG-TS demuxes sequentially with live/unknown duration.
 enum StreamBodyMode {
-    Chunked { remaining_in_chunk: usize, done: bool },
-    Fixed { remaining: u64 },
+    Chunked {
+        remaining_in_chunk: usize,
+        done: bool,
+    },
+    Fixed {
+        remaining: u64,
+    },
     UntilEof,
 }
 
@@ -1219,6 +1320,7 @@ impl StreamingHttpSource {
                 })?;
 
             let mut chunked = false;
+            let mut encoded = false;
             let mut content_length: Option<u64> = None;
             let mut location: Option<String> = None;
             let mut header_count = 0usize;
@@ -1242,6 +1344,8 @@ impl StreamingHttpSource {
                         && val.to_ascii_lowercase().contains("chunked")
                     {
                         chunked = true;
+                    } else if key.eq_ignore_ascii_case("content-encoding") {
+                        encoded |= val.split(',').any(|v| !v.trim().eq_ignore_ascii_case("identity"));
                     } else if key.eq_ignore_ascii_case("content-length") {
                         content_length = val.parse::<u64>().ok();
                     } else if key.eq_ignore_ascii_case("location") {
@@ -1261,8 +1365,14 @@ impl StreamingHttpSource {
                     "live HTTP stream returned status {status}"
                 )));
             }
+            if encoded {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                    "live HTTP stream has non-identity Content-Encoding"));
+            }
 
-            reader.get_ref().set_read_timeout(Some(LIVE_HTTP_PER_READ_TIMEOUT))?;
+            reader
+                .get_ref()
+                .set_read_timeout(Some(LIVE_HTTP_PER_READ_TIMEOUT))?;
             let shutdown_sock = reader.get_ref().try_clone()?;
             let stop_hook: StopHook = Arc::new(move || {
                 let _ = shutdown_sock.shutdown(Shutdown::Both);
@@ -1383,12 +1493,12 @@ fn parse_plain_http_url(url: &str) -> std::io::Result<(String, String, u16, Stri
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "expected http:// URL")
     })?;
     let without_frag = rest.split('#').next().unwrap_or(rest);
-    let (authority, target) = match without_frag.find('/') {
+    let (authority, target) = match without_frag.find(['/', '?']) {
+        Some(idx) if without_frag.as_bytes()[idx] == b'?' => {
+            (&without_frag[..idx], format!("/{}", &without_frag[idx..]))
+        }
         Some(idx) => (&without_frag[..idx], without_frag[idx..].to_owned()),
-        None => match without_frag.find('?') {
-            Some(idx) => (&without_frag[..idx], format!("/{}", &without_frag[idx..])),
-            None => (without_frag, "/".to_owned()),
-        },
+        None => (without_frag, "/".to_owned()),
     };
     if authority.is_empty() {
         return Err(std::io::Error::new(
@@ -1422,30 +1532,13 @@ fn parse_plain_http_url(url: &str) -> std::io::Result<(String, String, u16, Stri
 }
 
 fn resolve_http_redirect(base_url: &str, location: &str) -> std::io::Result<String> {
-    if location.starts_with("http://") {
-        return Ok(location.to_owned());
-    }
-    let (_, authority, _, _) = parse_plain_http_url(base_url)?;
-    if location.starts_with("//") {
-        return Ok(format!("http:{location}"));
-    }
-    if location.starts_with('/') {
-        return Ok(format!("http://{authority}{location}"));
-    }
-    Ok(format!("http://{authority}/{location}"))
-}
-
-fn should_try_streaming_http_fallback(url: &str, err: &oxideav_core::error::Error) -> bool {
-    if !url.starts_with("http://") {
-        return false;
-    }
-    if matches!(err, oxideav_core::error::Error::Unsupported(_)) {
-        return true;
-    }
-    let msg = err.to_string();
-    msg.contains("answered 200")
-        || msg.contains("missing Content-Length")
-        || msg.contains("Accept-Ranges")
+    use oxideav_http::uri::UriRef;
+    // Use the same resolution as the range probe, including path merges,
+    // query-only references and dot segments. Never send a fragment.
+    let base = UriRef::parse_lenient(base_url).map_err(std::io::Error::other)?;
+    let reference = UriRef::parse(location).map_err(std::io::Error::other)?;
+    let target = base.resolve(&reference).map_err(std::io::Error::other)?;
+    Ok(target.without_fragment().to_string())
 }
 
 fn http_source_config() -> oxideav_http::HttpConfig {
@@ -1472,20 +1565,22 @@ fn http_source_config() -> oxideav_http::HttpConfig {
 pub fn open_source(url: &str) -> std::io::Result<ReadAheadSource> {
     if url.starts_with("http://") || url.starts_with("https://") {
         let cfg = http_source_config();
-        match oxideav_http::HttpSource::open_with_config(url, &cfg) {
-            Ok(http) => Ok(ReadAheadSource::new(Box::new(http))),
-            Err(e) if should_try_streaming_http_fallback(url, &e) => {
+        match oxideav_http::HttpSource::open_range_first(url, &cfg) {
+            Ok(http) => {
+                let len = http.len();
+                let mut source = ReadAheadSource::new(Box::new(http));
+                source.http_len = Some(len);
+                Ok(source)
+            }
+            Err(oxideav_core::error::Error::Unsupported(_)) if url.starts_with("http://") => {
                 let (live, stop_hook) = StreamingHttpSource::open(url)?;
                 Ok(ReadAheadSource::new_live(Box::new(live), stop_hook))
             }
             Err(e) => Err(std::io::Error::other(e.to_string())),
         }
-    } else if let Some(path) = url.strip_prefix("file://") {
-        let file = std::fs::File::open(path)?;
-        Ok(ReadAheadSource::new(Box::new(file)))
     } else {
-        let file = std::fs::File::open(url)?;
-        Ok(ReadAheadSource::new(Box::new(file)))
+        let file = std::fs::File::open(url.strip_prefix("file://").unwrap_or(url))?;
+        Ok(ReadAheadSource::new_file(Box::new(file)))
     }
 }
 
@@ -1508,7 +1603,8 @@ mod tests {
             self.reads += 1;
             if self.reads == 2 {
                 self.entered.send(()).unwrap();
-                self.release.recv_timeout(Duration::from_secs(5))
+                self.release
+                    .recv_timeout(Duration::from_secs(5))
                     .map_err(std::io::Error::other)?;
             }
             let count = out.len().min(16);
@@ -1523,12 +1619,70 @@ mod tests {
     }
 
     #[test]
+    fn http_index_return_does_not_splice_an_unvalidated_prefix_into_a_new_body() {
+        struct Versioned(GatedReader);
+        impl Read for Versioned {
+            fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(dst)
+            }
+        }
+        impl Seek for Versioned {
+            fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+                let at = self.0.seek(from)?;
+                if at == 8 {
+                    // Same URL and length but a different representation.
+                    self.0.bytes.get_mut()[..32].fill(b'B');
+                }
+                Ok(at)
+            }
+        }
+        let (entered, pending) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let mut payload = vec![b'A'; FORWARD_DRAIN_MAX as usize + 96];
+        let end = payload.len();
+        payload[end - 4..].copy_from_slice(b"Cues");
+        let mut source = ReadAheadSource::new(Box::new(Versioned(GatedReader {
+            bytes: Cursor::new(payload),
+            reads: 0,
+            entered,
+            release: gate,
+        })));
+        source.http_len = Some(end as u64);
+        let mut first = [0; 8];
+        source.read_exact(&mut first).unwrap();
+        assert_eq!(&first, b"AAAAAAAA");
+        pending.recv_timeout(Duration::from_secs(5)).unwrap();
+        let shared = Arc::clone(&source.shared);
+        let read = std::thread::spawn(move || {
+            source.seek(SeekFrom::End(-4)).unwrap();
+            let mut index = [0; 4];
+            source.read_exact(&mut index).unwrap();
+            assert_eq!(&index, b"Cues");
+            source.seek(SeekFrom::Start(8)).unwrap();
+            let mut bytes = [0; 24];
+            source.read_exact(&mut bytes).unwrap();
+            bytes
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut state = shared.state.lock();
+        while state.seek_req.is_none() {
+            assert!(Instant::now() < deadline);
+            shared.worker_cv.wait_until(&mut state, deadline);
+        }
+        drop(state);
+        release.send(()).unwrap();
+        assert_eq!(read.join().unwrap(), [b'B'; 24]);
+    }
+
+    #[test]
     fn relative_seek_outside_read_ahead_uses_consumer_position() {
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let mut source = ReadAheadSource::new(Box::new(GatedReader {
             bytes: Cursor::new((0..=255).collect()),
-            reads: 0, entered: entered_tx, release: release_rx,
+            reads: 0,
+            entered: entered_tx,
+            release: release_rx,
         }));
         source.read_exact(&mut [0]).unwrap();
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1554,7 +1708,9 @@ mod tests {
 
     fn read_past_full_window(start: u64) {
         let length = start as usize + RING_CAPACITY + CHUNK_SIZE + 13;
-        let bytes = (0..length).map(|offset| (offset % 251) as u8).collect::<Vec<_>>();
+        let bytes = (0..length)
+            .map(|offset| (offset % 251) as u8)
+            .collect::<Vec<_>>();
         let mut source = ReadAheadSource::new(Box::new(Cursor::new(bytes)));
         let monitor = source.monitor();
         let (finished_tx, finished_rx) = mpsc::channel();
@@ -1583,7 +1739,12 @@ mod tests {
         // leave a reader and its prefetch worker blocked after the watchdog.
         monitor.stop();
         reader.join().unwrap();
-        assert_eq!(result.expect("read-ahead stalled at a full window").unwrap(), length as u64);
+        assert_eq!(
+            result
+                .expect("read-ahead stalled at a full window")
+                .unwrap(),
+            length as u64
+        );
     }
 
     #[test]
@@ -1611,6 +1772,35 @@ mod tests {
     }
 
     #[test]
+    fn file_prefetch_is_bounded_and_rewind_survives_wraparound() {
+        let mut bytes = vec![0; HISTORY * 3 + 13];
+        let back = HISTORY + 13;
+        bytes[back..back + 4].copy_from_slice(b"back");
+        bytes[back + HISTORY..back + HISTORY + 4].copy_from_slice(b"here");
+        let mut source = ReadAheadSource::new_file(Box::new(Cursor::new(bytes)));
+        let shared = Arc::clone(&source.shared);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        {
+            let mut state = shared.state.lock();
+            while !state.eof && state.head_pos < (state.capacity - HISTORY) as u64 {
+                assert!(!shared.consumer_cv.wait_until(&mut state, deadline).timed_out());
+            }
+            assert!(state.head_pos <= HISTORY as u64, "speculative reads: {}", state.head_pos);
+        }
+        let pos = (back + HISTORY) as u64;
+        let mut sink = std::io::sink();
+        assert_eq!(std::io::copy(&mut source.by_ref().take(pos), &mut sink).unwrap(), pos);
+        assert!(shared.state.lock().tail_pos <= back as u64);
+        assert_eq!(source.seek(SeekFrom::Current(-(HISTORY as i64))).unwrap(), back as u64);
+        let mut word = [0; 4];
+        source.read_exact(&mut word).unwrap();
+        assert_eq!(&word, b"back");
+        source.seek(SeekFrom::Start(pos)).unwrap();
+        source.read_exact(&mut word).unwrap();
+        assert_eq!(&word, b"here");
+    }
+
+    #[test]
     fn ring_resumes_reading_after_refill_hysteresis_while_preserving_tail_keep() {
         let keep = RING_CAPACITY / 8;
         let max_ahead = RING_CAPACITY - keep;
@@ -1628,7 +1818,11 @@ mod tests {
                 assert_eq!(state.tail_pos, 0);
                 break;
             }
-            assert!(Instant::now() < deadline, "initial fill timed out at {}", state.head_pos);
+            assert!(
+                Instant::now() < deadline,
+                "initial fill timed out at {}",
+                state.head_pos
+            );
             drop(state);
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1729,7 +1923,9 @@ mod tests {
         let http = oxideav_http::HttpSource::open_with_config(&url, &cfg).expect("open");
         let mut source = ReadAheadSource::new(Box::new(http));
         let mut out = [0u8; 16];
-        source.read_exact(&mut out).expect("read_ahead must recover from stalled socket");
+        source
+            .read_exact(&mut out)
+            .expect("read_ahead must recover from stalled socket");
         assert_eq!(&out, b"ABCDEFGHIJKLMNOP");
 
         let _ = done_tx.send(());
@@ -1737,7 +1933,216 @@ mod tests {
     }
 
     #[test]
+    fn http_eof_position_query_does_not_restart_a_failed_reader() {
+        struct BrokenRange(mpsc::Receiver<()>);
+        impl Read for BrokenRange {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                let _ = self.0.recv_timeout(Duration::from_secs(2));
+                Err(std::io::ErrorKind::ConnectionReset.into())
+            }
+        }
+        impl Seek for BrokenRange {
+            fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+                Err(std::io::Error::other("no reconnect on a position query"))
+            }
+        }
+        let (gate, start) = mpsc::channel();
+        let mut src =
+            ReadAheadSource::with_retry_budget(Box::new(BrokenRange(start)), Duration::ZERO);
+        src.http_len = Some(1_000_000);
+        src.seek(SeekFrom::End(0)).unwrap();
+        drop(gate);
+        wait_for_fatal_error(&src.shared, Duration::from_secs(2));
+        assert_eq!(src.stream_position().unwrap(), 1_000_000);
+        assert!(src.shared.state.lock().fatal_error.is_some());
+        // An explicit seek, even to the same offset, must try the worker.
+        assert!(src.seek(SeekFrom::End(0)).is_err());
+        assert!(src.seek(SeekFrom::Start(1_000_000)).is_err());
+        assert!(src.seek(SeekFrom::Start(1)).is_err());
+        assert_eq!(src.stream_position().unwrap(), 1_000_000);
+    }
+
+    #[test]
+    fn http_ignored_nonzero_range_parks_until_a_new_seek() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/movie", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for offset in [0, 4, 0] {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut req = String::new();
+                let mut r = BufReader::new(&sock);
+                while !req.ends_with("\r\n\r\n") {
+                    assert_ne!(r.read_line(&mut req).unwrap(), 0);
+                }
+                assert!(
+                    req.to_ascii_lowercase()
+                        .contains(&format!("range: bytes={offset}-"))
+                );
+                if offset == 0 {
+                    sock.write_all(
+                        b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\n\
+                        Content-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+                    )
+                    .unwrap();
+                } else {
+                    sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        let mut src = open_source(&url).unwrap();
+        let mut buf = [0; 10];
+        src.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"0123456789");
+        // An HTTP length query alone keeps the ring. Ask the underlying
+        // worker to seek to EOF so the next read needs a fresh range.
+        assert_eq!(src.seek_reader(SeekFrom::End(0)).unwrap(), 10);
+        src.seek(SeekFrom::Start(4)).unwrap();
+        wait_for_fatal_error(&src.shared, Duration::from_secs(2));
+        assert!(
+            src.read(&mut buf)
+                .unwrap_err()
+                .to_string()
+                .contains("ignored Range")
+        );
+        src.seek(SeekFrom::Start(0)).unwrap();
+        buf.fill(0);
+        src.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"0123456789");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn http_length_checks_keep_the_first_range_buffered() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/video.mkv", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = String::new();
+            let mut r = BufReader::new(&sock);
+            while !req.ends_with("\r\n\r\n") {
+                assert_ne!(r.read_line(&mut req).unwrap(), 0);
+            }
+            assert!(req.starts_with("GET "));
+            assert!(req.to_ascii_lowercase().contains("range: bytes=0-"));
+            sock.write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\n\
+                             Content-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+            )
+            .unwrap();
+        });
+        let mut src = open_source(&url).unwrap();
+        let mut b = [0; 3];
+        src.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"012");
+        server.join().unwrap();
+        assert_eq!(src.seek(SeekFrom::End(0)).unwrap(), 10);
+        assert_eq!(src.read(&mut b).unwrap(), 0);
+        assert!(src.seek(SeekFrom::Current(-11)).is_err());
+        assert!(src.seek(SeekFrom::End(1)).is_err());
+        assert_eq!(src.stream_position().unwrap(), 10);
+        assert_eq!(src.seek(SeekFrom::Current(-3)).unwrap(), 7);
+        src.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"789");
+        src.seek(SeekFrom::End(0)).unwrap();
+        src.seek(SeekFrom::Start(3)).unwrap();
+        src.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"345");
+        src.seek(SeekFrom::End(0)).unwrap();
+        src.monitor().stop();
+        assert!(src.read(&mut b).is_err());
+        for pos in [
+            SeekFrom::Current(0),
+            SeekFrom::Current(-11),
+            SeekFrom::End(-11),
+        ] {
+            assert_eq!(
+                src.seek(pos).unwrap_err().to_string(),
+                stopped_error().to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn http_coded_media_never_reaches_the_sequential_reader() {
+        let coded = "Content-Encoding: identity\r\nContent-Encoding: gzip, identity";
+        for live in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/Accept-Ranges", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let mut responses = Vec::new();
+                if live {
+                    responses.push("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nLIVE".to_string());
+                    responses.push("HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n".to_string());
+                }
+                let status = if live { "200 OK" } else { "206 Partial Content\r\nContent-Range: bytes 0-3/4" };
+                responses.push(format!("HTTP/1.1 {status}\r\n{coded}\r\nContent-Length: 4\r\nConnection: close\r\n\r\njunk"));
+                for response in responses {
+                    let (mut sock, _) = listener.accept().unwrap();
+                    let mut req = String::new();
+                    let mut reader = BufReader::new(&sock);
+                    while !req.ends_with("\r\n\r\n") {
+                        assert_ne!(reader.read_line(&mut req).unwrap(), 0);
+                    }
+                    sock.write_all(response.as_bytes()).unwrap();
+                }
+            });
+            let err = open_source(&url).err().expect("coded data must be refused");
+            server.join().unwrap();
+            assert!(err.to_string().contains("Content-Encoding"), "{err}");
+        }
+    }
+
+    #[test]
+    fn http_live_fallback_follows_the_same_relative_target_as_the_range_probe() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/dir/start", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for method in ["GET", "HEAD", "GET"] {
+                for path in ["/dir/start", "/dir/live?c=1"] {
+                    let (mut sock, _) = listener.accept().unwrap();
+                    let mut req = String::new();
+                    let mut reader = BufReader::new(&sock);
+                    while !req.ends_with("\r\n\r\n") {
+                        assert_ne!(reader.read_line(&mut req).unwrap(), 0);
+                    }
+                    assert!(req.starts_with(&format!("{method} {path} ")), "{req}");
+                    let response = if path == "/dir/start" {
+                        "HTTP/1.1 302 Found\r\nLocation: live?c=1#part\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if method == "HEAD" {
+                        "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nLIVE\r\n0\r\n\r\n"
+                    };
+                    sock.write_all(response.as_bytes()).unwrap();
+                }
+            }
+        });
+        let mut src = open_source(&url).unwrap();
+        let mut data = [0; 4];
+        src.read_exact(&mut data).unwrap();
+        assert_eq!(&data, b"LIVE");
+        server.join().unwrap();
+        let target = resolve_http_redirect("http://example.org/dir/start", "//example.org?q=/live").unwrap();
+        let (_, authority, _, path) = parse_plain_http_url(&target).unwrap();
+        assert_eq!(authority, "example.org");
+        assert_eq!(path, "/?q=/live");
+    }
+
+    #[test]
     fn open_source_falls_back_to_chunked_200_live_http_stream() {
+        for head in [
+            &b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"[..],
+            &b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"[..],
+            &b""[..],
+        ] {
+            check_live_after_head(head);
+        }
+    }
+
+    fn check_live_after_head(head: &'static [u8]) {
         use std::io::Write;
         use std::net::TcpListener;
 
@@ -1748,20 +2153,23 @@ mod tests {
         let server = std::thread::spawn(move || {
             for step in 0..3 {
                 let (mut sock, _) = listener.accept().expect("accept");
-                let mut req_buf = [0u8; 4096];
-                let n = sock.read(&mut req_buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&req_buf[..n]);
-                if req.starts_with("HEAD ") {
-                    let _ = sock.write_all(
-                        b"HTTP/1.1 200 OK\r\n\
-                          Content-Type: video/mp2t\r\n\
-                          Connection: close\r\n\
-                          \r\n",
-                    );
-                    let _ = sock.flush();
-                } else if step == 1 {
-                    // Range probe GET answered with 200 OK (ignored Range) — causes HttpSource
-                    // to reject and open_source to fall back to StreamingHttpSource.
+                let mut req = String::new();
+                let mut reader = BufReader::new(&sock);
+                while !req.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut req).unwrap(), 0);
+                }
+                assert_eq!(
+                    req.to_ascii_lowercase().contains("range: bytes=0-"),
+                    step == 0
+                );
+                if step == 1 {
+                    assert!(req.starts_with("HEAD "));
+                    sock.write_all(head).unwrap();
+                    continue;
+                }
+                assert!(req.starts_with("GET "));
+                if step == 0 {
+                    // An ignored range is not enough to distinguish live from finite.
                     let _ = sock.write_all(
                         b"HTTP/1.1 200 OK\r\n\
                           Content-Type: video/mp2t\r\n\
@@ -1869,10 +2277,7 @@ mod tests {
         assert_eq!(tail, payload[payload.len() - 100..]);
 
         // Negative seek must fail with InvalidInput.
-        assert_eq!(
-            ra.seek(SeekFrom::Start(0)).expect("seek start"),
-            0
-        );
+        assert_eq!(ra.seek(SeekFrom::Start(0)).expect("seek start"), 0);
         let err = ra.seek(SeekFrom::Current(-1)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
@@ -2172,6 +2577,39 @@ mod tests {
         );
         source.read_exact(&mut got).unwrap();
         assert_eq!(&got, &payload[128..136]);
+    }
+
+    #[test]
+    fn http_end_seek_reports_a_stop_from_the_resume_callback() {
+        struct Gated(Cursor<Vec<u8>>, mpsc::Receiver<()>);
+        impl Read for Gated {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.position() == 0 {
+                    self.1
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(std::io::Error::other)?;
+                }
+                self.0.read(buf)
+            }
+        }
+        impl Seek for Gated {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.0.seek(pos)
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let mut source = ReadAheadSource::new(Box::new(Gated(Cursor::new(vec![1; 64]), rx)));
+        source.http_len = Some(64);
+        let weak = Arc::downgrade(&source.shared);
+        source.monitor().on_starved(move |waiting| {
+            if waiting {
+                tx.send(()).unwrap();
+            } else {
+                drop(weak.upgrade().unwrap().stop());
+            }
+        });
+        let err = source.seek(SeekFrom::End(-1)).unwrap_err();
+        assert_eq!(err.to_string(), stopped_error().to_string());
     }
 
     #[test]
@@ -2601,10 +3039,7 @@ mod tests {
                 }
                 if !self.release_reads.load(Ordering::Acquire) && self.pos >= self.initial_cap {
                     std::thread::sleep(Duration::from_millis(5));
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        "gated",
-                    ));
+                    return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "gated"));
                 }
                 let limit = if self.release_reads.load(Ordering::Acquire) {
                     self.data.len()
@@ -2697,9 +3132,14 @@ mod tests {
 
         // Existing cursor must remain at 32 KiB, and a newer in-ring seek to
         // 16 KiB must succeed and never be overwritten by worker realignment.
-        assert_eq!(source.stream_position().expect("pos after failed seek"), 32 * 1024);
         assert_eq!(
-            source.seek(SeekFrom::Start(16 * 1024)).expect("in-ring seek"),
+            source.stream_position().expect("pos after failed seek"),
+            32 * 1024
+        );
+        assert_eq!(
+            source
+                .seek(SeekFrom::Start(16 * 1024))
+                .expect("in-ring seek"),
             16 * 1024
         );
 
