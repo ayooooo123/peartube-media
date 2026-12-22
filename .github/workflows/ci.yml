@@ -57,6 +57,10 @@ jobs:
         run: |
           set -o pipefail
           cargo test -p hevc-packets 2>&1 | tee /dev/stderr | grep -E '^test result: ok\. [1-9][0-9]* passed'
+      - name: Run MPEG-4 frame-MD5 fixture tests
+        run: |
+          set -o pipefail
+          cargo test -p check-mpeg4 --test frame_md5 2>&1 | tee /dev/stderr | grep -E '^test result: ok\. [1-9][0-9]* passed'
       - name: Run Android audio clock tracker tests
         run: cargo test -p player --test android_clock
       - name: Run Android HDR colour, subtitle and software surface policy tests

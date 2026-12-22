@@ -5,9 +5,22 @@
 
 #![forbid(unsafe_code)]
 
+use oxideav_core::RuntimeContext;
 #[cfg(feature = "android")]
 use oxideav_core::{CodecCapabilities, CodecId, CodecInfo, CodecTag};
-use oxideav_core::RuntimeContext;
+
+/// The MPEG-4 Part 2 decoder in ecosystem-compat mode: its inverse transform
+/// follows the stream (FFmpeg's C simple IDCT for unsigned streams, the XviD
+/// IDCT after an XviD user-data signature) and the other observed ecosystem
+/// clauses apply, so real files decode as FFmpeg's default does.
+#[cfg(feature = "android")]
+fn make_mpeg4video_decoder(
+    params: &oxideav_core::CodecParameters,
+) -> oxideav_core::Result<Box<dyn oxideav_core::Decoder>> {
+    let mut params = params.clone();
+    params.options.insert("ecosystem-compat", "true");
+    oxideav_mpeg4video::make_decoder(&params)
+}
 
 /// A context holding every container and decoder the player can use.
 pub fn context() -> RuntimeContext {
@@ -102,6 +115,16 @@ pub fn register_all(ctx: &mut RuntimeContext) {
     #[cfg(feature = "full")]
     codec_ra::register(ctx);
 
+    // First decoder wins: install the ecosystem-compat MPEG-4 Part 2 factory
+    // ahead of `oxideav_mpeg4video::__oxideav_entry`, whose registration still
+    // supplies the codec's tags.
+    #[cfg(feature = "android")]
+    ctx.codecs.register(
+        CodecInfo::new(CodecId::new("mpeg4video"))
+            .capabilities(CodecCapabilities::video("mpeg4video_sw"))
+            .decoder(make_mpeg4video_decoder),
+    );
+
     for register in [
         // Containers
         #[cfg(feature = "android")]
@@ -189,7 +212,7 @@ pub fn register_all(ctx: &mut RuntimeContext) {
     ctx.codecs.register(
         CodecInfo::new(CodecId::new("mpeg4"))
             .capabilities(CodecCapabilities::video("mpeg4video_sw"))
-            .decoder(oxideav_mpeg4video::make_decoder)
+            .decoder(make_mpeg4video_decoder)
             .tag(CodecTag::fourcc(b"3IV2")),
     );
 

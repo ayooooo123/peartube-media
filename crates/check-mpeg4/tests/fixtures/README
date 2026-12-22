@@ -15,3 +15,21 @@ macroblock grid both ways, and the scroll moves the picture 6 and 5
 pixels a frame, so vectors point past its edges:
 
     ffmpeg -f lavfi -i "testsrc2=size=84x76:rate=25,scroll=v=-0.08:h=0.07" -t 2 -c:v mpeg4 -flags +mv4+qpel -mbd rd -bf 2 -g 12 -f m4v qpel_mv4_bf2_84x76.m4v
+
+The same tools at 64x64, within the macroblock grid (`frame_md5` covers this
+stream and the five 64x64 streams above):
+
+    ffmpeg -f lavfi -i "testsrc2=size=64x64:rate=25,scroll=v=-0.08:h=0.07" -t 2 -c:v mpeg4 -flags +mv4+qpel -mbd rd -bf 2 -g 12 -f m4v qpel_mv4_bf2_64x64.m4v
+
+`frame_md5/<stream>.txt` holds the expected frames of each stream as the
+pinned FFmpeg 2da55bf decodes it on its C IDCT path (`-cpuflags 0`): one
+line per frame `width,height,pix_fmt,md5`, where `md5` is framemd5's
+packed-plane layout. `tests/frame_md5.rs` compares the product registry's
+decode with these files, and CI runs that test without FFmpeg. The 84x76
+stream stays in `tests/reference.rs`: the upstream 0.1.11 base lacks the
+old fork's visible-edge block-clip compatibility, so it differs from FFmpeg
+by three luma pixels at frame 2 under both IDCT selections (a pre-existing
+upstream gap, outside the IDCT selection this change tests).
+
+    ffprobe -v error -select_streams v:0 -show_entries frame=width,height,pix_fmt -of csv=p=0 <stream>
+    ffmpeg -v error -nostdin -cpuflags 0 -i <stream> -map 0:v:0 -fps_mode passthrough -noautoscale -pix_fmt yuv420p -f framemd5 -

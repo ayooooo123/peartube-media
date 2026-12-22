@@ -1,13 +1,13 @@
 //! MPEG-4 Part 2 reference tests: the player's decode path for each file
 //! (the product registry, `codecs::register_all`: FFmpeg's m4v demuxer port
 //! for raw streams, AVI for packed B-frames, the forked oxideav-mpeg4video
-//! decoder with its default options) against the FFmpeg the ports follow
+//! decoder in ecosystem-compat mode) against the FFmpeg the ports follow
 //! (`refcheck::pinned_ffmpeg`, 2da55bf), frame for frame: every frame's
 //! size, pixel format and MD5, in output order.
 //!
 //! FFmpeg decodes with `-cpuflags 0`: its own IDCT choice, run as C code.
-//! That is the C `ff_simple_idct_put_int16_8bit` the fork's default IDCT
-//! reproduces (this host's default picks NEON assembly whose scan-table
+//! That is the C `ff_simple_idct_put_int16_8bit` the fork's ecosystem-compat
+//! mode reproduces (this host's default picks NEON assembly whose scan-table
 //! permutation rounds some blocks differently), or the XviD IDCT FFmpeg
 //! switches to for a stream an XviD encoder signed, as the fork does. Also
 //! `-noautoscale`, which keeps each frame at the size it decodes at where a
@@ -15,15 +15,15 @@
 //! size instead).
 //!
 //! Samples come from FFmpeg's FATE suite (`refcheck::fate`) plus generated
-//! streams (`tests/fixtures/`, see its README).
+//! streams (`tests/fixtures/`, see its README). `tests/frame_md5.rs` checks
+//! the generated streams against recorded frame-MD5 fixtures without FFmpeg.
 
-use oxideav_core::{Frame, MediaType};
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// One output frame: width, height, FFmpeg's name for its pixel format,
-/// and the MD5 of its planes packed without stride (framemd5's layout).
-type FrameSig = (u32, u32, String, String);
+use support::{fixture, our_frames, FrameSig};
 
 fn run(binary: &Path, args: &[&str]) -> String {
     let out = Command::new(binary)
@@ -63,28 +63,6 @@ fn ffmpeg_frames(path: &Path) -> Vec<FrameSig> {
     layouts.into_iter().zip(md5s).map(|((w, h, f), md5)| (w, h, f, md5)).collect()
 }
 
-/// Our frames of the first video stream through the product registry:
-/// each frame at the size and format its decoder reported for it.
-fn our_frames(path: &Path) -> Vec<FrameSig> {
-    let decoded = refcheck::decode(path, &[codecs::register_all], MediaType::Video, 0);
-    decoded
-        .frames
-        .iter()
-        .zip(&decoded.frame_video_layouts)
-        .enumerate()
-        .map(|(i, (frame, layout))| {
-            let Frame::Video(v) = frame else { panic!("{}: frame {i} is not video", path.display()) };
-            let (Some((w, h)), Some(format)) = *layout else {
-                panic!("{}: frame {i}: the decoder reported {layout:?}", path.display())
-            };
-            let planes: Vec<(usize, usize)> = (0..format.plane_count())
-                .map(|p| (format.plane_row_bytes(p, w).unwrap(), format.plane_dimensions(p, w, h).unwrap().1 as usize))
-                .collect();
-            (w, h, refcheck::ffmpeg_pix_fmt(format).to_string(), refcheck::md5_hex(&refcheck::pack(v, &planes)))
-        })
-        .collect()
-}
-
 /// Every frame of `path` as FFmpeg decodes it, in FFmpeg's order.
 fn check(path: &Path) {
     let expected = ffmpeg_frames(path);
@@ -103,12 +81,6 @@ fn check(path: &Path) {
 
 fn fate_mpeg4(name: &str) -> PathBuf {
     refcheck::fate(&format!("mpeg4/{name}"))
-}
-
-fn fixture(name: &str) -> PathBuf {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
-    assert!(path.is_file(), "missing generated fixture {} (see tests/fixtures/README)", path.display());
-    path
 }
 
 // ---- FATE (tests/fate/mpeg4.mak, xvid.mak) ----
