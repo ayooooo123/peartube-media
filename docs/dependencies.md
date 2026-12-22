@@ -2,7 +2,7 @@
 
 ## OxideAV pins
 
-All 42 OxideAV crates are pinned by git revision in `[patch.crates-io]` in [`Cargo.toml`](../Cargo.toml): 32 forks under `ayooooo123/oxideav-*` and 10 upstream `OxideAV/oxideav-*` crates.
+All 42 OxideAV crates are pinned by git revision in `[patch.crates-io]` in [`Cargo.toml`](../Cargo.toml): 33 forks under `ayooooo123/oxideav-*` and 9 upstream `OxideAV/oxideav-*` crates. `oxideav-mpeg4video` is the fork with the FFmpeg simple IDCT and the ecosystem-compat mode that the player enables for MPEG-4 Part 2.
 
 ```sh
 python3 scripts/pin-oxideav.py /path/to/oxideav     # refresh [patch.crates-io] pins
