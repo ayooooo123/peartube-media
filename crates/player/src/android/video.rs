@@ -13,6 +13,7 @@ use crate::android_video::dovi::{android_profile, profile_level_keys};
 use crate::android_video::rate::{FormatNumber, open_with_rate, rate_keys};
 use crate::android_video::release::{Release, release};
 use crate::android_video::stamps::InputStamps;
+use crate::android_video::trace::Trace;
 use crate::backend::{
     Clock, FrameDecision, FrameRateMode, PictureReady, PreparedFrameId, ProducerId, SinkError, VideoControl,
     VideoError, VideoMode, VideoOutput, VideoRequest, VideoSink, VideoTarget,
@@ -1065,6 +1066,8 @@ struct CodecMeta {
     /// The codec gave out an input buffer for a picture or end of stream
     /// since it started or was last flushed.
     needs_flush: bool,
+    /// Set by `debug.peartube.video` when the codec opens.
+    trace: Option<Trace>,
 }
 
 impl CodecMeta {
@@ -1077,6 +1080,13 @@ impl CodecMeta {
             },
             convert_p7_to_81: self.convert_p7_to_81,
             strip_hdr10_plus: self.mime == "video/dolby-vision",
+        }
+    }
+
+    fn trace_output(&mut self, pts: Duration, action: &str, due_ns: Option<i64>) {
+        if let Some(trace) = &mut self.trace {
+            let due_ms = due_ns.map(|ns| ns / 1_000_000);
+            video_log(&trace.output(pts.as_micros() as u64, action, due_ms));
         }
     }
 }
@@ -1365,6 +1375,10 @@ fn run_codec_session(
                                 Ok(()) => {
                                     meta.needs_flush = false;
                                     meta.stamps.clear();
+                                    if let Some(trace) = &mut meta.trace {
+                                        trace.flush();
+                                        video_log(&format!("new producer flushed={flushed}"));
+                                    }
                                     if flushed && !meta.has_seen_output {
                                         // Early CSD only before first output (C11).
                                         meta.csd_progress = if !meta.csd0.is_empty() {
@@ -1442,7 +1456,9 @@ fn run_codec_session(
                             if req.producer != meta.current_producer
                                 || !request_still_valid(backend, mailbox, req, meta.bound_surface_id, meta.codec_epoch)
                             {
+                                let us = out_buf.info().presentation_time_us().max(0) as u64;
                                 let _ = codec.release_output_buffer(out_buf, false);
+                                meta.trace_output(Duration::from_micros(us), "cancelled", None);
                             } else {
                                 meta.has_seen_output = true;
                                 let info = *out_buf.info();
@@ -1480,6 +1496,7 @@ fn run_codec_session(
                                         }
                                     }
                                 } else if pts < present_from {
+                                    meta.trace_output(pts, "early", None);
                                     if let Err(e) = codec.release_output_buffer(out_buf, false) {
                                         mailbox.set_async_error(
                                             meta.current_producer,
@@ -1528,6 +1545,7 @@ fn run_codec_session(
                         && request_still_valid(backend, mailbox, req, meta.bound_surface_id, held.codec_epoch)
                 }) {
                     let held_buf = held_output.take().unwrap();
+                    meta.trace_output(held_buf.pts, "cancelled", None);
                     if let Err(error) = codec.release_output_buffer(held_buf.buffer, false) {
                         mailbox.set_async_error(meta.current_producer, VideoError::Sink(
                             SinkError::Fallback(format!("discard cancelled output: {error:?}")),
@@ -1550,6 +1568,7 @@ fn run_codec_session(
                     // Until Play, take no more output, as if this frame were still held.
                     paused_hold.rendered(producer.0);
                     let held_buf = held_output.take().unwrap();
+                    meta.trace_output(pts, "paused", None);
                     if let Err(e) = codec.release_output_buffer_at_time(held_buf.buffer, now) {
                         mailbox.set_async_error(
                             producer,
@@ -1569,6 +1588,7 @@ fn run_codec_session(
                     request_still_valid(backend, mailbox, req, meta.bound_surface_id, meta.codec_epoch)
                 }) {
                     let held_buf = held_output.take().unwrap();
+                    meta.trace_output(pts, "cancelled", None);
                     if let Err(error) = codec.release_output_buffer(held_buf.buffer, false) {
                         mailbox.set_async_error(producer, VideoError::Sink(
                             SinkError::Fallback(format!("discard cancelled output: {error:?}")),
@@ -1585,6 +1605,7 @@ fn run_codec_session(
                     if let Some(req) = &req_opt {
                         req.control.frame_dropped();
                     }
+                    meta.trace_output(pts, "late", Some(target - now));
                     if let Err(e) = codec.release_output_buffer(held_buf.buffer, false) {
                         mailbox.set_async_error(
                             producer,
@@ -1602,6 +1623,7 @@ fn run_codec_session(
                 } else if decision == Release::Show {
                     let held_buf = held_output.take().unwrap();
                     let present_ns = vsync_pacer.adjust(target, vsync);
+                    meta.trace_output(pts, "show", Some(target - now));
                     match codec.release_output_buffer_at_time(held_buf.buffer, present_ns) {
                         Ok(()) => painted.record(meta.bound_surface_id.0),
                         Err(e) => mailbox.set_async_error(
@@ -1809,7 +1831,13 @@ fn queue_picture(
     if last {
         flags |= BUFFER_FLAG_END_OF_STREAM;
     }
-    let queued = codec.queue_input_buffer(in_buf, 0, data.len(), meta.stamps.next(pts), flags);
+    let us = meta.stamps.next(pts);
+    let queued = codec.queue_input_buffer(in_buf, 0, data.len(), us, flags);
+    if let Some(trace) = &mut meta.trace {
+        let hevc = hdr_codec == Some("hevc");
+        let reply = queued.as_ref().map_or_else(|e| format!("{e:?}"), |()| "ok".into());
+        video_log(&trace.input(us, packet.data.len(), &data, flags, hevc, &reply));
+    }
     if let Err(e) = &queued {
         fail(format!("queue_input_buffer: {e:?}"));
     }
@@ -2946,6 +2974,7 @@ fn configure_and_start_codec(
                                 nominal_fps,
                                 stamps: InputStamps::default(),
                                 needs_flush: false,
+                                trace: open_trace(),
                             },
                         });
                     }
@@ -3001,6 +3030,7 @@ fn configure_and_start_codec(
             nominal_fps,
             stamps: InputStamps::default(),
             needs_flush: false,
+            trace: open_trace(),
         },
     })
 }
@@ -3091,6 +3121,11 @@ fn extract_csd(mime: &str, extradata: &[u8]) -> (Vec<u8>, Vec<u8>, usize, bool) 
     }
 
     (csd0, csd1, nal_len_size, packets_annex_b)
+}
+
+/// The buffer trace of a codec that just opened, when the switch is on.
+fn open_trace() -> Option<Trace> {
+    super::audio::debug_flag(c"debug.peartube.video").then(Trace::default)
 }
 
 fn video_log(msg: &str) {

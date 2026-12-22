@@ -148,7 +148,7 @@ pub(crate) fn eac3_frame_samples(data: &[u8]) -> Option<u32> {
 // Helpers: NAL / RBSP / SEI
 // ---------------------------------------------------------------------------
 
-fn extract_nals<'a>(data: &'a [u8], framing: Framing) -> Vec<&'a [u8]> {
+pub(crate) fn extract_nals<'a>(data: &'a [u8], framing: Framing) -> Vec<&'a [u8]> {
     let mut nals = Vec::new();
     match framing {
         Framing::LengthPrefixed(size) => {
