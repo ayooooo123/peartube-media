@@ -1,6 +1,6 @@
 # Crates
 
-The workspace has 50 crates under `crates/`. OxideAV provides the formats that are not listed here. See [Dependencies](dependencies.md) for its pins.
+The workspace has 51 crates under `crates/`. OxideAV provides the formats that are not listed here. See [Dependencies](dependencies.md) for its pins.
 
 LGPL-2.1-or-later crates port code from FFmpeg, VLC or FluidSynth. `codec-tracker` ports libopenmpt, and `subs-render` ports libass. These crates keep the upstream headers. The LGPL crates (except `demux-seek-core`) and `codec-tracker` also have their own `LICENSE` file.
 
@@ -11,6 +11,7 @@ LGPL-2.1-or-later crates port code from FFmpeg, VLC or FluidSynth. `codec-tracke
 | `player` | Playback engine (sources, demux, sync, seek, tracks, HDR/DV, IEC 61937, CUE), `Headless`, `AndroidBackend`, and `AppleBackend` / `AppleWindowSlot` | MIT |
 | `codecs` | Single registry (`codecs::context()`, `codecs::register_all`). Local decoders register before OxideAV (first-registered wins); local containers register last (keyed by name). Enables `decode-only` on `oxideav-core` and `oxideav-pixfmt` so LTO removes encoders and muxers | MIT |
 | `audio-trim` | Removes container-declared encoder delay and end padding, once, after decoding | MIT |
+| `hevc-packets` | Gives every HEVC picture one packet with all its NAL units, for the player and the web engine | MIT |
 | `mpegaudiodsp` | Fixed-point MPEG audio synthesis filter, shared by the MPEG audio and Musepack decoders | LGPL-2.1-or-later |
 
 ## Video decoders
