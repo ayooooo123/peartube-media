@@ -41,6 +41,17 @@ jobs:
         run: cargo test -p player --lib -- passthrough_fallback
       - name: Run engine platform software fallback tests
         run: cargo test -p player --lib -- platform_sw_fallback
+      # The two steps below fail when no test runs, as the steps above do.
+      # `pipefail` also fails them when one test binary of several fails.
+      - name: Run seek entry and non-reference skip tests (FFmpeg encodes the fixtures)
+        run: |
+          set -o pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          cargo test -p player --lib -- engine::entry 2>&1 | tee /dev/stderr | grep -E '^test result: ok\. [1-9][0-9]* passed'
+      - name: Run HEVC picture packet tests
+        run: |
+          set -o pipefail
+          cargo test -p hevc-packets 2>&1 | tee /dev/stderr | grep -E '^test result: ok\. [1-9][0-9]* passed'
       - name: Run Android audio clock tracker tests
         run: cargo test -p player --test android_clock
       - name: Run Android HDR colour, subtitle and software surface policy tests
