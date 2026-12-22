@@ -311,6 +311,33 @@ fn split_rpu_in_front_of_its_picture_stays_with_it() {
     );
 }
 
+/// Metadata in front of a picture is for that picture. A later one without an
+/// RPU stays without, whether the first one took the metadata or had its own.
+#[test]
+fn split_rpu_in_front_of_a_picture_never_reaches_the_one_after() {
+    let blocks = [
+        (0, true, vec![(21, 0), (62, 0)]),
+        (42, false, vec![(63, 1), (62, 1)]),
+        (42, false, vec![(1, 1)]),
+        (83, false, vec![(1, 2)]),
+        (125, false, vec![(1, 3), (62, 3)]),
+        (167, false, vec![(62, 9)]),
+        (167, false, vec![(1, 4), (62, 4)]),
+        (208, false, vec![(1, 5)]),
+    ];
+    assert_eq!(
+        split_rpu::play("front-once", 8, &hdr10_hvcc(), &blocks),
+        [
+            (0, true, vec![(21, 0), (62, 0)]),
+            (42, false, vec![(1, 1), (63, 1), (62, 1)]),
+            (83, false, vec![(1, 2)]),
+            (125, false, vec![(1, 3), (62, 3)]),
+            (167, false, vec![(1, 4), (62, 4)]),
+            (208, false, vec![(1, 5)]),
+        ]
+    );
+}
+
 /// A Dolby Vision decoder's input for one picture, with or without an RPU.
 fn dolby_vision_input(input: &mut PictureInput, rpu: bool) -> Vec<u8> {
     let plan = InputPlan {
