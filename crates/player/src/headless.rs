@@ -821,6 +821,24 @@ impl VideoSink for HeadlessVideoSink {
         Ok(())
     }
 
+    fn push_preview(&mut self, producer: ProducerId, input: &mut Option<VideoFrame>,
+        pts: Duration) -> Result<(), VideoError>
+    {
+        let current = self.active(producer)?;
+        if self.sealed || self.mode != Some(VideoMode::Frames) || input.is_none() {
+            return Err(SinkError::WouldBlock.into());
+        }
+        let Some(mut inner) = self.inner.try_video(&current.control) else {
+            return Err(SinkError::WouldBlock.into());
+        };
+        let vc = inner.video.iter_mut().find(|v| v.stream == self.stream_index)
+            .ok_or_else(|| SinkError::Fatal("video capture not configured".into()))?;
+        vc.previews.push((pts, current_monotonic_ns()));
+        drop(inner);
+        drop(input.take());
+        Ok(())
+    }
+
     fn present_from(&mut self, producer: ProducerId, _: Duration) -> Result<(), VideoError> {
         self.active(producer).map(|_| ())
     }

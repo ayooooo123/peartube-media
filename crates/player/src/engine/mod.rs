@@ -3902,6 +3902,54 @@ enum DetachState {
     TransientRebind { deadline: Instant, drained_any: bool },
 }
 
+/// The least active time between two previews of one seek.
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(500);
+
+/// The previews of a user seek that is still decoding towards its target
+/// (`VideoSink::push_preview`): the first picture decoded shows at once,
+/// then at most one later picture per `PREVIEW_INTERVAL`. Each is nearer
+/// the target than the picture on screen, so previews never go back.
+#[derive(Default)]
+struct SeekPreview {
+    /// Whether the decode started at a picture every later one decodes
+    /// whole from; `None` before its first packet.
+    clean: Option<bool>,
+    /// The picture to show next, held until the sink is set up for it.
+    held: Option<(VideoFrame, Duration)>,
+    /// When a picture was last held for the sink, in active time.
+    offered: Option<Instant>,
+    /// The time of the picture on screen: the last one played or previewed.
+    on_screen: Option<Duration>,
+    /// The sink shows no previews.
+    unsupported: bool,
+}
+
+impl SeekPreview {
+    /// A seek starts over. The picture on screen stays.
+    fn new_seek(&mut self) {
+        self.clean = None;
+        self.held = None;
+        self.offered = None;
+    }
+
+    /// The output or the decoder was replaced: what is on screen is unknown.
+    fn new_output(&mut self) {
+        self.new_seek();
+        self.on_screen = None;
+    }
+
+    /// Whether the picture at `pts`, decoded at `now` on the way to
+    /// `target` (seconds), is the next preview.
+    fn wants(&self, pts: Duration, target: f64, now: Instant) -> bool {
+        !self.unsupported
+            && self.clean == Some(true)
+            && self.offered.is_none_or(|at| now.saturating_duration_since(at) >= PREVIEW_INTERVAL)
+            && self
+                .on_screen
+                .is_none_or(|shown| target - pts.as_secs_f64() < (shown.as_secs_f64() - target).abs())
+    }
+}
+
 struct VideoSession {
     producer: ProducerId,
     seek_generation: u64,
@@ -3947,6 +3995,7 @@ struct VideoSession {
     /// True once `lane.pop` has consumed the EOF sentinel for `seek_generation`.
     lane_eof: bool,
     retained_frame: Option<RetainedFrame>,
+    seek_preview: SeekPreview,
     pending_format_change: Option<Arc<CodecParameters>>,
     phase: VideoPhase,
     /// A platform decoder that never showed a picture already got its one
@@ -4041,6 +4090,7 @@ impl VideoSession {
             replay_present_from: None,
             lane_eof: false,
             retained_frame: None,
+            seek_preview: SeekPreview::default(),
             pending_format_change: None,
             phase: VideoPhase::feeding(),
             software_rescue_used: false,
@@ -4177,6 +4227,7 @@ impl VideoSession {
         self.first_picture_observed = obs;
         self.first_picture_reported = false;
         // Explicit seek/reset supersedes retained media.
+        self.seek_preview.new_seek();
         self.retained_packet = None;
         self.gop_cache.clear();
         self.replay_queue.clear();
@@ -4269,6 +4320,7 @@ impl VideoSession {
     fn new_producer_for_platform_software_fallback(&mut self, shared: &SharedState) {
         self.target_compressed = true;
         self.sw_decoder = None;
+        self.seek_preview.new_output();
         self.producer = next_producer_id();
         self.control.set_active_producer(self.producer);
         self.output_watch.reset();
@@ -4382,6 +4434,7 @@ impl VideoSession {
         self.producer = next_producer_id();
         self.control.set_active_producer(self.producer);
         self.target_compressed = false;
+        self.seek_preview.new_output();
         self.output_watch.reset();
         self.need_keyframe = true;
         self.need_present_from_sync = false;
@@ -4448,6 +4501,7 @@ impl VideoSession {
         replay_gop: bool,
     ) {
         self.output_revision = output_revision;
+        self.seek_preview.new_output();
         self.producer = next_producer_id();
         self.control.set_active_producer(self.producer);
         self.mode = None;
@@ -4708,6 +4762,7 @@ impl VideoSession {
                 drop(timing);
                 match result {
                     Ok(()) => {
+                        self.seek_preview.on_screen = Some(pts);
                         self.retained_frame = None;
                         PresentOutcome::Admitted
                     }
@@ -4736,6 +4791,7 @@ impl VideoSession {
                 drop(timing);
                 match result {
                     Ok(()) => {
+                        self.seek_preview.on_screen = Some(pts);
                         self.retained_frame = None;
                         PresentOutcome::Admitted
                     }
@@ -4755,6 +4811,35 @@ impl VideoSession {
                     }
                 }
             }
+        }
+    }
+
+    /// Hands the held preview of the seek in progress to the sink. A
+    /// preview is lost rather than waited for, and losing one is never an
+    /// error: the seek goes on to its target either way.
+    fn show_seek_preview(&mut self, sink: &mut dyn VideoSink) {
+        if self.seek_preview.held.is_none()
+            || self.mode != Some(VideoMode::Frames)
+            || self.pending_format_change.is_some()
+        {
+            // Nothing to show, or the sink is not set up for the picture yet.
+            return;
+        }
+        let Some((frame, pts)) = self.seek_preview.held.take() else { return };
+        // The seek's own picture came first, or a newer seek or producer
+        // took over: this picture is from before what the screen is due.
+        if self.shown_seek >= self.seek_generation
+            || self.control.cancelled(self.producer, self.seek_generation)
+        {
+            return;
+        }
+        let mut frame = Some(frame);
+        match sink.push_preview(self.producer, &mut frame, pts) {
+            Ok(()) => self.seek_preview.on_screen = Some(pts),
+            Err(VideoError::Unsupported) => self.seek_preview.unsupported = true,
+            // Busy, replaced or failed: only this preview is lost. A sink
+            // that is broken says so again for the seek's own picture.
+            Err(VideoError::Superseded | VideoError::Sink(_)) => {}
         }
     }
 
@@ -4817,12 +4902,23 @@ impl VideoSession {
                     self.pending_format_change = Some(Arc::new(self.decoded_params.clone()));
                 }
 
-                if let Some(origin) =
-                    preroll_origin(shared, frame_pts_secs, self.seek_generation, &mut self.shown_seek)
+                if let Some(seek) =
+                    preroll_seek(shared, frame_pts_secs, self.seek_generation, &mut self.shown_seek)
                 {
-                    // Neither inferred timestamps nor internal recovery can buy more time.
-                    if origin == SeekOrigin::User && vf.pts.is_some() {
-                        self.note_preroll_progress(ticks, shared.active_now());
+                    if seek.origin == SeekOrigin::User {
+                        let now = shared.active_now();
+                        // Neither inferred timestamps nor internal recovery can buy more time.
+                        if vf.pts.is_some() {
+                            self.note_preroll_progress(ticks, now);
+                        }
+                        // A replayed GOP only rebuilds what a new surface lost.
+                        if self.replay_present_from.is_none()
+                            && self.seek_preview.wants(pts, seek.show_from, now)
+                        {
+                            // Moved, not copied: the picture is dropped otherwise.
+                            self.seek_preview.held = Some((vf, pts));
+                            self.seek_preview.offered = Some(now);
+                        }
                     }
                     return Ok(true);
                 }
@@ -5532,6 +5628,8 @@ fn step_video_phase(
             || shared.failed.load(Ordering::SeqCst)
             || retired.load(Ordering::SeqCst)
     };
+    // A preview held for a format change shows before more is decoded.
+    session.show_seek_preview(sink);
     match phase {
         VideoPhase::Feeding(feeding) => {
             if session.retained_frame.is_some() {
@@ -5804,6 +5902,19 @@ fn step_video_phase(
                 if skips_before_target(shared, stream, &packet, session.shown_seek) {
                     return PhaseStep::Continue(VideoPhase::Feeding(feeding));
                 }
+                if session.seek_preview.clean.is_none() {
+                    // Only a decode that starts at a whole picture previews:
+                    // after a dependent picture or a recovery point the
+                    // pictures before the target may be damaged.
+                    session.seek_preview.clean = Some(
+                        !session.seek_preview.unsupported
+                            && random_access
+                            && matches!(
+                                entry::entry(&stream.params, &packet.data),
+                                entry::Entry::Refresh
+                            ),
+                    );
+                }
                 // Carry packet PTS for untimed decoded pictures.
                 session.packet_pts_seed = packet.pts;
                 let send_res = if let Some(fel) = session.fel_composer.as_mut() {
@@ -5819,7 +5930,8 @@ fn step_video_phase(
                         session.need_keyframe = false;
                         session.refused_packets = 0;
                         match session.drain_one_decoder_frame(shared, stream) {
-                            Ok(_) => {}
+                            // A picture before the target shows at once.
+                            Ok(_) => session.show_seek_preview(sink),
                             Err(e) => {
                                 set_error(shared, e);
                                 return PhaseStep::Return;
@@ -6063,22 +6175,23 @@ impl FrameClock {
 }
 
 /// Drop pictures before this seek's presentation floor (target or later
-/// recovery point). The first picture at or after it closes the window.
-fn preroll_origin(
+/// recovery point): returns the seek such a picture belongs to. The first
+/// picture at or after the floor closes the window.
+fn preroll_seek(
     shared: &SharedState,
     pts_secs: f64,
     seen_seek: u64,
     shown_seek: &mut u64,
-) -> Option<SeekOrigin> {
+) -> Option<Seek> {
     let seek = (*shared.active_seek.lock())?;
     if seek.generation == seen_seek && seen_seek > *shown_seek && pts_secs < seek.show_from {
-        return Some(seek.origin);
+        return Some(seek);
     }
     *shown_seek = seen_seek;
     None
 }
 
-/// Whether `packet` holds a picture `preroll_origin` would drop once
+/// Whether `packet` holds a picture `preroll_seek` would drop once
 /// decoded and that no other picture predicts from
 /// (`entry::non_reference`): such a picture is not decoded at all, so the
 /// pictures a seek decodes before its target cost less.
