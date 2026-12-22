@@ -1,0 +1,10 @@
+[package]
+name = "hevc-packets"
+description = "Gives every HEVC picture one packet with all its NAL units"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+oxideav-core.workspace = true

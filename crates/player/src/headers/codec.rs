@@ -5,14 +5,10 @@
 use oxideav_av1::{parse_leb128, parse_sequence_header, Av1CodecConfig, SequenceHeader};
 use oxideav_core::CodecParameters;
 
-use super::types::*;
+pub use hevc_packets::Framing;
+pub(crate) use hevc_packets::{extract_nals, push_nal};
 
-/// How the stream's video packets are framed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Framing {
-    LengthPrefixed(u8),
-    AnnexB,
-}
+use super::types::*;
 
 /// From the extradata: an avcC/hvcC record (first byte 1) -> LengthPrefixed(lengthSizeMinusOne+1); empty or Annex B extradata -> AnnexB.
 pub(crate) fn video_framing(params: &CodecParameters) -> Framing {
@@ -147,56 +143,6 @@ pub(crate) fn eac3_frame_samples(data: &[u8]) -> Option<u32> {
 // ---------------------------------------------------------------------------
 // Helpers: NAL / RBSP / SEI
 // ---------------------------------------------------------------------------
-
-fn extract_nals<'a>(data: &'a [u8], framing: Framing) -> Vec<&'a [u8]> {
-    let mut nals = Vec::new();
-    match framing {
-        Framing::LengthPrefixed(size) => {
-            let s = size as usize;
-            if s > 0 {
-                let mut pos = 0;
-                while pos + s <= data.len() {
-                    let mut len = 0usize;
-                    for &b in &data[pos..pos + s] {
-                        len = (len << 8) | (b as usize);
-                    }
-                    pos += s;
-                    if pos + len > data.len() {
-                        break;
-                    }
-                    if len > 0 {
-                        nals.push(&data[pos..pos + len]);
-                    }
-                    pos += len;
-                }
-            }
-        }
-        Framing::AnnexB => {
-            let mut i = 0;
-            let mut starts = Vec::new();
-            while i + 2 < data.len() {
-                if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-                    starts.push(i);
-                    i += 3;
-                } else {
-                    i += 1;
-                }
-            }
-            for (idx, &start) in starts.iter().enumerate() {
-                let nalu_start = start + 3;
-                let next_start = starts.get(idx + 1).copied().unwrap_or(data.len());
-                let mut nalu_end = next_start;
-                while nalu_end > nalu_start && data[nalu_end - 1] == 0 {
-                    nalu_end -= 1;
-                }
-                if nalu_end > nalu_start {
-                    nals.push(&data[nalu_start..nalu_end]);
-                }
-            }
-        }
-    }
-    nals
-}
 
 fn unescape_rbsp(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
@@ -1036,50 +982,76 @@ fn find_fourcc_box<'a>(bytes: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
     None
 }
 
-/// Extracts an ITU-T T.35 `HDR10+` (SMPTE ST 2094-40: country `0xB5`, provider `0x003C`,
-/// oriented `0x0001`, application `4`) dynamic metadata payload from an HEVC or AV1 packet.
-pub fn extract_hdr10_plus_t35(codec_id: &str, packet: &[u8], framing: Framing) -> Option<Vec<u8>> {
-    let is_st2094_40 = |p: &[u8]| -> bool {
-        p.len() >= 7
-            && p[0] == 0xB5
-            && p[1] == 0x00
-            && p[2] == 0x3C
-            && p[3] == 0x00
-            && p[4] == 0x01
-            && p[5] == 0x04
-    };
-    match codec_id {
-        "h265" | "hevc" => {
-            for nal in extract_nals(packet, framing) {
-                if nal.len() > 2 && ((nal[0] >> 1) & 0x3F) == 39 {
-                    let rbsp = unescape_rbsp(&nal[2..]);
-                    let mut found = None;
-                    parse_sei_messages(&rbsp, |ptype, payload| {
-                        if ptype == 4 && found.is_none() && is_st2094_40(payload) {
-                            found = Some(payload.to_vec());
-                        }
-                    });
-                    if found.is_some() {
-                        return found;
-                    }
-                }
-            }
-            None
+/// Reads one SEI payload type or size (H.265 section 7.3.5) at `at`: its value
+/// and the position behind it.
+fn sei_number(rbsp: &[u8], mut at: usize) -> Option<(usize, usize)> {
+    let mut value = 0;
+    loop {
+        let byte = *rbsp.get(at)?;
+        at += 1;
+        value += usize::from(byte);
+        if byte != 0xFF {
+            return Some((value, at));
         }
-        "av1" => {
-            for unit in obu_units(packet).filter(|u| u.kind == 5) {
-                let (meta_type, hdr) = parse_leb128(unit.payload).ok()?;
-                if meta_type == 4 {
-                    let payload = unit.payload.get(hdr..)?;
-                    if is_st2094_40(payload) {
-                        return Some(payload.to_vec());
-                    }
-                }
-            }
-            None
-        }
-        _ => None,
     }
+}
+
+/// An HEVC SEI NAL unit without its HDR10+ messages (T.35 user data with country
+/// `0xB5`, provider `0x003C`, code `0x0001`, application `4`: SMPTE ST 2094-40).
+/// `None`: it has none. Empty: it has nothing else.
+fn sei_without_hdr10_plus(nal: &[u8]) -> Option<Vec<u8>> {
+    const HDR10_PLUS: [u8; 6] = [0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
+    let rbsp = unescape_rbsp(nal.get(2..)?);
+    // The stop bit ends the last message.
+    let end = rbsp.iter().rposition(|&b| b != 0)?;
+    let mut kept = Vec::with_capacity(end + 1);
+    let mut found = false;
+    let mut at = 0;
+    while at < end {
+        let message = sei_number(&rbsp[..end], at)
+            .and_then(|(kind, next)| sei_number(&rbsp[..end], next).map(|(size, body)| (kind, body, body + size)))
+            .filter(|&(_, _, next)| next <= end);
+        let Some((kind, body, next)) = message else {
+            kept.extend_from_slice(&rbsp[at..end]);
+            break;
+        };
+        if kind == 4 && rbsp[body..next].starts_with(&HDR10_PLUS) {
+            found = true;
+        } else {
+            kept.extend_from_slice(&rbsp[at..next]);
+        }
+        at = next;
+    }
+    if !found {
+        return None;
+    }
+    if kept.is_empty() {
+        return Some(kept);
+    }
+    kept.push(0x80);
+    let mut out = nal[..2].to_vec();
+    out.extend_from_slice(&crate::headers::dovi_rpu::escape_rbsp(&kept));
+    Some(out)
+}
+
+/// Removes HDR10+ messages from an HEVC packet. `None`: the packet has none.
+/// All other NAL units and SEI messages stay as they are.
+pub(crate) fn strip_hdr10_plus(packet: &[u8], framing: Framing) -> Option<Vec<u8>> {
+    let nals = extract_nals(packet, framing);
+    let is_sei = |nal: &[u8]| matches!((nal[0] >> 1) & 0x3F, 39 | 40);
+    let first = nals
+        .iter()
+        .position(|nal| is_sei(nal) && sei_without_hdr10_plus(nal).is_some())?;
+    let mut out = Vec::with_capacity(packet.len());
+    for (index, &nal) in nals.iter().enumerate() {
+        let stripped = if index >= first && is_sei(nal) { sei_without_hdr10_plus(nal) } else { None };
+        let nal = stripped.as_deref().unwrap_or(nal);
+        if nal.is_empty() {
+            continue;
+        }
+        push_nal(&mut out, nal, framing);
+    }
+    Some(out)
 }
 
 /// Extracts static HDR mastering display (`mdcv`, 24-byte ISO layout) and content light level
@@ -2652,29 +2624,6 @@ mod av1_tests {
         mdcv.extend_from_slice(&50u32.to_be_bytes());
         assert_eq!(mastering, Some(<[u8; 24]>::try_from(&mdcv[..]).unwrap()));
         assert_eq!(light, Some([0x03, 0xE8, 0x01, 0x90]));
-    }
-
-    #[test]
-    fn extracts_hdr10_plus_st2094_40_from_hevc_sei_and_av1_obu() {
-        let st2094 = [0xB5u8, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01, 0x80];
-        // HEVC prefix SEI NAL (type 39 -> header 0x4E 0x01), payload_type=4, payload_size=8
-        let mut hevc_nal = vec![0x4Eu8, 0x01, 0x04, st2094.len() as u8];
-        hevc_nal.extend_from_slice(&st2094);
-        hevc_nal.push(0x80);
-        let mut hevc_pkt = (hevc_nal.len() as u32).to_be_bytes().to_vec();
-        hevc_pkt.extend_from_slice(&hevc_nal);
-        assert_eq!(
-            extract_hdr10_plus_t35("hevc", &hevc_pkt, Framing::LengthPrefixed(4)).as_deref(),
-            Some(st2094.as_slice())
-        );
-
-        // AV1 Metadata OBU (type 5 -> 0x2A), size=1+8=9, metadata_type=4 (ITUT_T35)
-        let mut av1_pkt = vec![0x2Au8, (1 + st2094.len()) as u8, 0x04];
-        av1_pkt.extend_from_slice(&st2094);
-        assert_eq!(
-            extract_hdr10_plus_t35("av1", &av1_pkt, Framing::AnnexB).as_deref(),
-            Some(st2094.as_slice())
-        );
     }
 
     #[test]

@@ -7,7 +7,13 @@ use super::backend::{BackendShared, BackendView};
 use super::surface::{SurfaceBinding, SurfaceBindingLease, SurfaceId};
 use super::vsync::{VsyncPacer, release_lead_ns};
 use crate::android_hdr::{SwColor, SwFrameShape, SwStandard, SwSurface, SwSurfaceState, HdrTransfer};
-use crate::annexb::convert_packet_to_annex_b;
+use crate::android_paused_frame::{PaintedSurface, PausedHold};
+use crate::android_video::access_unit::{InputPlan, PictureInput, RpuRule};
+use crate::android_video::dovi::{android_profile, profile_level_keys};
+use crate::android_video::rate::{FormatNumber, open_with_rate, rate_keys};
+use crate::android_video::release::{Release, release};
+use crate::android_video::switches::{dolby_vision_off, trace_on};
+use crate::android_video::trace::Trace;
 use crate::backend::{
     Clock, FrameDecision, FrameRateMode, PictureReady, PreparedFrameId, ProducerId, SinkError, VideoControl,
     VideoError, VideoMode, VideoOutput, VideoRequest, VideoSink, VideoTarget,
@@ -1056,6 +1062,40 @@ struct CodecMeta {
     convert_p7_to_81: bool,
     has_hdr_static_info: bool,
     nominal_fps: Option<f32>,
+    input: PictureInput,
+    /// `debug.peartube.dv` was 0 when the codec opened.
+    dv_off: bool,
+    /// The codec gave out an input buffer for a picture or end of stream
+    /// since it started or was last flushed.
+    needs_flush: bool,
+    /// Set by `debug.peartube.video` when the codec opens.
+    trace: Option<Trace>,
+}
+
+impl CodecMeta {
+    fn input_plan(&self) -> InputPlan {
+        InputPlan {
+            framing: if self.packets_are_annex_b {
+                crate::headers::codec::Framing::AnnexB
+            } else {
+                crate::headers::codec::Framing::LengthPrefixed(self.nal_length_size as u8)
+            },
+            convert_p7_to_81: self.convert_p7_to_81,
+            strip_hdr10_plus: self.mime == "video/dolby-vision",
+            rpu: match self.mime.as_str() {
+                "video/hevc" | "video/dolby-vision" if self.dv_off => RpuRule::Remove,
+                "video/hevc" | "video/dolby-vision" => RpuRule::EveryPicture,
+                _ => RpuRule::Ignore,
+            },
+        }
+    }
+
+    fn trace_output(&mut self, pts: Duration, action: &str, due_ns: Option<i64>) {
+        if let Some(trace) = &mut self.trace {
+            let due_ms = due_ns.map(|ns| ns / 1_000_000);
+            video_log(&trace.output(pts.as_micros() as u64, action, due_ms));
+        }
+    }
 }
 
 struct CodecSession {
@@ -1252,10 +1292,12 @@ fn run_codec_session(
     clock: &Arc<dyn Clock>,
     eos_input_queued: &mut Option<(ProducerId, u64)>,
     accepted_in_flight: &mut bool,
+    painted: &mut PaintedSurface,
 ) -> SessionOutcome {
     // Split codec/meta so OutputBuffer can borrow codec while meta mutates (C1).
     let CodecSession { codec, meta } = session;
     let mut held_output: Option<HeldOutput<'_>> = None;
+    let mut paused_hold = PausedHold::default();
     let mut vsync_pacer = VsyncPacer::new();
 
     loop {
@@ -1332,9 +1374,19 @@ fn run_codec_session(
                             *eos_input_queued = None;
                             *accepted_in_flight = false;
                             vsync_pacer.reset();
-                            match codec.flush() {
+                            // Before the first picture the codec holds only its config data.
+                            // A flush would queue that data a second time.
+                            let flushed = meta.needs_flush;
+                            let reset = if flushed { codec.flush() } else { Ok(()) };
+                            match reset {
                                 Ok(()) => {
-                                    if !meta.has_seen_output {
+                                    meta.needs_flush = false;
+                                    meta.input.restart();
+                                    if let Some(trace) = &mut meta.trace {
+                                        trace.flush();
+                                        video_log(&format!("new producer flushed={flushed}"));
+                                    }
+                                    if flushed && !meta.has_seen_output {
                                         // Early CSD only before first output (C11).
                                         meta.csd_progress = if !meta.csd0.is_empty() {
                                             CsdProgress::Need0
@@ -1390,7 +1442,8 @@ fn run_codec_session(
         let mut next_release_wait: Option<Duration> = None;
         for _ in 0..4 {
             let mut dequeued_any = false;
-            if held_output.is_none() {
+            if held_output.is_none() && !paused_hold.blocks_output(playing, meta.current_producer.0)
+            {
                 if let Some(req) = &req_opt {
                     if !request_still_valid(
                         backend,
@@ -1410,7 +1463,9 @@ fn run_codec_session(
                             if req.producer != meta.current_producer
                                 || !request_still_valid(backend, mailbox, req, meta.bound_surface_id, meta.codec_epoch)
                             {
+                                let us = out_buf.info().presentation_time_us().max(0) as u64;
                                 let _ = codec.release_output_buffer(out_buf, false);
+                                meta.trace_output(Duration::from_micros(us), "cancelled", None);
                             } else {
                                 meta.has_seen_output = true;
                                 let info = *out_buf.info();
@@ -1448,6 +1503,7 @@ fn run_codec_session(
                                         }
                                     }
                                 } else if pts < present_from {
+                                    meta.trace_output(pts, "early", None);
                                     if let Err(e) = codec.release_output_buffer(out_buf, false) {
                                         mailbox.set_async_error(
                                             meta.current_producer,
@@ -1496,6 +1552,7 @@ fn run_codec_session(
                         && request_still_valid(backend, mailbox, req, meta.bound_surface_id, held.codec_epoch)
                 }) {
                     let held_buf = held_output.take().unwrap();
+                    meta.trace_output(held_buf.pts, "cancelled", None);
                     if let Err(error) = codec.release_output_buffer(held_buf.buffer, false) {
                         mailbox.set_async_error(meta.current_producer, VideoError::Sink(
                             SinkError::Fallback(format!("discard cancelled output: {error:?}")),
@@ -1510,6 +1567,23 @@ fn run_codec_session(
                 let now = current_monotonic_ns();
                 if !playing {
                     vsync_pacer.reset();
+                    if !painted.claim_paused_render(meta.bound_surface_id.0, is_eos) {
+                        break;
+                    }
+                    // A replacement surface has no picture yet, and the paused
+                    // clock never reaches this frame: show it now, not black until Play.
+                    // Until Play, take no more output, as if this frame were still held.
+                    paused_hold.rendered(producer.0);
+                    let held_buf = held_output.take().unwrap();
+                    meta.trace_output(pts, "paused", None);
+                    if let Err(e) = codec.release_output_buffer_at_time(held_buf.buffer, now) {
+                        mailbox.set_async_error(
+                            producer,
+                            VideoError::Sink(SinkError::Fallback(format!(
+                                "release paused frame: {e:?}"
+                            ))),
+                        );
+                    }
                     break;
                 }
                 let Some(target) = clock.monotonic_ns_at(pts) else {
@@ -1521,6 +1595,7 @@ fn run_codec_session(
                     request_still_valid(backend, mailbox, req, meta.bound_surface_id, meta.codec_epoch)
                 }) {
                     let held_buf = held_output.take().unwrap();
+                    meta.trace_output(pts, "cancelled", None);
                     if let Err(error) = codec.release_output_buffer(held_buf.buffer, false) {
                         mailbox.set_async_error(producer, VideoError::Sink(
                             SinkError::Fallback(format!("discard cancelled output: {error:?}")),
@@ -1531,8 +1606,13 @@ fn run_codec_session(
                 }
                 let vsync = backend.display_vsync();
                 let lead_ns = release_lead_ns(vsync);
-                if target < now - 65_000_000 {
+                let decision = release(target, now, lead_ns);
+                if decision == Release::Late {
                     let held_buf = held_output.take().unwrap();
+                    if let Some(req) = &req_opt {
+                        req.control.frame_dropped();
+                    }
+                    meta.trace_output(pts, "late", Some(target - now));
                     if let Err(e) = codec.release_output_buffer(held_buf.buffer, false) {
                         mailbox.set_async_error(
                             producer,
@@ -1547,18 +1627,18 @@ fn run_codec_session(
                             mailbox.confirm_eos(producer);
                         }
                     }
-                } else if target <= now + lead_ns {
+                } else if decision == Release::Show {
                     let held_buf = held_output.take().unwrap();
                     let present_ns = vsync_pacer.adjust(target, vsync);
-                    if let Err(e) =
-                        codec.release_output_buffer_at_time(held_buf.buffer, present_ns)
-                    {
-                        mailbox.set_async_error(
+                    meta.trace_output(pts, "show", Some(target - now));
+                    match codec.release_output_buffer_at_time(held_buf.buffer, present_ns) {
+                        Ok(()) => painted.record(meta.bound_surface_id.0),
+                        Err(e) => mailbox.set_async_error(
                             producer,
                             VideoError::Sink(SinkError::Fallback(format!(
                                 "release buffer at time: {e:?}"
                             ))),
-                        );
+                        ),
                     }
                     if is_eos {
                         *accepted_in_flight = false;
@@ -1587,254 +1667,30 @@ fn run_codec_session(
 
         if csd_ready {
             // Snapshot under a short lock; never hold mailbox.state across take/native (C6/C8).
-            let pending_producer = {
+            let pending = {
                 let state = mailbox.state.lock();
-                state.input.as_ref().map(|i| i.producer())
+                state
+                    .input
+                    .as_ref()
+                    .map(|i| (i.producer(), matches!(i, MailboxInput::Packet { .. })))
             };
-            if let Some(held_peek) = pending_producer {
-                if held_peek != meta.current_producer {
-                    if let Some(stale) = mailbox.take_input_for_owner() {
-                        mailbox.discard_owner_input(stale);
+            if let Some((producer, is_packet)) = pending {
+                let stale = producer != meta.current_producer
+                    || !is_packet
+                    || req_opt.as_ref().is_some_and(|req| {
+                        req.control.cancelled(producer, req.seek_generation)
+                            || req.output_revision != backend.video_output().revision
+                    });
+                if stale {
+                    if let Some(held) = mailbox.take_input_for_owner() {
+                        mailbox.discard_owner_input(held);
                     }
                 } else if let Some(req) = &req_opt {
-                    if req.control.cancelled(held_peek, req.seek_generation)
-                        || req.output_revision != backend.video_output().revision
-                    {
-                        if let Some(stale) = mailbox.take_input_for_owner() {
-                            mailbox.discard_owner_input(stale);
-                        }
-                    } else if eos_requested == Some(held_peek) {
-                        // Drain admitted input before empty EOS (C5) — fall through to queue with possible EOS flag.
-                        match codec.dequeue_input_buffer(Duration::ZERO) {
-                            Ok(DequeuedInputBufferResult::Buffer(mut in_buf)) => {
-                                if let Some(OwnerHeldInput {
-                                    input:
-                                        MailboxInput::Packet {
-                                            packet,
-                                            pts,
-                                            random_access,
-                                            producer,
-                                        },
-                                }) = mailbox.take_input_for_owner()
-                                {
-                                    if !request_still_valid(
-                                        backend,
-                                        mailbox,
-                                        req,
-                                        meta.bound_surface_id,
-                                        meta.codec_epoch,
-                                    ) {
-                                        mailbox.discard_owner_input(OwnerHeldInput {
-                                            input: MailboxInput::Packet {
-                                                producer,
-                                                packet,
-                                                pts,
-                                                random_access,
-                                            },
-                                        });
-                                    } else {
-                                        let annex_b_data = if !meta.packets_are_annex_b {
-                                            convert_packet_to_annex_b(
-                                                &packet.data,
-                                                meta.nal_length_size,
-                                            )
-                                        } else {
-                                            packet.data
-                                        };
-                                        let raw_dest = in_buf.buffer_mut();
-                                        if raw_dest.len() < annex_b_data.len() {
-                                            mailbox.set_async_error(
-                                                producer,
-                                                VideoError::Sink(SinkError::Fallback(
-                                                    "input buffer capacity too small".into(),
-                                                )),
-                                            );
-                                            drop(annex_b_data);
-                                            mailbox.release_input_credit();
-                                        } else {
-                                            write_bytes_to_uninit(raw_dest, &annex_b_data);
-                                            let pts_us = pts.as_micros() as u64;
-                                            // Preserve payload through final input; EOS flag on last admitted (C5).
-                                            let mut flags = if random_access {
-                                                BUFFER_FLAG_KEY_FRAME
-                                            } else {
-                                                0
-                                            };
-                                            flags |= BUFFER_FLAG_END_OF_STREAM;
-                                            match codec.queue_input_buffer(
-                                                in_buf,
-                                                0,
-                                                annex_b_data.len(),
-                                                pts_us,
-                                                flags,
-                                            ) {
-                                                Ok(()) => {
-                                                    drop(annex_b_data);
-                                                    mailbox.release_input_credit();
-                                                    *eos_input_queued =
-                                                        Some((producer, meta.codec_epoch));
-                                                    *accepted_in_flight = true;
-                                                }
-                                                Err(e) => {
-                                                    mailbox.set_async_error(
-                                                        producer,
-                                                        VideoError::Sink(SinkError::Fallback(
-                                                            format!("queue_input_buffer: {e:?}"),
-                                                        )),
-                                                    );
-                                                    drop(annex_b_data);
-                                                    mailbox.release_input_credit();
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(DequeuedInputBufferResult::TryAgainLater) => {}
-                            Err(e) => {
-                                mailbox.set_async_error(
-                                    held_peek,
-                                    VideoError::Sink(SinkError::Fallback(format!(
-                                        "dequeue_input_buffer: {e:?}"
-                                    ))),
-                                );
-                            }
-                        }
-                    } else {
-                        match codec.dequeue_input_buffer(Duration::ZERO) {
-                            Ok(DequeuedInputBufferResult::Buffer(mut in_buf)) => {
-                                if let Some(OwnerHeldInput {
-                                    input:
-                                        MailboxInput::Packet {
-                                            packet,
-                                            pts,
-                                            random_access,
-                                            producer,
-                                        },
-                                }) = mailbox.take_input_for_owner()
-                                {
-                                    if !request_still_valid(
-                                        backend,
-                                        mailbox,
-                                        req,
-                                        meta.bound_surface_id,
-                                        meta.codec_epoch,
-                                    ) {
-                                        mailbox.discard_owner_input(OwnerHeldInput {
-                                            input: MailboxInput::Packet {
-                                                producer,
-                                                packet,
-                                                pts,
-                                                random_access,
-                                            },
-                                        });
-                                    } else {
-                                        let source_bytes: std::borrow::Cow<'_, [u8]> = if meta.convert_p7_to_81 {
-                                            let framing = if meta.packets_are_annex_b {
-                                                crate::headers::codec::Framing::AnnexB
-                                            } else {
-                                                crate::headers::codec::Framing::LengthPrefixed(meta.nal_length_size as u8)
-                                            };
-                                            match crate::headers::dovi_rpu::rewrite_p7_packet_to_p81(&packet.data, framing) {
-                                                Some(rewritten) => std::borrow::Cow::Owned(rewritten),
-                                                None => std::borrow::Cow::Borrowed(&packet.data),
-                                            }
-                                        } else {
-                                            std::borrow::Cow::Borrowed(&packet.data)
-                                        };
-                                        let annex_b_data = if !meta.packets_are_annex_b {
-                                            convert_packet_to_annex_b(
-                                                &source_bytes,
-                                                meta.nal_length_size,
-                                            )
-                                        } else {
-                                            source_bytes.into_owned()
-                                        };
-                                        let raw_dest = in_buf.buffer_mut();
-                                        if raw_dest.len() < annex_b_data.len() {
-                                            mailbox.set_async_error(
-                                                producer,
-                                                VideoError::Sink(SinkError::Fallback(
-                                                    "input buffer capacity too small".into(),
-                                                )),
-                                            );
-                                            drop(annex_b_data);
-                                            mailbox.release_input_credit();
-                                        } else {
-                                            let hdr_codec = match meta.mime.as_str() {
-                                                "video/hevc" | "video/dolby-vision" => Some(("hevc", crate::headers::codec::Framing::AnnexB)),
-                                                "video/avc" => Some(("avc", crate::headers::codec::Framing::AnnexB)),
-                                                "video/av01" => Some(("av1", crate::headers::codec::Framing::AnnexB)),
-                                                _ => None,
-                                            };
-                                            if let Some((cid, frm)) = hdr_codec {
-                                                let probe_slice: &[u8] = if cid == "av1" { &packet.data } else { &annex_b_data };
-                                                if !meta.has_hdr_static_info {
-                                                    let (mdcv, clli) = crate::headers::codec::extract_hdr_static_metadata(cid, probe_slice, frm);
-                                                    if let Some(static_info) = build_cta861_hdr_static_info(mdcv, clli) {
-                                                        let mut hdr_params = MediaFormat::new();
-                                                        hdr_params.set_buffer("hdr-static-info", &static_info);
-                                                        let _ = codec.set_parameters(hdr_params);
-                                                        meta.has_hdr_static_info = true;
-                                                        backend.set_video_hdr(true);
-                                                    }
-                                                }
-                                                if cid != "avc" {
-                                                    if let Some(t35) = crate::headers::codec::extract_hdr10_plus_t35(cid, probe_slice, frm) {
-                                                        let mut hdr_params = MediaFormat::new();
-                                                        hdr_params.set_buffer("hdr10-plus-info", &t35);
-                                                        let _ = codec.set_parameters(hdr_params);
-                                                    }
-                                                }
-                                            }
-                                            write_bytes_to_uninit(raw_dest, &annex_b_data);
-                                            let pts_us = pts.as_micros() as u64;
-                                            let flags = if random_access {
-                                                BUFFER_FLAG_KEY_FRAME
-                                            } else {
-                                                0
-                                            };
-                                            match codec.queue_input_buffer(
-                                                in_buf,
-                                                0,
-                                                annex_b_data.len(),
-                                                pts_us,
-                                                flags,
-                                            ) {
-                                                Ok(()) => {
-                                                    drop(annex_b_data);
-                                                    mailbox.release_input_credit();
-                                                    *accepted_in_flight = true;
-                                                }
-                                                Err(e) => {
-                                                    mailbox.set_async_error(
-                                                        producer,
-                                                        VideoError::Sink(SinkError::Fallback(
-                                                            format!("queue_input_buffer: {e:?}"),
-                                                        )),
-                                                    );
-                                                    // Credit released after failed queue; error stays tagged.
-                                                    drop(annex_b_data);
-                                                    mailbox.release_input_credit();
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else if let Some(held) = mailbox.take_input_for_owner() {
-                                    // Non-packet while compressed: discard.
-                                    mailbox.discard_owner_input(held);
-                                    let _ = codec.queue_input_buffer(in_buf, 0, 0, 0, 0);
-                                }
-                            }
-                            Ok(DequeuedInputBufferResult::TryAgainLater) => {}
-                            Err(e) => {
-                                mailbox.set_async_error(
-                                    held_peek,
-                                    VideoError::Sink(SinkError::Fallback(format!(
-                                        "dequeue_input_buffer: {e:?}"
-                                    ))),
-                                );
-                            }
+                    let last = eos_requested == Some(producer);
+                    if queue_picture(codec, meta, backend, mailbox, req, last) {
+                        *accepted_in_flight = true;
+                        if last {
+                            *eos_input_queued = Some((producer, meta.codec_epoch));
                         }
                     }
                 }
@@ -1849,6 +1705,7 @@ fn run_codec_session(
             {
                 match codec.dequeue_input_buffer(Duration::ZERO) {
                     Ok(DequeuedInputBufferResult::Buffer(in_buf)) => {
+                        meta.needs_flush = true;
                         match codec.queue_input_buffer(
                             in_buf,
                             0,
@@ -1907,6 +1764,98 @@ fn run_codec_session(
         };
         mailbox.wait_owner(wait_timeout);
     }
+}
+
+/// Queues the mailbox packet as one input buffer when the codec has a free
+/// one. True when the codec took it. `last` also marks end of stream (C5).
+fn queue_picture(
+    codec: &MediaCodec,
+    meta: &mut CodecMeta,
+    backend: &BackendView,
+    mailbox: &VideoMailbox,
+    req: &VideoRequest,
+    last: bool,
+) -> bool {
+    let fail = |message: String| {
+        mailbox.set_async_error(
+            req.producer,
+            VideoError::Sink(SinkError::Fallback(message)),
+        );
+    };
+    let mut in_buf = match codec.dequeue_input_buffer(Duration::ZERO) {
+        Ok(DequeuedInputBufferResult::Buffer(buf)) => buf,
+        Ok(DequeuedInputBufferResult::TryAgainLater) => return false,
+        Err(e) => {
+            fail(format!("dequeue_input_buffer: {e:?}"));
+            return false;
+        }
+    };
+    // From here the codec needs a flush before other input, queued or not.
+    meta.needs_flush = true;
+    let Some(held) = mailbox.take_input_for_owner() else {
+        return false;
+    };
+    if !request_still_valid(backend, mailbox, req, meta.bound_surface_id, meta.codec_epoch) {
+        mailbox.discard_owner_input(held);
+        return false;
+    }
+    let MailboxInput::Packet { packet, pts, random_access, .. } = held.input else {
+        mailbox.release_input_credit();
+        return false;
+    };
+
+    let plan = meta.input_plan();
+    let data = meta.input.prepare(plan, &packet.data);
+    let raw_dest = in_buf.buffer_mut();
+    if raw_dest.len() < data.len() {
+        fail("input buffer capacity too small".into());
+        mailbox.release_input_credit();
+        return false;
+    }
+    let hdr_codec = match meta.mime.as_str() {
+        "video/hevc" | "video/dolby-vision" => Some("hevc"),
+        "video/avc" => Some("avc"),
+        "video/av01" => Some("av1"),
+        _ => None,
+    };
+    if let Some(cid) = hdr_codec
+        && !meta.has_hdr_static_info
+    {
+        let (mdcv, clli) = crate::headers::codec::extract_hdr_static_metadata(
+            cid,
+            &data,
+            crate::headers::codec::Framing::AnnexB,
+        );
+        if let Some(static_info) = build_cta861_hdr_static_info(mdcv, clli) {
+            let mut hdr_params = MediaFormat::new();
+            hdr_params.set_buffer("hdr-static-info", &static_info);
+            let _ = codec.set_parameters(hdr_params);
+            meta.has_hdr_static_info = true;
+            backend.set_video_hdr(true);
+        }
+    }
+    write_bytes_to_uninit(raw_dest, &data);
+    let mut flags = if random_access { BUFFER_FLAG_KEY_FRAME } else { 0 };
+    if last {
+        flags |= BUFFER_FLAG_END_OF_STREAM;
+    }
+    let us = meta.input.stamp(pts);
+    let queued = codec.queue_input_buffer(in_buf, 0, data.len(), us, flags);
+    if let Some(trace) = &mut meta.trace {
+        let hevc = hdr_codec == Some("hevc");
+        let reply = queued.as_ref().map_or_else(|e| format!("{e:?}"), |()| "ok".into());
+        let mut line = trace.input(us, packet.data.len(), &data, flags, hevc, &reply);
+        if meta.input.repeated_rpu() {
+            line.push_str(" rpu=repeat");
+        }
+        video_log(&line);
+    }
+    if let Err(e) = &queued {
+        fail(format!("queue_input_buffer: {e:?}"));
+    }
+    drop(data);
+    mailbox.release_input_credit();
+    queued.is_ok()
 }
 
 fn session_can_reuse(
@@ -2074,6 +2023,8 @@ fn run_video_owner(
     let mut applied_sw_geometry: Option<(u32, u32, i32, i32)> = None;
     let mut sw_stream: Option<(Arc<CodecParameters>, ColorSignal)> = None;
     let mut sw_surfaces = SwSurfaceState::default();
+    // Persists across codec sessions so a replacement surface is recognised.
+    let mut painted = PaintedSurface::default();
 
     loop {
         if mailbox.state.lock().retire_requested {
@@ -2119,6 +2070,7 @@ fn run_video_owner(
                 &clock,
                 &mut eos_input_queued,
                 &mut accepted_in_flight,
+                &mut painted,
             ) {
                 SessionOutcome::Retire => {
                     teardown_codec_resources(
@@ -2937,7 +2889,7 @@ fn configure_and_start_codec(
 
     let (csd0, csd1, nal_len_size, packets_annex_b) = extract_csd(base_mime, &params.extradata);
 
-    let build_media_format = |target_mime: &str, dovi_rec: Option<&[u8; 24]>| -> (MediaFormat, bool) {
+    let build_media_format = |target_mime: &str, dovi_rec: Option<&[u8; 24]>, rate: bool| -> (MediaFormat, bool) {
         let mut format = MediaFormat::new();
         format.set_str("mime", target_mime);
         if let Some(w) = params.width {
@@ -2961,7 +2913,27 @@ fn configure_and_start_codec(
             format.set_buffer("csd-2", rec);
         }
         let has_hdr_static = apply_android_hdr_and_color_keys(&mut format, params, parsed_cfg.as_ref());
+        if rate {
+            for (key, value) in rate_keys(nominal_fps) {
+                match value {
+                    FormatNumber::Int(value) => format.set_i32(key, value),
+                    FormatNumber::Float(value) => format.set_f32(key, value),
+                }
+            }
+        } else {
+            video_log("decoder refused the format with rate keys; trying without them");
+        }
         (format, has_hdr_static)
+    };
+    let start = |codec: MediaCodec, format: &MediaFormat| -> Result<MediaCodec, VideoError> {
+        codec
+            .configure(format, Some(window), MediaCodecDirection::Decoder)
+            .map_err(|e| VideoError::Sink(SinkError::Fallback(format!("configure: {e:?}"))))?;
+        check_current()?;
+        codec
+            .start()
+            .map_err(|e| VideoError::Sink(SinkError::Fallback(format!("start: {e:?}"))))?;
+        Ok(codec)
     };
 
     // Prefer a hardware Dolby Vision decoder whose advertised `CodecProfileLevel` matches the
@@ -2971,127 +2943,117 @@ fn configure_and_start_codec(
     // `c2.mtk.dvav.ser.decoder` (AVC/H.264 Profile 9), which rejects HEVC packets until
     // `UNKNOWN_ERROR`. When no matching DV decoder exists, fall straight through to hardware
     // `video/hevc` (HDR10 base layer).
-    if !force_software && base_mime == "video/hevc" {
+    // `debug.peartube.dv=0` plays the HDR10 or HLG base layer of profile 8 on the
+    // plain HEVC decoder, to tell faults of the Dolby Vision path from others.
+    // Some chips apply an RPU in that decoder too, so no picture keeps its RPU.
+    let dv_off = dolby_vision_off(&super::audio::system_property(c"debug.peartube.dv"));
+    if dv_off {
+        video_log("debug.peartube.dv=0: Dolby Vision decoder off, RPU removed");
+    }
+    if !force_software && !dv_off && base_mime == "video/hevc" {
         if let Some(dv) = &dovi_cfg {
             if let Some((dv_name, max_level)) = find_dolby_vision_decoder(dv.profile) {
-                if let Some(dv_codec) = MediaCodec::from_codec_name(&dv_name) {
+                let opened = open_with_rate(|rate| {
+                    let dv_codec = MediaCodec::from_codec_name(&dv_name).ok_or_else(|| {
+                        VideoError::Sink(SinkError::Fallback("create failed".into()))
+                    })?;
                     check_current()?;
                     let (mut dv_fmt, has_hdr_static_info) =
-                        build_media_format("video/dolby-vision", Some(&dv.record));
-                    if let Some(android_profile) = android_dolby_vision_profile(dv.profile) {
-                        dv_fmt.set_i32("profile", android_profile);
+                        build_media_format("video/dolby-vision", Some(&dv.record), rate);
+                    for (key, value) in profile_level_keys(dv, max_level) {
+                        dv_fmt.set_i32(key, value);
                     }
-                    if let Some(android_level) = android_dolby_vision_level(dv.level) {
-                        let clamped = if max_level > 0 {
-                            android_level.min(max_level)
-                        } else {
-                            android_level
-                        };
-                        dv_fmt.set_i32("level", clamped);
-                    }
-                    if dv_codec.configure(&dv_fmt, Some(window), MediaCodecDirection::Decoder).is_ok() {
-                        check_current()?;
-                        if dv_codec.start().is_ok() {
-                            video_log(&format!(
-                                "started DV decoder {dv_name} (profile={}, level={}, p7_to_81={convert_p7_to_81})",
-                                dv.profile, dv.level
-                            ));
-                            return Ok(CodecSession {
-                                codec: dv_codec,
-                                meta: CodecMeta {
-                                    mime: "video/dolby-vision".to_string(),
-                                    width: params.width.unwrap_or(0),
-                                    height: params.height.unwrap_or(0),
-                                    csd0,
-                                    csd1,
-                                    nal_length_size: nal_len_size,
-                                    packets_are_annex_b: packets_annex_b,
-                                    bound_surface_id: surface_id,
-                                    output_revision,
-                                    prefer_software: false,
-                                    has_seen_output: false,
-                                    csd_progress: CsdProgress::Done,
-                                    current_producer: request.producer,
-                                    codec_epoch,
-                                    convert_p7_to_81,
-                                    has_hdr_static_info,
-                                    nominal_fps,
-                                },
-                            });
-                        } else {
-                            video_log(&format!(
-                                "DV decoder {dv_name} start failed; falling back to video/hevc"
-                            ));
-                        }
-                    } else {
+                    Ok((start(dv_codec, &dv_fmt)?, has_hdr_static_info))
+                });
+                match opened {
+                    Ok((dv_codec, has_hdr_static_info)) => {
                         video_log(&format!(
-                            "DV decoder {dv_name} configure failed; falling back to video/hevc"
+                            "started DV decoder {dv_name} (profile={}, level={}, p7_to_81={convert_p7_to_81})",
+                            dv.profile, dv.level
                         ));
+                        return Ok(CodecSession {
+                            codec: dv_codec,
+                            meta: CodecMeta {
+                                mime: "video/dolby-vision".to_string(),
+                                width: params.width.unwrap_or(0),
+                                height: params.height.unwrap_or(0),
+                                csd0,
+                                csd1,
+                                nal_length_size: nal_len_size,
+                                packets_are_annex_b: packets_annex_b,
+                                bound_surface_id: surface_id,
+                                output_revision,
+                                prefer_software: false,
+                                has_seen_output: false,
+                                csd_progress: CsdProgress::Done,
+                                current_producer: request.producer,
+                                codec_epoch,
+                                convert_p7_to_81,
+                                has_hdr_static_info,
+                                nominal_fps,
+                                input: PictureInput::default(),
+                                dv_off,
+                                needs_flush: false,
+                                trace: open_trace(),
+                            },
+                        });
                     }
+                    Err(VideoError::Sink(SinkError::Fallback(e))) => video_log(&format!(
+                        "DV decoder {dv_name}: {e}; falling back to video/hevc"
+                    )),
+                    Err(e) => return Err(e),
                 }
             }
         }
     }
 
-    let codec = if force_software {
-        let dav1d = (base_mime == "video/av01").then(|| MediaCodec::from_codec_name(DAV1D_DECODER)).flatten();
-        match dav1d.or_else(|| software_decoder_name(base_mime).and_then(MediaCodec::from_codec_name)) {
-            Some(c) => c,
-            None => return Err(VideoError::Unsupported),
-        }
-    } else {
-        match MediaCodec::from_decoder_type(base_mime) {
-            // With no AV1 hardware, Android picks its libgav1 component; its dav1d one is faster.
-            Some(c) if base_mime == "video/av01" && c.name().is_ok_and(|n| n == "c2.android.av1.decoder") => {
-                MediaCodec::from_codec_name(DAV1D_DECODER).unwrap_or(c)
+    let (codec, has_hdr_static_info) = open_with_rate(|rate| {
+        let codec = if force_software {
+            let dav1d = (base_mime == "video/av01").then(|| MediaCodec::from_codec_name(DAV1D_DECODER)).flatten();
+            match dav1d.or_else(|| software_decoder_name(base_mime).and_then(MediaCodec::from_codec_name)) {
+                Some(c) => c,
+                None => return Err(VideoError::Unsupported),
             }
-            Some(c) => c,
-            None => return Err(VideoError::Unsupported),
-        }
-    };
-    check_current()?;
-
-    let (format, has_hdr_static_info) = build_media_format(base_mime, None);
-    check_current()?;
-
-    match codec.configure(&format, Some(window), MediaCodecDirection::Decoder) {
-        Ok(()) => {}
-        Err(e) => {
-            return Err(VideoError::Sink(SinkError::Fallback(format!(
-                "configure: {e:?}"
-            ))));
-        }
-    }
-
-    check_current()?;
-
-    match codec.start() {
-        Ok(()) => Ok(CodecSession {
-            codec,
-            meta: CodecMeta {
-                mime: base_mime.to_string(),
-                width: params.width.unwrap_or(0),
-                height: params.height.unwrap_or(0),
-                csd0,
-                csd1,
-                nal_length_size: nal_len_size,
-                packets_are_annex_b: packets_annex_b,
-                bound_surface_id: surface_id,
-                output_revision,
-                prefer_software: force_software,
-                has_seen_output: false,
-                csd_progress: CsdProgress::Done,
-                current_producer: request.producer,
-                codec_epoch,
-                convert_p7_to_81,
-                has_hdr_static_info,
-                nominal_fps,
-            },
-        }),
-        Err(e) => Err(VideoError::Sink(SinkError::Fallback(format!(
-            "start: {e:?}"
-        )))),
-    }
+        } else {
+            match MediaCodec::from_decoder_type(base_mime) {
+                // With no AV1 hardware, Android picks its libgav1 component; its dav1d one is faster.
+                Some(c) if base_mime == "video/av01" && c.name().is_ok_and(|n| n == "c2.android.av1.decoder") => {
+                    MediaCodec::from_codec_name(DAV1D_DECODER).unwrap_or(c)
+                }
+                Some(c) => c,
+                None => return Err(VideoError::Unsupported),
+            }
+        };
+        check_current()?;
+        let (format, has_hdr_static_info) = build_media_format(base_mime, None, rate);
+        Ok((start(codec, &format)?, has_hdr_static_info))
+    })?;
+    Ok(CodecSession {
+        codec,
+        meta: CodecMeta {
+            mime: base_mime.to_string(),
+            width: params.width.unwrap_or(0),
+            height: params.height.unwrap_or(0),
+            csd0,
+            csd1,
+            nal_length_size: nal_len_size,
+            packets_are_annex_b: packets_annex_b,
+            bound_surface_id: surface_id,
+            output_revision,
+            prefer_software: force_software,
+            has_seen_output: false,
+            csd_progress: CsdProgress::Done,
+            current_producer: request.producer,
+            codec_epoch,
+            convert_p7_to_81,
+            has_hdr_static_info,
+            nominal_fps,
+            input: PictureInput::default(),
+            dv_off,
+            needs_flush: false,
+            trace: open_trace(),
+        },
+    })
 }
 
 fn resolve_nominal_fps(params: &CodecParameters) -> Option<f32> {
@@ -3182,29 +3144,13 @@ fn extract_csd(mime: &str, extradata: &[u8]) -> (Vec<u8>, Vec<u8>, usize, bool) 
     (csd0, csd1, nal_len_size, packets_annex_b)
 }
 
+/// The buffer trace of a codec that just opened, when the switch is on.
+fn open_trace() -> Option<Trace> {
+    trace_on(&super::audio::system_property(c"debug.peartube.video")).then(Trace::default)
+}
+
 fn video_log(msg: &str) {
     super::audio::log_info(c"peartube-video", msg);
-}
-
-/// Maps a Dolby Vision profile number to Android's `MediaCodecInfo.CodecProfileLevel` constant
-/// for HEVC-based Dolby Vision streams.
-fn android_dolby_vision_profile(profile: u8) -> Option<i32> {
-    match profile {
-        4 => Some(0x10),  // DolbyVisionProfileDvheDtr (16)
-        5 => Some(0x20),  // DolbyVisionProfileDvheStn (32)
-        7 => Some(0x80),  // DolbyVisionProfileDvheDtb (128)
-        8 => Some(0x100), // DolbyVisionProfileDvheSt  (256)
-        _ => None,
-    }
-}
-
-/// Maps a Dolby Vision level (`1..=13`) to Android's `MediaCodecInfo.CodecProfileLevel` bitmask.
-fn android_dolby_vision_level(level: u8) -> Option<i32> {
-    if (1..=13).contains(&level) {
-        Some(1i32 << (level - 1))
-    } else {
-        None
-    }
 }
 
 /// Finds a non-secure hardware `video/dolby-vision` decoder advertising `profile` in its
@@ -3212,7 +3158,7 @@ fn android_dolby_vision_level(level: u8) -> Option<i32> {
 fn find_dolby_vision_decoder(profile: u8) -> Option<(String, i32)> {
     use jni::objects::{JObjectArray, JString, JValue};
 
-    let target_profile = android_dolby_vision_profile(profile)?;
+    let target_profile = android_profile(profile)?;
     let Some(vm) = super::surface::SurfaceRegistry::global().java_vm() else {
         video_log(&format!("dv profile={profile}: no JavaVM yet; falling back to video/hevc"));
         return None;
