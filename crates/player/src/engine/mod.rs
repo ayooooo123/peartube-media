@@ -6130,14 +6130,20 @@ fn step_video_phase(
                         session.parallel_preroll = parallel_preview_preroll(stream, &packet, seek);
                     }
                 }
-                if skips_before_target(shared, stream, &packet, session.shown_seek, &mut session.non_reference) {
-                    if let Some(pts) = packet.pts {
+                let mut packet = packet;
+                let discard = packet.flags.discard;
+                if session.shown_seek < session.seek_generation && let Some(pts) = packet.pts {
+                    let work = preroll_work(shared, stream, session, &packet, pts);
+                    if work != PrerollWork::Decode {
                         session.scrub.skipped(stream.time_base.seconds_of(pts));
+                        if work == PrerollWork::Skip {
+                            if cache_after_send {
+                                session.gop_cache.record(Cow::Owned(QueuedPacket { packet, metadata }), stream.time_base);
+                            }
+                            return PhaseStep::Continue(VideoPhase::Feeding(feeding));
+                        }
+                        packet.flags.discard = true;
                     }
-                    if cache_after_send {
-                        session.gop_cache.record(Cow::Owned(QueuedPacket { packet, metadata }), stream.time_base);
-                    }
-                    return PhaseStep::Continue(VideoPhase::Feeding(feeding));
                 }
                 // Carry packet PTS for untimed decoded pictures.
                 session.packet_pts_seed = packet.pts;
@@ -6155,6 +6161,8 @@ fn step_video_phase(
                     }))
                 };
                 if cache_after_send {
+                    // Discard applies to this seek, not a later GOP replay.
+                    packet.flags.discard = discard;
                     session.gop_cache.record(Cow::Owned(QueuedPacket { packet, metadata }), stream.time_base);
                 }
                 match send_res {
@@ -6416,22 +6424,45 @@ fn preroll_origin(
     None
 }
 
-/// Whether `packet` holds a picture `preroll_origin` would drop once
-/// decoded and that no picture shown predicts from (`SeekSkips`, else
-/// `entry::NonReference`): such a picture is not decoded at all, so the
-/// pictures a seek decodes before its target cost less.
-fn skips_before_target(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrerollWork {
+    Decode,
+    ReferencesOnly,
+    Skip,
+}
+
+fn preroll_work(
     shared: &SharedState,
     stream: &StreamInfo,
+    session: &mut VideoSession,
     packet: &Packet,
-    shown_seek: u64,
-    non_reference: &mut entry::NonReference,
-) -> bool {
-    let Some(pts) = packet.pts else { return false };
-    let Some(seek) = *shared.active_seek.lock() else { return false };
-    seek.generation > shown_seek
-        && stream.time_base.seconds_of(pts) < seek.show_from
-        && (shared.seek_skips.lock().skips(seek.generation, pts) || non_reference.check(&stream.params, &packet.data))
+    pts: i64,
+) -> PrerollWork {
+    let Some(seek) = *shared.active_seek.lock() else { return PrerollWork::Decode };
+    let time = stream.time_base.seconds_of(pts);
+    if seek.generation != session.seek_generation || time >= seek.show_from {
+        return PrerollWork::Decode;
+    }
+    if shared.seek_skips.lock().skips(seek.generation, pts)
+        || session.non_reference.check(&stream.params, &packet.data)
+    {
+        return PrerollWork::Skip;
+    }
+    // Decode the references without packaging the picture for display.
+    // Keep the landing's immediate scrub history and regular timed output:
+    // sending compressed packets alone is not evidence of seek progress.
+    if matches!(stream.params.codec_id.as_str(), "h265" | "hevc")
+        && session.fel_composer.is_none()
+        && seek.origin == SeekOrigin::User
+        && !session.need_keyframe
+        && time + 0.5 < seek.show_from
+        && session.preroll_pts.is_some_and(|last| {
+            pts > last && stream.time_base.seconds_of(pts.saturating_sub(last)) < 0.5
+        })
+    {
+        return PrerollWork::ReferencesOnly;
+    }
+    PrerollWork::Decode
 }
 
 /// Where the video of seek generation `generation` shows from: the latest
@@ -8805,6 +8836,39 @@ mod platform_sw_fallback_tests {
         session.note_preroll_progress(0, end);
         session.note_preroll_progress(1, end);
         assert_eq!(session.effective_deadline(), end + READY_TIMEOUT, "backwards seek starts fresh");
+    }
+
+    #[test]
+    fn hevc_preroll_keeps_progress_and_the_scrub_landing() {
+        let (mut stream, shared) = make_video_stream_and_shared(false);
+        stream.params.codec_id = CodecId::new("hevc");
+        shared.seek_gen.store(1, Ordering::SeqCst);
+        let retired = Arc::new(AtomicBool::new(false));
+        let deadline = shared.active_now() + READY_TIMEOUT;
+        let mut s = VideoSession::new(&stream, &shared, &retired, 1, 1, deadline, false);
+        let seek = Seek { generation: 1, origin: SeekOrigin::User, target: 3.0, show_from: 3.0 };
+        *shared.active_seek.lock() = Some(seek);
+        let work = |s: &mut VideoSession, pts| {
+            let mut p = make_keyframe_packet(pts).packet;
+            p.flags.keyframe = false;
+            // TRAIL_R is a reference picture.
+            p.data = vec![0, 0, 1, 2, 1, 0x80];
+            preroll_work(&shared, &stream, s, &p, pts)
+        };
+        assert_eq!(work(&mut s, 2100), PrerollWork::Decode);
+        s.preroll_pts = Some(2000);
+        assert_eq!(work(&mut s, 2100), PrerollWork::ReferencesOnly);
+        assert_eq!(work(&mut s, 2000), PrerollWork::Decode);
+        for pts in [2500, 2999, 3000, 3001] {
+            assert_eq!(work(&mut s, pts), PrerollWork::Decode);
+        }
+        for last in [1000, i64::MIN] {
+            s.preroll_pts = Some(last);
+            assert_eq!(work(&mut s, 2100), PrerollWork::Decode);
+        }
+        *shared.active_seek.lock() = Some(Seek { generation: 2, ..seek });
+        s.preroll_pts = Some(2000);
+        assert_eq!(work(&mut s, 2100), PrerollWork::Decode);
     }
 
     #[test]
