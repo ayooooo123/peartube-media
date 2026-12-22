@@ -34,11 +34,6 @@ impl InputStamps {
         self.recent.push_back(us);
         us
     }
-
-    /// Forgets all pictures after a flush: the decoder holds none of them.
-    pub(crate) fn clear(&mut self) {
-        self.recent.clear();
-    }
 }
 
 #[cfg(test)]
@@ -121,14 +116,5 @@ mod tests {
         assert_eq!(stamps.next(Duration::ZERO), FIRST_PICTURE_US);
         // Two pictures clamped to the start of the film.
         assert_eq!(stamps.next(Duration::ZERO), FIRST_PICTURE_US + 1);
-    }
-
-    #[test]
-    fn a_flush_gives_the_exact_time_again() {
-        let mut stamps = InputStamps::default();
-        let at = Duration::from_millis(5_000);
-        assert_eq!(stamps.next(at), 5_000_000);
-        stamps.clear();
-        assert_eq!(stamps.next(at), 5_000_000);
     }
 }
