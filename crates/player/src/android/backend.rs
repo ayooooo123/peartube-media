@@ -482,6 +482,15 @@ impl VideoSink for VideoSinkWrapper {
         self.inner.lock().push_frame(producer, frame, pts)
     }
 
+    fn push_preview(
+        &mut self,
+        producer: ProducerId,
+        frame: &mut Option<VideoFrame>,
+        pts: Duration,
+    ) -> Result<(), VideoError> {
+        self.inner.lock().push_preview(producer, frame, pts)
+    }
+
     fn prepare_frame(
         &mut self,
         producer: ProducerId,

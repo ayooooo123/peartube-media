@@ -20,7 +20,7 @@
 //! Kept outside `#[cfg(target_os = "android")]` so host `cargo test` exercises it.
 
 use crate::android_hdr::SwSurfaceState;
-use crate::backend::{ProducerId, VideoError, VideoOutput, VideoRequest};
+use crate::backend::{ProducerId, SinkError, VideoError, VideoOutput, VideoRequest, VideoTarget};
 use oxideav_core::VideoFrame;
 use std::time::Duration;
 
@@ -81,35 +81,82 @@ impl PreviewLane {
     /// showing software frames, so it shows no preview at all.
     pub(crate) fn offer(
         &mut self,
-        _now: &SinkNow<'_>,
-        _intake: &Intake<'_>,
-        _producer: ProducerId,
-        _frame: &mut Option<VideoFrame>,
-        _pts: Duration,
+        now: &SinkNow<'_>,
+        intake: &Intake<'_>,
+        producer: ProducerId,
+        frame: &mut Option<VideoFrame>,
+        pts: Duration,
     ) -> Result<(), VideoError> {
-        Err(VideoError::Unsupported)
+        let request = match now.request {
+            Some(request) if request.producer == producer && !now.cancelled && !now.retiring => request,
+            _ => return Err(VideoError::Superseded),
+        };
+        if !matches!(request.target, VideoTarget::Frames { .. }) {
+            return Err(VideoError::Unsupported);
+        }
+        if let Some(error) = intake.error {
+            return Err(error.clone());
+        }
+        // The producer ended, or the owner is not set up yet.
+        if now.sealed || !intake.configured {
+            return Err(SinkError::WouldBlock.into());
+        }
+        // The request was made for an output that is no longer the current one.
+        if now.suspended || now.output.revision != request.output_revision {
+            return Err(VideoError::Superseded);
+        }
+        if !now.output.available {
+            return Err(SinkError::Unavailable.into());
+        }
+        // The seek's own picture is already on its way to the surface.
+        if self.played == Some(now.frame_epoch) {
+            return Err(VideoError::Superseded);
+        }
+        let Some(frame) = frame.take() else {
+            return Err(SinkError::WouldBlock.into());
+        };
+        self.queued = Some(QueuedPreview {
+            request: request.clone(),
+            frame_epoch: now.frame_epoch,
+            frame,
+            pts,
+        });
+        Ok(())
     }
 
     /// Hands the queued preview to the owner thread.
     pub(crate) fn take(&mut self) -> Option<QueuedPreview> {
-        None
+        self.queued.take()
     }
 
     /// Whether the owner may still post `preview`. False once a newer seek,
     /// producer or surface took over, or a played picture was admitted.
     /// False once the producer ended or the sink closes.
-    pub(crate) fn shows(&self, _preview: &QueuedPreview, _now: &SinkNow<'_>) -> bool {
-        false
+    pub(crate) fn shows(&self, preview: &QueuedPreview, now: &SinkNow<'_>) -> bool {
+        !now.sealed
+            && !now.retiring
+            && !now.cancelled
+            && now.frame_epoch == preview.frame_epoch
+            && self.played != Some(preview.frame_epoch)
+            && now.request.is_some_and(|request| request.producer == preview.request.producer)
+            && !now.suspended
+            && now.output.available
+            && now.output.revision == preview.request.output_revision
     }
 
     /// A played picture was admitted under `frame_epoch`. It replaces the
     /// previews of its seek: the queued one is dropped, and none shows or is
     /// taken until the next reset.
-    pub(crate) fn played(&mut self, _frame_epoch: u64) {}
+    pub(crate) fn played(&mut self, frame_epoch: u64) {
+        self.played = Some(frame_epoch);
+        self.queued = None;
+    }
 
     /// Drops the queued preview and its frame. The request changed, the
     /// player paused, the producer ended or the sink closes.
-    pub(crate) fn clear(&mut self) {}
+    pub(crate) fn clear(&mut self) {
+        self.queued = None;
+    }
 }
 
 /// How a software picture left the owner thread.
@@ -155,8 +202,24 @@ impl SwPicture {
     /// What this picture leaves behind after `post`. `surfaces` is what it
     /// learned about the surface on its way. A played picture reports all of
     /// it. A preview reports nothing, so only the preview itself is ever lost.
-    pub(crate) fn report(self, _post: SwPost, _surfaces: SwSurfaceState) -> SwReport {
-        SwReport::default()
+    pub(crate) fn report(self, post: SwPost, surfaces: SwSurfaceState) -> SwReport {
+        if self == SwPicture::Preview {
+            return SwReport::default();
+        }
+        let mut report = SwReport {
+            release_credit: true,
+            surfaces: Some(surfaces),
+            ..SwReport::default()
+        };
+        match post {
+            SwPost::Shown { hdr_output } => {
+                report.hdr = Some(hdr_output);
+                report.ready = true;
+            }
+            SwPost::Dropped => {}
+            SwPost::Failed(error) => report.error = Some(error),
+        }
+        report
     }
 }
 
@@ -164,7 +227,7 @@ impl SwPicture {
 mod tests {
     use super::*;
     use crate::android_hdr::SwSurface;
-    use crate::backend::{PictureReady, SinkError, VideoControl, VideoTarget};
+    use crate::backend::{PictureReady, VideoControl};
     use oxideav_core::{CodecId, CodecParameters};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;

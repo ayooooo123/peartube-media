@@ -6,8 +6,9 @@
 use super::backend::{BackendShared, BackendView};
 use super::surface::{SurfaceBinding, SurfaceBindingLease, SurfaceId};
 use super::vsync::{VsyncPacer, release_lead_ns};
-use crate::android_hdr::{SwColor, SwFrameShape, SwStandard, SwSurface, SwSurfaceState, HdrTransfer};
+use crate::android_hdr::{SwApplied, SwColor, SwFrameShape, SwStandard, SwSurface, SwSurfaceState, HdrTransfer};
 use crate::android_paused_frame::{PaintedSurface, PausedHold};
+use crate::android_preview::{Intake, PreviewLane, QueuedPreview, SinkNow, SwPicture, SwPost, SwReport};
 use crate::android_video::access_unit::{InputPlan, PictureInput, RpuRule};
 use crate::android_video::dovi::{android_profile, profile_level_keys};
 use crate::android_video::rate::{FormatNumber, open_with_rate, rate_keys};
@@ -150,9 +151,16 @@ pub(crate) struct MailboxState {
     pub frame_epoch: u64,
     pub retire_requested: bool,
     pub configured: bool,
+    /// The preview of a seek, outside the input credit.
+    pub preview: PreviewLane,
 }
 
 impl MailboxState {
+    /// The owner set the output up for `producer`'s current request.
+    fn is_configured(&self, producer: ProducerId) -> bool {
+        self.configured
+            && matches!(&self.transition_result, Some((p, Ok(_))) if *p == producer)
+    }
     fn validate_frame_admission(
         &self,
         producer: ProducerId,
@@ -217,6 +225,7 @@ impl VideoMailbox {
                 frame_epoch: 0,
                 retire_requested: false,
                 configured: false,
+                preview: PreviewLane::default(),
             }),
             wake_owner: Condvar::new(),
             wake_frontend: Mutex::new(None),
@@ -274,6 +283,7 @@ impl VideoMailbox {
             state.eos_requested = None;
             state.eos_confirmed = None;
             state.configured = false;
+            state.preview.clear();
             // Do not drop owner-held credit here; owner discards stale producer input.
             self.wake_owner.notify_all();
         }
@@ -282,6 +292,7 @@ impl VideoMailbox {
     pub fn request_retire(&self) {
         let mut state = self.state.lock();
         state.retire_requested = true;
+        state.preview.clear();
         self.wake_owner.notify_all();
     }
 
@@ -357,6 +368,7 @@ impl VideoMailbox {
     ) -> Result<(), VideoError> {
         let mut state = self.state.lock();
         let (request, frame_epoch) = state.validate_frame_admission(producer)?;
+        state.preview.played(frame_epoch);
         let f = frame.take().expect("push_frame called with Some");
         state.input = Some(MailboxInput::Frame {
             producer,
@@ -370,6 +382,74 @@ impl VideoMailbox {
         state.preparation = None;
         self.wake_owner.notify_all();
         Ok(())
+    }
+
+    /// Queues the preview of a seek for the owner thread. It takes no input
+    /// credit and never waits. `output` and `suspended` are the backend's
+    /// view of the surface now.
+    pub fn push_preview(
+        &self,
+        producer: ProducerId,
+        frame: &mut Option<VideoFrame>,
+        pts: Duration,
+        output: VideoOutput,
+        suspended: bool,
+    ) -> Result<(), VideoError> {
+        // User control code never runs under the mailbox lock.
+        let control = {
+            let state = self.state.lock();
+            state
+                .current_request
+                .as_ref()
+                .filter(|req| req.producer == producer)
+                .map(|req| (req.control.clone(), req.seek_generation))
+        };
+        let cancelled = control.is_some_and(|(control, seek)| control.cancelled(producer, seek));
+        let mut state = self.state.lock();
+        let state = &mut *state;
+        let now = SinkNow {
+            request: state.current_request.as_ref(),
+            cancelled,
+            frame_epoch: state.frame_epoch,
+            output,
+            suspended,
+            sealed: state.eos_requested == Some(producer),
+            retiring: state.retire_requested,
+        };
+        let intake = Intake {
+            configured: state.is_configured(producer),
+            error: state.async_error.as_ref().filter(|(p, _)| *p == producer).map(|(_, err)| err),
+        };
+        state.preview.offer(&now, &intake, producer, frame, pts)?;
+        self.wake_owner.notify_all();
+        Ok(())
+    }
+
+    /// Takes the queued preview for the owner thread, unless it went stale
+    /// while it waited.
+    pub(crate) fn take_preview_for_owner(&self, backend: &BackendView) -> Option<QueuedPreview> {
+        let preview = self.state.lock().preview.take()?;
+        self.preview_shows(&preview, backend).then_some(preview)
+    }
+
+    /// Whether the owner may still post `preview`. Never waits.
+    pub(crate) fn preview_shows(&self, preview: &QueuedPreview, backend: &BackendView) -> bool {
+        let output = backend.video_output();
+        let suspended = backend.is_suspended();
+        // User control code never runs under the mailbox lock.
+        let request = &preview.request;
+        let cancelled = request.control.cancelled(request.producer, request.seek_generation);
+        let state = self.state.lock();
+        let now = SinkNow {
+            request: state.current_request.as_ref(),
+            cancelled,
+            frame_epoch: state.frame_epoch,
+            output,
+            suspended,
+            sealed: state.eos_requested == Some(request.producer),
+            retiring: state.retire_requested,
+        };
+        state.preview.shows(preview, &now)
     }
 
     pub fn prepare_frame(
@@ -388,6 +468,7 @@ impl VideoMailbox {
 
         let token = PreparedFrameId(token_val);
         state.next_prepared_id = next_id;
+        state.preview.played(frame_epoch);
 
         let f = frame.take().expect("prepare_frame called with Some");
         state.input = Some(MailboxInput::Frame {
@@ -500,6 +581,8 @@ impl VideoMailbox {
         match state.eos_requested {
             None => {
                 state.eos_requested = Some(producer);
+                // No preview shows after the producer's last picture.
+                state.preview.clear();
                 self.wake_owner.notify_all();
             }
             Some(existing) if existing == producer => {}
@@ -767,9 +850,7 @@ impl VideoMailbox {
     }
 
     pub fn is_configured(&self, producer: ProducerId) -> bool {
-        let state = self.state.lock();
-        state.configured
-            && matches!(&state.transition_result, Some((p, Ok(_))) if *p == producer)
+        self.state.lock().is_configured(producer)
     }
 }
 
@@ -985,6 +1066,21 @@ impl VideoSink for AndroidVideoSink {
         pts: Duration,
     ) -> Result<(), VideoError> {
         self.mailbox.push_frame(producer, frame, pts)
+    }
+
+    fn push_preview(
+        &mut self,
+        producer: ProducerId,
+        frame: &mut Option<VideoFrame>,
+        pts: Duration,
+    ) -> Result<(), VideoError> {
+        self.mailbox.push_preview(
+            producer,
+            frame,
+            pts,
+            self.backend.video_output(),
+            self.backend.is_suspended(),
+        )
     }
 
     fn prepare_frame(
@@ -2025,6 +2121,9 @@ fn run_video_owner(
     let mut sw_surfaces = SwSurfaceState::default();
     // Persists across codec sessions so a replacement surface is recognised.
     let mut painted = PaintedSurface::default();
+    // The last preview the software path posted, for the log: its frame epoch
+    // and its time.
+    let mut preview_on_screen: Option<(u64, Duration)> = None;
 
     loop {
         if mailbox.state.lock().retire_requested {
@@ -2426,6 +2525,41 @@ fn run_video_owner(
         // Software frame path.
         if active_codec.is_none() && sw_frame_info.is_some() {
             if let Some(window) = current_window.as_ref() {
+                // The preview of a seek shows at once. It holds no input
+                // credit and it reports nothing.
+                if let Some(preview) = mailbox.take_preview_for_owner(&backend) {
+                    let VideoTarget::Frames { params, ready, .. } = &preview.request.target else {
+                        unreachable!("preview admission requires Frames");
+                    };
+                    // What a preview learns about the surface is not kept.
+                    let mut surfaces = sw_surfaces;
+                    let post = post_sw_frame(
+                        window,
+                        &preview.frame,
+                        params,
+                        &mut sw_stream,
+                        &mut surfaces,
+                        &mut applied_sw_geometry,
+                        &mut || mailbox.preview_shows(&preview, &backend),
+                    );
+                    let seek = preview.request.seek_generation;
+                    let pts_ms = preview.pts.as_millis();
+                    if matches!(post, SwPost::Shown { .. }) {
+                        video_log(&format!("preview shown pts_ms={pts_ms} seek={seek}"));
+                        preview_on_screen = Some((preview.frame_epoch, preview.pts));
+                    } else {
+                        video_log(&format!("preview not shown pts_ms={pts_ms} seek={seek}: {post:?}"));
+                    }
+                    settle_sw_picture(
+                        SwPicture::Preview.report(post, surfaces),
+                        preview.pts,
+                        preview.request.producer,
+                        ready,
+                        &mut sw_surfaces,
+                        &backend,
+                        &mailbox,
+                    );
+                }
                 if sw_frame_info.is_some() {
                     let has_frame = {
                         let state = mailbox.state.lock();
@@ -2447,18 +2581,12 @@ fn run_video_owner(
                                     continue;
                                 }
                             };
-                            let (sw_params, src_fmt, w, h, ready) = match &accepted.target {
-                                VideoTarget::Frames { params, ready, .. } => (
-                                    params,
-                                    params.pixel_format.unwrap_or(PixelFormat::Yuv420P),
-                                    params.width.unwrap_or(0),
-                                    params.height.unwrap_or(0),
-                                    ready,
-                                ),
+                            let (sw_params, ready) = match &accepted.target {
+                                VideoTarget::Frames { params, ready, .. } => (params, ready),
                                 _ => unreachable!("frame admission requires Frames"),
                             };
                             let req_ok = mailbox.await_frame_policy(&accepted, frame_epoch, &backend);
-                            if !req_ok || w == 0 || h == 0 {
+                            if !req_ok {
                                 mailbox.release_input_credit();
                             } else {
                                 // A late frame may already have been rejected while it was queued.
@@ -2475,336 +2603,50 @@ fn run_video_owner(
                                     mailbox.release_input_credit();
                                     continue;
                                 }
-                                let stream_signal = match &sw_stream {
-                                    Some((params, signal)) if Arc::ptr_eq(params, sw_params) => *signal,
-                                    _ => {
-                                        let signal = crate::android_hdr::stream_color_signal(sw_params);
-                                        sw_stream = Some((Arc::clone(sw_params), signal));
-                                        signal
-                                    }
-                                };
-                                let color = crate::android_hdr::sw_color(
-                                    sw_params,
-                                    stream_signal,
+                                let mut surfaces = sw_surfaces;
+                                let post = post_sw_frame(
+                                    window,
                                     &frame,
-                                    src_fmt,
-                                    w,
-                                    h,
+                                    sw_params,
+                                    &mut sw_stream,
+                                    &mut surfaces,
+                                    &mut applied_sw_geometry,
+                                    &mut || match prepared {
+                                        Some(token) => {
+                                            mailbox.await_frame_decision(
+                                                token,
+                                                producer,
+                                                &accepted,
+                                                frame_epoch,
+                                                &backend,
+                                            ) == DecisionResult::Present
+                                        }
+                                        None => mailbox.await_frame_policy(&accepted, frame_epoch, &backend),
+                                    },
                                 );
-                                let (yv12_ds, rgba_cs, full_range) =
-                                    (sw_data_space(&color), color.rgba, color.full_range);
-                                let mut decision_checked = false;
-                                let p010_bits = match src_fmt {
-                                    PixelFormat::Yuv420P10Le => Some(10u32),
-                                    PixelFormat::Yuv420P12Le => Some(12),
-                                    PixelFormat::Yuv420P16Le => Some(16),
-                                    _ => None,
+                                let replaced = if matches!(post, SwPost::Shown { .. }) {
+                                    preview_on_screen.take().filter(|(epoch, _)| *epoch == frame_epoch)
+                                } else {
+                                    None
                                 };
-                                let shape = SwFrameShape {
-                                    p010: p010_bits.is_some()
-                                        && frame.planes.len() >= 3
-                                        && (w & 1) == 0
-                                        && (h & 1) == 0,
-                                    yv12: src_fmt == PixelFormat::Yuv420P
-                                        && frame.planes.len() >= 3
-                                        && super::surface::yuv420p_planes_valid_for_yv12(
-                                            w,
-                                            h,
-                                            (&frame.planes[0].data, frame.planes[0].stride),
-                                            (&frame.planes[1].data, frame.planes[1].stride),
-                                            (&frame.planes[2].data, frame.planes[2].stride),
-                                        ),
-                                };
-                                let p010_plan = sw_surfaces.plan(shape, color.transfer);
-                                if let Some(src_bits) = p010_bits.filter(|_| p010_plan.surface == SwSurface::P010) {
-                                    let should_present = match prepared {
-                                        Some(token) => match mailbox.await_frame_decision(
-                                            token,
-                                            producer,
-                                            &accepted,
-                                            frame_epoch,
-                                            &backend,
-                                        ) {
-                                            DecisionResult::Present => true,
-                                            DecisionResult::Discard | DecisionResult::Cancelled => {
-                                                mailbox.release_input_credit();
-                                                false
-                                            }
-                                        },
-                                        None => {
-                                            if !mailbox.await_frame_policy(&accepted, frame_epoch, &backend) {
-                                                mailbox.release_input_credit();
-                                                false
-                                            } else {
-                                                true
-                                            }
-                                        }
-                                    };
-                                    if !should_present {
-                                        continue;
-                                    }
-                                    decision_checked = true;
-                                    let p010_fmt = super::surface::HAL_PIXEL_FORMAT_YCBCR_P010;
-                                    let p010_ds_id = i32::from(yv12_ds);
-                                    if sw_surfaces.configure(
-                                        window,
-                                        &mut applied_sw_geometry,
-                                        SwSurface::P010,
-                                        (w, h),
-                                        p010_fmt,
-                                        p010_ds_id,
-                                    ) {
-                                        if let Ok(mut guard) = window.lock(None) {
-                                            if super::surface::write_p010_locked_guard(
-                                                &mut guard,
-                                                w,
-                                                h,
-                                                src_bits,
-                                                (&frame.planes[0].data, frame.planes[0].stride),
-                                                (&frame.planes[1].data, frame.planes[1].stride),
-                                                (&frame.planes[2].data, frame.planes[2].stride),
-                                            ) {
-                                                drop(guard);
-                                                backend.set_video_hdr(p010_plan.hdr_output);
-                                                ready.ready(pts);
-                                                mailbox.release_input_credit();
-                                                continue;
-                                            }
-                                            drop(guard);
-                                        }
-                                        applied_sw_geometry = None;
-                                    }
-                                    // This surface keeps rejecting P010: later frames go straight to RGBA.
-                                    sw_surfaces.reject(SwSurface::P010);
+                                if let Some((_, preview_pts)) = replaced {
+                                    video_log(&format!(
+                                        "preview pts_ms={} replaced by picture pts_ms={} seek={}",
+                                        preview_pts.as_millis(),
+                                        pts.as_millis(),
+                                        accepted.seek_generation,
+                                    ));
                                 }
-                                // A buffer locked for YV12 that the RGBA route below writes instead.
-                                let mut rgba_held = None;
-                                let yv12_plan = sw_surfaces.plan(shape, color.transfer);
-                                if yv12_plan.surface == SwSurface::Yv12 {
-                                    let should_present = match prepared {
-                                        Some(token) => match mailbox.await_frame_decision(
-                                            token,
-                                            producer,
-                                            &accepted,
-                                            frame_epoch,
-                                            &backend,
-                                        ) {
-                                            DecisionResult::Present => true,
-                                            DecisionResult::Discard | DecisionResult::Cancelled => {
-                                                mailbox.release_input_credit();
-                                                false
-                                            }
-                                        },
-                                        None => {
-                                            if !mailbox.await_frame_policy(&accepted, frame_epoch, &backend) {
-                                                mailbox.release_input_credit();
-                                                false
-                                            } else {
-                                                true
-                                            }
-                                        }
-                                    };
-                                    if !should_present {
-                                        continue;
-                                    }
-                                    decision_checked = true;
-                                    let yv12_fmt = super::surface::HAL_PIXEL_FORMAT_YV12;
-                                    let yv12_ds_id = i32::from(yv12_ds);
-                                    if sw_surfaces.configure(
-                                        window,
-                                        &mut applied_sw_geometry,
-                                        SwSurface::Yv12,
-                                        (w, h),
-                                        yv12_fmt,
-                                        yv12_ds_id,
-                                    ) {
-                                        match window.lock(None) {
-                                            Ok(mut guard) => {
-                                                if super::surface::write_yv12_locked_guard(
-                                                    &mut guard,
-                                                    w,
-                                                    h,
-                                                    full_range,
-                                                    (&frame.planes[0].data, frame.planes[0].stride),
-                                                    (&frame.planes[1].data, frame.planes[1].stride),
-                                                    (&frame.planes[2].data, frame.planes[2].stride),
-                                                ) {
-                                                    drop(guard);
-                                                    backend.set_video_hdr(yv12_plan.hdr_output);
-                                                    ready.ready(pts);
-                                                    mailbox.release_input_credit();
-                                                    continue;
-                                                }
-                                                // The buffer refused YV12, so the frame takes the RGBA route
-                                                // below (tone map, sRGB, HDR mode). An RGBA buffer of the
-                                                // frame's size carries it. Any other buffer is posted as is:
-                                                // a wrong-size YV12 buffer holds neutral black.
-                                                if sw_surfaces.yv12_write_refused(
-                                                    i32::from(guard.format()),
-                                                    guard.width(),
-                                                    guard.height(),
-                                                    w as usize,
-                                                    h as usize,
-                                                ) {
-                                                    rgba_held = Some(guard);
-                                                } else {
-                                                    drop(guard);
-                                                }
-                                                applied_sw_geometry = None;
-                                            }
-                                            Err(_) => {
-                                                sw_surfaces.reject(SwSurface::Yv12);
-                                                applied_sw_geometry = None;
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // HDR reaches the sRGB surface tone-mapped to SDR.
-                                let rgba_plan = sw_surfaces.plan(shape, color.transfer);
-                                match crate::android_hdr::sw_rgba(&frame, src_fmt, w, h, rgba_cs, rgba_plan.tone_map) {
-                                    Ok((rgba_bytes, src_stride)) => {
-                                        if !decision_checked {
-                                            let should_present = match prepared {
-                                                Some(token) => {
-                                                    match mailbox.await_frame_decision(
-                                                        token,
-                                                        producer,
-                                                        &accepted,
-                                                        frame_epoch,
-                                                        &backend,
-                                                    ) {
-                                                        DecisionResult::Present => true,
-                                                        DecisionResult::Discard
-                                                        | DecisionResult::Cancelled => {
-                                                            mailbox.release_input_credit();
-                                                            false
-                                                        }
-                                                    }
-                                                }
-                                                None => {
-                                                    if !mailbox.await_frame_policy(&accepted, frame_epoch, &backend) {
-                                                        mailbox.release_input_credit();
-                                                        false
-                                                    } else {
-                                                        true
-                                                    }
-                                                }
-                                            };
-                                            if !should_present {
-                                                continue;
-                                            }
-                                        }
-                                        let rgba_fmt_id = i32::from(HardwareBufferFormat::R8G8B8A8_UNORM);
-                                        let srgb_ds_id = i32::from(DataSpace::Srgb);
-                                        let configured = if rgba_held.is_some() {
-                                            // The held buffer already has this size; the next frame
-                                            // sets the RGBA geometry.
-                                            sw_surfaces.configure_held_rgba(window, (w, h), srgb_ds_id)
-                                        } else {
-                                            sw_surfaces.configure(
-                                                window,
-                                                &mut applied_sw_geometry,
-                                                SwSurface::Rgba,
-                                                (w, h),
-                                                rgba_fmt_id,
-                                                srgb_ds_id,
-                                            )
-                                        };
-                                        if !configured {
-                                            // The SDR pixels must not reach a buffer under the older (possibly
-                                            // HDR) data space. Drop the frame: the next one sets both again.
-                                            if let Some(guard) = rgba_held.take() {
-                                                post_black_rgba(guard);
-                                            }
-                                            // RGBA is the last route: a surface that keeps refusing it shows
-                                            // no video, so playback stops with an error.
-                                            if sw_surfaces.is_rejected(SwSurface::Rgba) {
-                                                mailbox.set_async_error(
-                                                    producer,
-                                                    VideoError::Sink(SinkError::Fatal(
-                                                        "geometry: the surface refused RGBA buffers".into(),
-                                                    )),
-                                                );
-                                            }
-                                            mailbox.release_input_credit();
-                                        } else {
-                                            match rgba_held.take().map_or_else(|| window.lock(None), Ok) {
-                                                Ok(mut guard) => {
-                                                    let Some(bpp) =
-                                                        guard.format().bytes_per_pixel()
-                                                    else {
-                                                        mailbox.set_async_error(
-                                                            producer,
-                                                            VideoError::Sink(SinkError::Fatal(
-                                                                "locked buffer format has no bytes_per_pixel"
-                                                                    .into(),
-                                                            )),
-                                                        );
-                                                        mailbox.release_input_credit();
-                                                        drop(guard);
-                                                        continue;
-                                                    };
-                                                    let dst_stride_bytes = guard.stride() * bpp;
-                                                    let copy_h = (h as usize).min(guard.height());
-                                                    let Some(dst) = guard.bytes() else {
-                                                        mailbox.set_async_error(
-                                                            producer,
-                                                            VideoError::Sink(SinkError::Fatal(
-                                                                "locked buffer has no writable bytes"
-                                                                    .into(),
-                                                            )),
-                                                        );
-                                                        mailbox.release_input_credit();
-                                                        drop(guard);
-                                                        continue;
-                                                    };
-                                                    let src_bytes = &rgba_bytes;
-                                                    let copy_w = (w as usize * bpp)
-                                                        .min(dst_stride_bytes)
-                                                        .min(src_stride);
-                                                    for y in 0..copy_h {
-                                                        let s_off = y * src_stride;
-                                                        let d_off = y * dst_stride_bytes;
-                                                        if s_off + copy_w <= src_bytes.len()
-                                                            && d_off + copy_w <= dst.len()
-                                                        {
-                                                            write_bytes_to_uninit(
-                                                                &mut dst[d_off..d_off + copy_w],
-                                                                &src_bytes[s_off..s_off + copy_w],
-                                                            );
-                                                        }
-                                                    }
-                                                    drop(guard);
-                                                    backend.set_video_hdr(rgba_plan.hdr_output);
-                                                    ready.ready(pts);
-                                                    mailbox.release_input_credit();
-                                                }
-                                                Err(e) => {
-                                                    mailbox.set_async_error(
-                                                        producer,
-                                                        VideoError::Sink(SinkError::Fatal(
-                                                            format!("window.lock: {e:?}"),
-                                                        )),
-                                                    );
-                                                    mailbox.release_input_credit();
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        if let Some(guard) = rgba_held.take() {
-                                            post_black_rgba(guard);
-                                        }
-                                        mailbox.set_async_error(
-                                            producer,
-                                            VideoError::Sink(SinkError::Fatal(format!(
-                                                "convert: {e:?}"
-                                            ))),
-                                        );
-                                        mailbox.release_input_credit();
-                                    }
-                                }
+                                settle_sw_picture(
+                                    SwPicture::Played.report(post, surfaces),
+                                    pts,
+                                    producer,
+                                    ready,
+                                    &mut sw_surfaces,
+                                    &backend,
+                                    &mailbox,
+                                );
+                                continue;
                             }
                         }
                     }
@@ -2823,6 +2665,225 @@ fn run_video_owner(
             Duration::from_millis(10)
         };
         mailbox.wait_owner(wait_timeout);
+    }
+}
+
+/// Packs one software frame and posts it to `window`: as P010, as YV12 or as
+/// RGBA, by what the frame and the surface allow. `go` is asked just before
+/// a buffer is locked, and false withholds the frame. `surfaces` and
+/// `applied` take what the window accepted and refused on the way.
+fn post_sw_frame(
+    window: &NativeWindow,
+    frame: &VideoFrame,
+    sw_params: &Arc<CodecParameters>,
+    sw_stream: &mut Option<(Arc<CodecParameters>, ColorSignal)>,
+    surfaces: &mut SwSurfaceState,
+    applied: &mut SwApplied,
+    go: &mut dyn FnMut() -> bool,
+) -> SwPost {
+    let src_fmt = sw_params.pixel_format.unwrap_or(PixelFormat::Yuv420P);
+    let (w, h) = (sw_params.width.unwrap_or(0), sw_params.height.unwrap_or(0));
+    if w == 0 || h == 0 {
+        return SwPost::Dropped;
+    }
+    let stream_signal = match &*sw_stream {
+        Some((params, signal)) if Arc::ptr_eq(params, sw_params) => *signal,
+        _ => {
+            let signal = crate::android_hdr::stream_color_signal(sw_params);
+            *sw_stream = Some((Arc::clone(sw_params), signal));
+            signal
+        }
+    };
+    let color = crate::android_hdr::sw_color(sw_params, stream_signal, frame, src_fmt, w, h);
+    let (yv12_ds, rgba_cs, full_range) = (sw_data_space(&color), color.rgba, color.full_range);
+    let mut decision_checked = false;
+    let p010_bits = match src_fmt {
+        PixelFormat::Yuv420P10Le => Some(10u32),
+        PixelFormat::Yuv420P12Le => Some(12),
+        PixelFormat::Yuv420P16Le => Some(16),
+        _ => None,
+    };
+    let shape = SwFrameShape {
+        p010: p010_bits.is_some() && frame.planes.len() >= 3 && (w & 1) == 0 && (h & 1) == 0,
+        yv12: src_fmt == PixelFormat::Yuv420P
+            && frame.planes.len() >= 3
+            && super::surface::yuv420p_planes_valid_for_yv12(
+                w,
+                h,
+                (&frame.planes[0].data, frame.planes[0].stride),
+                (&frame.planes[1].data, frame.planes[1].stride),
+                (&frame.planes[2].data, frame.planes[2].stride),
+            ),
+    };
+    let p010_plan = surfaces.plan(shape, color.transfer);
+    if let Some(src_bits) = p010_bits.filter(|_| p010_plan.surface == SwSurface::P010) {
+        if !go() {
+            return SwPost::Dropped;
+        }
+        decision_checked = true;
+        let p010_fmt = super::surface::HAL_PIXEL_FORMAT_YCBCR_P010;
+        let p010_ds_id = i32::from(yv12_ds);
+        if surfaces.configure(window, applied, SwSurface::P010, (w, h), p010_fmt, p010_ds_id) {
+            if let Ok(mut guard) = window.lock(None) {
+                if super::surface::write_p010_locked_guard(
+                    &mut guard,
+                    w,
+                    h,
+                    src_bits,
+                    (&frame.planes[0].data, frame.planes[0].stride),
+                    (&frame.planes[1].data, frame.planes[1].stride),
+                    (&frame.planes[2].data, frame.planes[2].stride),
+                ) {
+                    drop(guard);
+                    return SwPost::Shown { hdr_output: p010_plan.hdr_output };
+                }
+                drop(guard);
+            }
+            *applied = None;
+        }
+        // This surface keeps rejecting P010: later frames go straight to RGBA.
+        surfaces.reject(SwSurface::P010);
+    }
+    // A buffer locked for YV12 that the RGBA route below writes instead.
+    let mut rgba_held = None;
+    let yv12_plan = surfaces.plan(shape, color.transfer);
+    if yv12_plan.surface == SwSurface::Yv12 {
+        if !go() {
+            return SwPost::Dropped;
+        }
+        decision_checked = true;
+        let yv12_fmt = super::surface::HAL_PIXEL_FORMAT_YV12;
+        let yv12_ds_id = i32::from(yv12_ds);
+        if surfaces.configure(window, applied, SwSurface::Yv12, (w, h), yv12_fmt, yv12_ds_id) {
+            match window.lock(None) {
+                Ok(mut guard) => {
+                    if super::surface::write_yv12_locked_guard(
+                        &mut guard,
+                        w,
+                        h,
+                        full_range,
+                        (&frame.planes[0].data, frame.planes[0].stride),
+                        (&frame.planes[1].data, frame.planes[1].stride),
+                        (&frame.planes[2].data, frame.planes[2].stride),
+                    ) {
+                        drop(guard);
+                        return SwPost::Shown { hdr_output: yv12_plan.hdr_output };
+                    }
+                    // The buffer refused YV12, so the frame takes the RGBA route
+                    // below (tone map, sRGB, HDR mode). An RGBA buffer of the
+                    // frame's size carries it. Any other buffer is posted as is:
+                    // a wrong-size YV12 buffer holds neutral black.
+                    if surfaces.yv12_write_refused(
+                        i32::from(guard.format()),
+                        guard.width(),
+                        guard.height(),
+                        w as usize,
+                        h as usize,
+                    ) {
+                        rgba_held = Some(guard);
+                    } else {
+                        drop(guard);
+                    }
+                    *applied = None;
+                }
+                Err(_) => {
+                    surfaces.reject(SwSurface::Yv12);
+                    *applied = None;
+                }
+            }
+        }
+    }
+
+    // HDR reaches the sRGB surface tone-mapped to SDR.
+    let rgba_plan = surfaces.plan(shape, color.transfer);
+    let (rgba_bytes, src_stride) =
+        match crate::android_hdr::sw_rgba(frame, src_fmt, w, h, rgba_cs, rgba_plan.tone_map) {
+            Ok(converted) => converted,
+            Err(e) => {
+                if let Some(guard) = rgba_held.take() {
+                    post_black_rgba(guard);
+                }
+                return SwPost::Failed(format!("convert: {e:?}"));
+            }
+        };
+    if !decision_checked && !go() {
+        return SwPost::Dropped;
+    }
+    let rgba_fmt_id = i32::from(HardwareBufferFormat::R8G8B8A8_UNORM);
+    let srgb_ds_id = i32::from(DataSpace::Srgb);
+    let configured = if rgba_held.is_some() {
+        // The held buffer already has this size; the next frame
+        // sets the RGBA geometry.
+        surfaces.configure_held_rgba(window, (w, h), srgb_ds_id)
+    } else {
+        surfaces.configure(window, applied, SwSurface::Rgba, (w, h), rgba_fmt_id, srgb_ds_id)
+    };
+    if !configured {
+        // The SDR pixels must not reach a buffer under the older (possibly
+        // HDR) data space. Drop the frame: the next one sets both again.
+        if let Some(guard) = rgba_held.take() {
+            post_black_rgba(guard);
+        }
+        // RGBA is the last route: a surface that keeps refusing it shows
+        // no video, so playback stops with an error.
+        return if surfaces.is_rejected(SwSurface::Rgba) {
+            SwPost::Failed("geometry: the surface refused RGBA buffers".into())
+        } else {
+            SwPost::Dropped
+        };
+    }
+    let mut guard = match rgba_held.take().map_or_else(|| window.lock(None), Ok) {
+        Ok(guard) => guard,
+        Err(e) => return SwPost::Failed(format!("window.lock: {e:?}")),
+    };
+    let Some(bpp) = guard.format().bytes_per_pixel() else {
+        return SwPost::Failed("locked buffer format has no bytes_per_pixel".into());
+    };
+    let dst_stride_bytes = guard.stride() * bpp;
+    let copy_h = (h as usize).min(guard.height());
+    let Some(dst) = guard.bytes() else {
+        return SwPost::Failed("locked buffer has no writable bytes".into());
+    };
+    let copy_w = (w as usize * bpp).min(dst_stride_bytes).min(src_stride);
+    for y in 0..copy_h {
+        let s_off = y * src_stride;
+        let d_off = y * dst_stride_bytes;
+        if s_off + copy_w <= rgba_bytes.len() && d_off + copy_w <= dst.len() {
+            write_bytes_to_uninit(
+                &mut dst[d_off..d_off + copy_w],
+                &rgba_bytes[s_off..s_off + copy_w],
+            );
+        }
+    }
+    drop(guard);
+    SwPost::Shown { hdr_output: rgba_plan.hdr_output }
+}
+
+/// Applies what a software picture leaves behind in the sink. A preview
+/// leaves nothing (`SwPicture::report`).
+fn settle_sw_picture(
+    report: SwReport,
+    pts: Duration,
+    producer: ProducerId,
+    ready: &PictureReady,
+    sw_surfaces: &mut SwSurfaceState,
+    backend: &BackendView,
+    mailbox: &VideoMailbox,
+) {
+    if let Some(surfaces) = report.surfaces {
+        *sw_surfaces = surfaces;
+    }
+    if let Some(hdr) = report.hdr {
+        backend.set_video_hdr(hdr);
+    }
+    if report.ready {
+        ready.ready(pts);
+    }
+    if let Some(error) = report.error {
+        mailbox.set_async_error(producer, VideoError::Sink(SinkError::Fatal(error)));
+    }
+    if report.release_credit {
+        mailbox.release_input_credit();
     }
 }
 
