@@ -25,6 +25,8 @@ Most differential tests compare with an external reference, called an oracle. Th
 | `SUBTITLE_TEST_FONTS` | The fonts from `scripts/fetch-subtitle-fonts.py` |
 | `VLC_SRC` | A VLC source checkout, for `subs-bitmap` and `subs-cc` |
 
+The pixel tests of `subs-render` use libass as their reference. The pinned FFmpeg has no libass, so they run the `ffmpeg` on your `PATH`, which must have the `subtitles` filter.
+
 Tests that need real video use files that you already have, passed in as a folder. Tests and coding agents must not download samples. Do not commit media files or the titles of real films or music.
 
 A person can fill `FFMPEG_SAMPLES` by hand with `bash corpus/fetch-samples.sh`. It downloads the pinned archive files and checks their hashes.

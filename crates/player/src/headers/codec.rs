@@ -5,14 +5,10 @@
 use oxideav_av1::{parse_leb128, parse_sequence_header, Av1CodecConfig, SequenceHeader};
 use oxideav_core::CodecParameters;
 
-use super::types::*;
+pub use hevc_packets::Framing;
+pub(crate) use hevc_packets::{extract_nals, push_nal};
 
-/// How the stream's video packets are framed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Framing {
-    LengthPrefixed(u8),
-    AnnexB,
-}
+use super::types::*;
 
 /// From the extradata: an avcC/hvcC record (first byte 1) -> LengthPrefixed(lengthSizeMinusOne+1); empty or Annex B extradata -> AnnexB.
 pub(crate) fn video_framing(params: &CodecParameters) -> Framing {
@@ -147,67 +143,6 @@ pub(crate) fn eac3_frame_samples(data: &[u8]) -> Option<u32> {
 // ---------------------------------------------------------------------------
 // Helpers: NAL / RBSP / SEI
 // ---------------------------------------------------------------------------
-
-pub(crate) fn extract_nals<'a>(data: &'a [u8], framing: Framing) -> Vec<&'a [u8]> {
-    let mut nals = Vec::new();
-    match framing {
-        Framing::LengthPrefixed(size) => {
-            let s = size as usize;
-            if s > 0 {
-                let mut pos = 0;
-                while pos + s <= data.len() {
-                    let mut len = 0usize;
-                    for &b in &data[pos..pos + s] {
-                        len = (len << 8) | (b as usize);
-                    }
-                    pos += s;
-                    if pos + len > data.len() {
-                        break;
-                    }
-                    if len > 0 {
-                        nals.push(&data[pos..pos + len]);
-                    }
-                    pos += len;
-                }
-            }
-        }
-        Framing::AnnexB => {
-            let mut i = 0;
-            let mut starts = Vec::new();
-            while i + 2 < data.len() {
-                if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-                    starts.push(i);
-                    i += 3;
-                } else {
-                    i += 1;
-                }
-            }
-            for (idx, &start) in starts.iter().enumerate() {
-                let nalu_start = start + 3;
-                let next_start = starts.get(idx + 1).copied().unwrap_or(data.len());
-                let mut nalu_end = next_start;
-                while nalu_end > nalu_start && data[nalu_end - 1] == 0 {
-                    nalu_end -= 1;
-                }
-                if nalu_end > nalu_start {
-                    nals.push(&data[nalu_start..nalu_end]);
-                }
-            }
-        }
-    }
-    nals
-}
-
-/// Appends one NAL unit to a packet with this framing.
-pub(crate) fn push_nal(packet: &mut Vec<u8>, nal: &[u8], framing: Framing) {
-    match framing {
-        Framing::AnnexB => packet.extend_from_slice(&[0, 0, 0, 1]),
-        Framing::LengthPrefixed(size) => {
-            packet.extend_from_slice(&(nal.len() as u32).to_be_bytes()[4 - usize::from(size)..]);
-        }
-    }
-    packet.extend_from_slice(nal);
-}
 
 fn unescape_rbsp(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());

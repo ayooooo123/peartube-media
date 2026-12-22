@@ -15,6 +15,8 @@
 //! Only a picture without an RPU, in a stream that has them, waits for the next
 //! packet. All other pictures pass at once.
 
+#![forbid(unsafe_code)]
+
 use std::collections::{HashMap, VecDeque};
 
 use oxideav_core::{
@@ -22,8 +24,84 @@ use oxideav_core::{
     Result, StreamInfo,
 };
 
-use crate::engine::entry;
-use crate::headers::codec::{Framing, extract_nals, push_nal};
+/// How the stream's video packets are framed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Framing {
+    LengthPrefixed(u8),
+    AnnexB,
+}
+
+pub fn extract_nals<'a>(data: &'a [u8], framing: Framing) -> Vec<&'a [u8]> {
+    let mut nals = Vec::new();
+    match framing {
+        Framing::LengthPrefixed(size) => {
+            let s = size as usize;
+            if s > 0 {
+                let mut pos = 0;
+                while pos + s <= data.len() {
+                    let mut len = 0usize;
+                    for &b in &data[pos..pos + s] {
+                        len = (len << 8) | (b as usize);
+                    }
+                    pos += s;
+                    if pos + len > data.len() {
+                        break;
+                    }
+                    if len > 0 {
+                        nals.push(&data[pos..pos + len]);
+                    }
+                    pos += len;
+                }
+            }
+        }
+        Framing::AnnexB => {
+            let mut i = 0;
+            let mut starts = Vec::new();
+            while i + 2 < data.len() {
+                if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+                    starts.push(i);
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            for (idx, &start) in starts.iter().enumerate() {
+                let nalu_start = start + 3;
+                let next_start = starts.get(idx + 1).copied().unwrap_or(data.len());
+                let mut nalu_end = next_start;
+                while nalu_end > nalu_start && data[nalu_end - 1] == 0 {
+                    nalu_end -= 1;
+                }
+                if nalu_end > nalu_start {
+                    nals.push(&data[nalu_start..nalu_end]);
+                }
+            }
+        }
+    }
+    nals
+}
+
+/// Appends one NAL unit to a packet with this framing.
+pub fn push_nal(packet: &mut Vec<u8>, nal: &[u8], framing: Framing) {
+    match framing {
+        Framing::AnnexB => packet.extend_from_slice(&[0, 0, 0, 1]),
+        Framing::LengthPrefixed(size) => {
+            packet.extend_from_slice(&(nal.len() as u32).to_be_bytes()[4 - usize::from(size)..]);
+        }
+    }
+    packet.extend_from_slice(nal);
+}
+
+/// HEVCDecoderConfigurationRecord extradata (FFmpeg's hevc decoder takes
+/// extradata not starting with a start code as one) frames NAL units by
+/// length.
+fn framing_of(extradata: &[u8]) -> Framing {
+    if extradata.len() < 23 || extradata.starts_with(&[0, 0, 1]) || extradata.starts_with(&[0, 0, 0, 1]) {
+        Framing::AnnexB
+    } else {
+        Framing::LengthPrefixed((extradata[21] & 3) + 1)
+    }
+}
 
 const VPS: u8 = 32;
 const PPS: u8 = 34;
@@ -39,7 +117,7 @@ const MAX_WAIT: u8 = 2;
 /// picture is damaged.
 const MAX_PENDING: usize = 64;
 
-pub(super) fn wrap(inner: Box<dyn Demuxer>) -> Box<dyn Demuxer> {
+pub fn wrap(inner: Box<dyn Demuxer>) -> Box<dyn Demuxer> {
     let streams: HashMap<u32, Stream> = inner
         .streams()
         .iter()
@@ -47,13 +125,7 @@ pub(super) fn wrap(inner: Box<dyn Demuxer>) -> Box<dyn Demuxer> {
             s.params.media_type == MediaType::Video
                 && matches!(s.params.codec_id.as_str(), "hevc" | "h265")
         })
-        .map(|s| {
-            let framing = match entry::hevc_framing(&s.params.extradata) {
-                entry::Framing::AnnexB => Framing::AnnexB,
-                entry::Framing::Length(size) => Framing::LengthPrefixed(size as u8),
-            };
-            (s.index, Stream::new(framing))
-        })
+        .map(|s| (s.index, Stream::new(framing_of(&s.params.extradata))))
         .collect();
     if streams.is_empty() {
         return inner;
