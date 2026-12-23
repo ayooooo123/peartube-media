@@ -358,8 +358,8 @@ mod sse2 {
     pub(crate) unsafe fn shift_u16(s: *const u8, d: *mut u8, n: usize, shift: u32, mask: u16) -> usize {
         let mut i = 0;
         // SAFETY: callers pass `2n` readable bytes in `s` and `2n` writable
-        // bytes in `d`; `load` reads 8 samples and the stores write 16 bytes
-        // only while `i + 16 <= n`.
+        // bytes in `d`; `load` reads 8 samples and the two stores write 16
+        // bytes each (32 total) only while `i + 16 <= n`.
         unsafe {
             let sh = _mm_cvtsi32_si128(shift as i32);
             let m = _mm_set1_epi16(mask as i16);
@@ -428,8 +428,8 @@ mod avx2 {
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn load(p: *const u8, i: usize, sh: __m128i, m: __m256i) -> __m256i {
-        // SAFETY: `load` is called with `i + 8 <= n` and `p` has `2n` bytes,
-        // so the 16 bytes read from `p + 2 * i` are in bounds.
+        // SAFETY: `load` is called with `i + 16 <= n` and `p` has `2n` bytes,
+        // so the 32 bytes read from `p + 2 * i` are in bounds.
         unsafe { _mm256_and_si256(_mm256_sll_epi16(_mm256_loadu_si256(p.add(2 * i).cast()), sh), m) }
     }
 
@@ -437,8 +437,8 @@ mod avx2 {
     pub(crate) unsafe fn shift_u16(s: *const u8, d: *mut u8, n: usize, shift: u32, mask: u16) -> usize {
         let mut i = 0;
         // SAFETY: callers pass `2n` readable bytes in `s` and `2n` writable
-        // bytes in `d`; `load` reads 8 samples and the stores write 32 bytes
-        // only while `i + 32 <= n`.
+        // bytes in `d`; `load` reads 16 samples and the two stores write 32
+        // bytes each (64 total) only while `i + 32 <= n`.
         unsafe {
             let sh = _mm_cvtsi32_si128(shift as i32);
             let m = _mm256_set1_epi16(mask as i16);
