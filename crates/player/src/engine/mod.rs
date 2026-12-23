@@ -1487,10 +1487,14 @@ fn software_decoder(ctx: &RuntimeContext, params: &CodecParameters) -> oxideav_c
 ///
 /// The budget follows the stream's pixel rate rather than the host's core
 /// count, because threads cost memory: each frame thread holds its own
-/// reference and working frames. Measured on 1080p, H.264 resident memory
-/// grows from 59 MiB on 1 thread to 566 MiB on 16, and HEVC from 63 MiB on 1
-/// to 256 MiB on 8; AV1 keeps up to clamp(4R, R+2, 2N) frames in flight. Real
-/// time needs far fewer threads than a 16-core host offers, so the tiers are:
+/// reference and working frames. On qotom-build (Atom C3758, 8 cores, release
+/// `perf`, commit 8741744, n=3 alternating, max 6 s, bench-isolated cores 6-7
+/// so 2-core affinity), `perf` peak RSS (wait4 ru_maxrss, including the
+/// input buffer) at 1080p60 was H.264 58/184/285 MiB on 1/4/8 threads, HEVC
+/// 65/212/285, VP9 68/149/182, and AV1 64/189/347. AV1 keeps up to
+/// clamp(4R, R+2, 2N) frames in flight. Known limit: tier tuning waits for an
+/// 8-core measurement, which qotom-slot cannot give today; rows above 2
+/// threads here are 2-core capped and are not scaling results. The tiers are:
 ///
 /// | pixel rate (luma samples/s) | threads |
 /// |-----------------------------|---------|
