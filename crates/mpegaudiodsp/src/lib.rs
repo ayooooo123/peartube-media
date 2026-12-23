@@ -119,6 +119,10 @@ fn mulh3(tmp1: u32, c: i32, s: u32) -> u32 {
 }
 
 pub fn dct32_fixed(out: &mut [i32], tab: &[i32]) {
+    // Fixed-size views let the compiler drop per-access bounds checks on the
+    // 32-tap butterfly loads and stores. Calls with shorter slices still panic.
+    let tab: &[i32; 32] = tab[..32].try_into().unwrap();
+    let out: &mut [i32; 32] = (&mut out[..32]).try_into().unwrap();
     let mut val = [0u32; 32];
 
     macro_rules! bf {
@@ -301,51 +305,95 @@ fn round_sample(sum: &mut i64) -> i16 {
     sum1.clamp(-32768, 32767) as i16
 }
 
-pub fn apply_window_fixed(synth_buf: &mut [i32], dither_state: &mut i32, samples: &mut [i16]) {
-    debug_assert!(synth_buf.len() >= 544);
-    debug_assert!(samples.len() >= 32);
+/// One `j` stage of the synthesis window: returns the updated `sum` and the
+/// `sum2` magnitude that is subtracted after `samples[j]` is rounded.
+/// All indices are compile-time constants, so the array accesses carry no
+/// bounds checks and the window coefficients fold to immediates.
+#[inline(always)]
+fn window_stage<const J: usize>(
+    src: &[i32; 512],
+    window: &[i32; 512],
+    sum: i64,
+) -> (i64, i64) {
+    let mut s = sum;
+    let mut s2 = 0i64;
 
+    macro_rules! step {
+        ($k:expr) => {{
+            let t = src[16 + J + 64 * $k] as i64;
+            s = s.wrapping_add((window[J + 64 * $k] as i64) * t);
+            s2 = s2.wrapping_add((window[32 - J + 64 * $k] as i64) * t);
+            let t = src[48 - J + 64 * $k] as i64;
+            s = s.wrapping_sub((window[J + 32 + 64 * $k] as i64) * t);
+            s2 = s2.wrapping_add((window[64 - J + 64 * $k] as i64) * t);
+        }};
+    }
+    step!(0);
+    step!(1);
+    step!(2);
+    step!(3);
+    step!(4);
+    step!(5);
+    step!(6);
+    step!(7);
+
+    (s, s2)
+}
+
+pub fn apply_window_fixed(synth_buf: &mut [i32], dither_state: &mut i32, samples: &mut [i16]) {
     let (src, dst) = synth_buf.split_at_mut(512);
     dst[..32].copy_from_slice(&src[..32]);
-
+    let src: &[i32; 512] = (&*src).try_into().unwrap();
+    let samples: &mut [i16; 32] = (&mut samples[..32]).try_into().unwrap();
+    let window: &[i32; 512] = &MPA_SYNTH_WINDOW_FIXED;
     let mut sum = *dither_state as i64;
-    let window = &MPA_SYNTH_WINDOW_FIXED;
 
-    for k in 0..8 {
-        sum += (window[k * 64] as i64) * (synth_buf[16 + k * 64] as i64);
+    macro_rules! dot8 {
+        ($wbase:expr, $sbase:expr) => {{
+            let mut acc = 0i64;
+            let mut k = 0usize;
+            while k < 8 {
+                let wi = $wbase + k * 64;
+                let si = $sbase + k * 64;
+                acc = acc.wrapping_add((window[wi] as i64) * (src[si] as i64));
+                k += 1;
+            }
+            acc
+        }};
     }
-    for k in 0..8 {
-        sum -= (window[32 + k * 64] as i64) * (synth_buf[48 + k * 64] as i64);
-    }
+
+    sum = sum
+        .wrapping_add(dot8!(0, 16))
+        .wrapping_sub(dot8!(32, 48));
 
     samples[0] = round_sample(&mut sum);
-    let mut w = 1usize;
-    let mut w2 = 31usize;
 
-    for j in 1..16 {
-        let mut sum2 = 0i64;
-        for k in 0..8 {
-            let tmp = synth_buf[16 + j + k * 64] as i64;
-            sum += (window[w + k * 64] as i64) * tmp;
-            sum2 -= (window[w2 + k * 64] as i64) * tmp;
-        }
-        for k in 0..8 {
-            let tmp = synth_buf[48 - j + k * 64] as i64;
-            sum -= (window[w + 32 + k * 64] as i64) * tmp;
-            sum2 -= (window[w2 + 32 + k * 64] as i64) * tmp;
-        }
-
-        samples[j] = round_sample(&mut sum);
-        sum += sum2;
-        samples[32 - j] = round_sample(&mut sum);
-        w += 1;
-        w2 -= 1;
+    macro_rules! stage {
+        ($j:literal) => {{
+            let (s, s2) = window_stage::<$j>(src, window, sum);
+            sum = s;
+            samples[$j] = round_sample(&mut sum);
+            sum = sum.wrapping_sub(s2);
+            samples[32 - $j] = round_sample(&mut sum);
+        }};
     }
+    stage!(1);
+    stage!(2);
+    stage!(3);
+    stage!(4);
+    stage!(5);
+    stage!(6);
+    stage!(7);
+    stage!(8);
+    stage!(9);
+    stage!(10);
+    stage!(11);
+    stage!(12);
+    stage!(13);
+    stage!(14);
+    stage!(15);
 
-    for k in 0..8 {
-        sum -= (window[w + 32 + k * 64] as i64) * (synth_buf[32 + k * 64] as i64);
-    }
-
+    sum = sum.wrapping_sub(dot8!(48, 32));
     samples[16] = round_sample(&mut sum);
     *dither_state = sum as i32;
 }
@@ -383,8 +431,8 @@ impl MpaSynth {
         sb_samples: &[i32; 32],
     ) {
         let offset = self.synth_buf_offset[ch];
-        dct32_fixed(&mut self.synth_buf[ch][offset..offset + 32], sb_samples);
-        apply_window_fixed(&mut self.synth_buf[ch][offset..], dither_state, out);
+        dct32_fixed(&mut self.synth_buf[ch][offset..offset + 544], sb_samples);
+        apply_window_fixed(&mut self.synth_buf[ch][offset..offset + 544], dither_state, out);
         self.synth_buf_offset[ch] = (offset.wrapping_sub(32)) & 511;
     }
 }
@@ -400,6 +448,78 @@ mod tests {
         dct32_fixed(&mut out_vec, &in_vec);
         let expected_first8 = [16000, -207437, 0, -22983, 0, -8224, 0, -4153];
         assert_eq!(&out_vec[..8], &expected_first8);
+    }
+
+    #[test]
+    fn test_window_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut synth = [0i32; 544];
+                for (i, v) in synth.iter_mut().enumerate() {
+                    *v = ((i as i64 * 7919 + 12345) % 200001 - 100000) as i32 * 3;
+                }
+                let mut dither = 0x0012_3456i32;
+                let mut samples = [0i16; 32];
+                apply_window_fixed(&mut synth, &mut dither, &mut samples);
+                assert_eq!(samples[0], 1375);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn test_window_and_streaming_bit_exact() {
+        let mut synth = [0i32; 544];
+        for (i, v) in synth.iter_mut().enumerate() {
+            *v = ((i as i64 * 7919 + 12345) % 200001 - 100000) as i32 * 3;
+        }
+        let mut dither = 0x0012_3456i32;
+        let mut samples = [0i16; 32];
+        apply_window_fixed(&mut synth, &mut dither, &mut samples);
+        let expected_samples = [
+            1375, 1671, 1768, 633, 764, -1771, -1713, -1608, -1519, -1447, -1390, -1350, -1328,
+            -1275, -1285, 924, 983, 1264, -895, -717, -603, -431, -261, -95, 63, 214, 357, 611,
+            -865, -676, -710, -568,
+        ];
+        assert_eq!(samples, expected_samples);
+        assert_eq!(dither, 2_402_368);
+        let expected_tail = [
+            -262965, -239208, -215451, -191694, -167937, -144180, -120423, -96666, -72909,
+            -49152, -25395, -1638, 22119, 45876, 69633, 93390, 117147, 140904, 164661, 188418,
+            212175, 235932, 259689, 283446, -292800, -269043, -245286, -221529, -197772,
+            -174015, -150258, -126501,
+        ];
+        assert_eq!(&synth[512..544], &expected_tail);
+
+        let mut mpa = MpaSynth::new();
+        let mut dithers = [0i32; 2];
+        let mut out = [0i16; 32];
+        let inputs: [[i32; 32]; 3] = [
+            std::array::from_fn(|i| (i as i32 * 13 - 200) * 1000),
+            std::array::from_fn(|i| if i & 1 == 0 { 32767 } else { -32768 }),
+            std::array::from_fn(|i| (i as i32 - 16) * 1_000_000),
+        ];
+        let mut all = Vec::new();
+        for step in 0..6 {
+            let ch = step & 1;
+            mpa.filter(ch, &mut dithers[ch], &mut out, &inputs[step % 3]);
+            all.extend_from_slice(&out);
+        }
+        let expected_filter = [
+            0i16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, -1, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, -1, 0, -15, 0,
+            -18, 0, -3, 0, -1, 0, 0, 0, -1, 0, -1, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, -1, 0, -2, 0, -5,
+            0, -7, 0, -16, 0, -36, 0, -116, 0, -1200, -99, -1372, 0, -171, 0, -68, 0, -38, 0,
+            -25, 0, -18, 0, -13, 0, -11, 0, 0, 0, 0, 0, 1, 0, 1, 0, 2, 0, 1, 0, 1, 0, -9, 0, -23,
+            0, -3, 0, -1, 0, -1, 0, 0, 0, 0, 0, 0, 0, 1,
+        ];
+        assert_eq!(all, expected_filter);
+        assert_eq!(dithers, [8_935_209, 10_083_079]);
+        assert_eq!(mpa.synth_buf_offset, [416, 416]);
     }
 
 }
