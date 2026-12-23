@@ -6,6 +6,8 @@
 //! Every request waits `RTT`, then its bytes cross one shared link at
 //! `PT_RTT_BW` bytes/s (default 5 MB/s; `0` for no bandwidth limit, where
 //! wall time divided by `RTT` counts the round trips the reader waited on).
+//! The source allows [`ByteSource::concurrent_reads`]; `PT_RTT_SERIAL=1`
+//! measures one that does not.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,6 +24,7 @@ struct SlowSource {
     bytes: Vec<u8>,
     /// Bytes/s of the link all requests share, `None` for no limit.
     bandwidth: Option<f64>,
+    concurrent: bool,
     /// When the link finishes the bytes already sent on it.
     link_free: Mutex<Instant>,
     calls: AtomicU64,
@@ -31,6 +34,10 @@ struct SlowSource {
 impl ByteSource for SlowSource {
     fn size(&self) -> Option<u64> {
         Some(self.bytes.len() as u64)
+    }
+
+    fn concurrent_reads(&self) -> bool {
+        self.concurrent
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -84,12 +91,14 @@ fn open_and_seek_round_trips() {
     let ctx = codecs::context();
     let bandwidth = std::env::var("PT_RTT_BW").map_or(5.0e6, |v| v.parse::<f64>().unwrap());
     let bandwidth = (bandwidth > 0.0).then_some(bandwidth);
+    let concurrent = std::env::var("PT_RTT_SERIAL").map_or(true, |v| v != "1");
     for path in std::env::var("PT_RTT_FILES").expect("PT_RTT_FILES").split(',') {
         let bytes = std::fs::read(path).unwrap();
         eprintln!("{path} ({} KiB)", bytes.len() / 1024);
         let src = Arc::new(SlowSource {
             bytes,
             bandwidth,
+            concurrent,
             link_free: Mutex::new(Instant::now()),
             calls: AtomicU64::new(0),
             read: AtomicU64::new(0),

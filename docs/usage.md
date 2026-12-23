@@ -49,7 +49,9 @@ Inputs come primarily from host-provided [`ByteSource`](../crates/player/src/sou
 Implement `ByteSource` (`size() -> Option<u64>`, `read_at(offset, buf)`, `cancel()`, optional `extension_hint()`) and pass it to `Player::open_source`.
 
 - `size() == Some(_)` enables random-access seeking. `None` streams unbounded or live input.
-- `Player` registers its `SourceMonitor` before it starts the pipeline thread. `Drop` can therefore call `ByteSource::cancel()` immediately, which unblocks in-flight IPC reads and lets the read-ahead worker join cleanly.
+- `read_at` returning `Ok(0)` before `size()` ends the stream there until the next seek. A seek asks again, so a source still receiving bytes is read on once it has them.
+- `read_at` calls come one at a time from one thread. Return `true` from `concurrent_reads()` only if `read_at` returns the right bytes when several calls at different offsets run at once, and `cancel()` unblocks all of them. The player then keeps up to four requests in flight, which saves round trips on a high-latency link.
+- `Player` registers its `SourceMonitor` before it starts the pipeline thread. `Drop` can therefore call `ByteSource::cancel()` immediately, which unblocks in-flight IPC reads and lets the read-ahead workers join cleanly.
 
 ## Native views
 
