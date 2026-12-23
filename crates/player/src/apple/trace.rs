@@ -53,11 +53,14 @@ fn resolve(var: Option<OsString>, report: &mut impl Write) -> Option<File> {
     match OpenOptions::new().create(true).append(true).open(&path) {
         Ok(file) => Some(file),
         Err(e) => {
-            let _ = writeln!(
+            if let Err(_stderr_failed) = writeln!(
                 report,
                 "[peartube-apple] {ENV}={}: cannot open trace file, tracing off: {e}",
                 path.to_string_lossy()
-            );
+            ) {
+                // Stderr itself failed: there is nowhere left to report, and a
+                // diagnostic trace must never panic the player.
+            }
             None
         }
     }
@@ -140,11 +143,14 @@ pub(crate) fn emit(pts: Option<Duration>, event: fmt::Arguments<'_>) {
 
 /// Reports only the first append failure per latch, so a full disk warns once.
 fn report_append_failure(latch: &AtomicBool, e: &io::Error, report: &mut impl Write) {
-    if !latch.swap(true, Ordering::Relaxed) {
-        let _ = writeln!(
+    if !latch.swap(true, Ordering::Relaxed)
+        && let Err(_stderr_failed) = writeln!(
             report,
             "[peartube-apple] {ENV}: trace append failed, later lines may be missing: {e}"
-        );
+        )
+    {
+        // Stderr itself failed: there is nowhere left to report, and a
+        // diagnostic trace must never panic the player.
     }
 }
 
