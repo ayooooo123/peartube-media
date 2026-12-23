@@ -38,4 +38,4 @@ This page explains how the engine works. For the API, see [Using the player](usa
 
 ## Safety
 
-Every non-`player` library crate and every pure-Rust module of `player` enforces `#[forbid(unsafe_code)]`; `unsafe` is confined to platform OS/FFI backends (`android`, `apple`) and POSIX/Mach clock helpers (`clock`). Demuxing and decoding run under `catch_unwind` with bounded packet queues, frame/canvas dimensions, and allocation budgets for untrusted peer streams.
+Every non-`player` library crate and every pure-Rust module of `player` enforces `#[forbid(unsafe_code)]`; `unsafe` is confined to platform OS/FFI backends (`android`, `apple`), POSIX/Mach clock helpers (`clock`), and the SIMD row kernels in `crates/player/src/pixpack.rs`, the one allowed SIMD exception. `pixpack` unsafe code is limited to row copy/fill and byte/word chroma interleave and shift on slices whose bounds are checked at every entry point, with an `unsafe trait` destination contract and every ISA path tested bit-exact against its scalar reference. Demuxing and decoding run under `catch_unwind` with bounded packet queues, frame/canvas dimensions, and allocation budgets for untrusted peer streams.
