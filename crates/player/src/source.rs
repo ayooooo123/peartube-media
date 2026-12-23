@@ -228,12 +228,18 @@ struct Blocks {
     eof_at: Option<u64>,
     /// Ticks on every use of a block, to evict the least recently used.
     clock: u64,
-    failure_start: Option<Instant>,
-    backoff: Duration,
-    retry_at: Option<Instant>,
+    /// Blocks whose last request failed. Each has its own budget and
+    /// backoff: a success elsewhere says nothing about them.
+    failures: HashMap<u64, Failure>,
     /// Times a fetch thread woke from waiting for work.
     #[cfg(test)]
     wakeups: u64,
+}
+
+struct Failure {
+    since: Instant,
+    backoff: Duration,
+    retry_at: Instant,
 }
 
 struct Block {
@@ -255,9 +261,7 @@ impl Blocks {
             tail_requested: false,
             eof_at: None,
             clock: 0,
-            failure_start: None,
-            backoff: Duration::from_millis(50),
-            retry_at: None,
+            failures: HashMap::new(),
             #[cfg(test)]
             wakeups: 0,
         }
@@ -273,8 +277,12 @@ impl Blocks {
             .min(BLOCK_SIZE) as usize
     }
 
-    /// Whether `index` has bytes left to request and no request in flight.
-    fn wants(&self, index: u64) -> bool {
+    /// Whether `index` has bytes left to request, no request in flight and
+    /// no failure backing off.
+    fn wants(&self, index: u64, now: Instant) -> bool {
+        if self.failures.get(&index).is_some_and(|failure| now < failure.retry_at) {
+            return false;
+        }
         let start = index.saturating_mul(BLOCK_SIZE);
         match self.map.get(&index) {
             None => start < self.end(),
@@ -290,11 +298,9 @@ impl Blocks {
     /// is in and the next, then the last block, then the blocks further
     /// ahead. Returns its block, offset and length.
     fn start_fetch(&mut self, cur_pos: u64) -> Option<(u64, u64, usize)> {
-        if self.retry_at.is_some_and(|at| Instant::now() < at) {
-            return None;
-        }
+        let now = Instant::now();
         let cur = cur_pos / BLOCK_SIZE;
-        let near = [cur, cur.saturating_add(1)].into_iter().find(|&i| self.wants(i));
+        let near = [cur, cur.saturating_add(1)].into_iter().find(|&i| self.wants(i, now));
         let (index, speculative) = if let Some(index) = near {
             self.make_room(cur, true);
             (index, false)
@@ -303,12 +309,12 @@ impl Blocks {
                 return None;
             }
             let tail = self.size.saturating_sub(1) / BLOCK_SIZE;
-            let next = if !self.tail_requested && self.wants(tail) {
+            let next = if !self.tail_requested && self.wants(tail, now) {
                 tail
             } else {
                 (cur + 1..=cur.saturating_add(AHEAD_BLOCKS))
                     .take_while(|i| i.saturating_mul(BLOCK_SIZE) < self.end())
-                    .find(|&i| self.wants(i))?
+                    .find(|&i| self.wants(i, now))?
             };
             if !self.make_room(cur, false) {
                 return None;
@@ -376,33 +382,37 @@ impl Blocks {
         match got {
             Ok([]) => {
                 self.eof_at = Some(self.eof_at.map_or(from, |eof| eof.min(from)));
-                self.recovered();
+                self.failures.remove(&index);
                 None
             }
             Ok(bytes) => {
                 block.data.extend_from_slice(bytes);
-                self.recovered();
+                self.failures.remove(&index);
                 None
             }
             Err(e) => {
                 if block.data.is_empty() {
                     self.map.remove(&index);
                 }
-                let since = *self.failure_start.get_or_insert_with(Instant::now);
-                if !suspended && since.elapsed() >= retry_budget {
+                let now = Instant::now();
+                let failure = self.failures.entry(index).or_insert(Failure {
+                    since: now,
+                    backoff: Duration::from_millis(50),
+                    retry_at: now,
+                });
+                if !suspended && now.duration_since(failure.since) >= retry_budget {
                     return Some(e.to_string());
                 }
-                self.retry_at = Some(Instant::now() + self.backoff);
-                self.backoff = (self.backoff * 2).min(Duration::from_millis(1000));
+                failure.retry_at = now + failure.backoff;
+                failure.backoff = (failure.backoff * 2).min(Duration::from_millis(1000));
                 None
             }
         }
     }
 
-    fn recovered(&mut self) {
-        self.failure_start = None;
-        self.backoff = Duration::from_millis(50);
-        self.retry_at = None;
+    /// When the next failed block may be requested again, if one waits.
+    fn next_retry(&self, now: Instant) -> Option<Instant> {
+        self.failures.values().map(|failure| failure.retry_at).filter(|&at| now < at).min()
     }
 }
 
@@ -1262,7 +1272,7 @@ fn seek_blocks(
     // worker clears its EOF on a seek.
     state.fatal_error = None;
     let blocks = state.blocks.as_mut().expect("a block source");
-    blocks.recovered();
+    blocks.failures.clear();
     blocks.eof_at = None;
     state.cur_pos = target;
     shared.worker_cv.notify_all();
@@ -1291,7 +1301,7 @@ fn fetch_loop(source: Arc<dyn ByteSource>, shared: Arc<SharedRing>, retry_budget
             // failed for good, only a notify.
             let parked = state.suspended || state.fatal_error.is_some();
             let blocks = state.blocks.as_ref().expect("a block source");
-            let retry = blocks.retry_at.filter(|&at| !parked && Instant::now() < at);
+            let retry = if parked { None } else { blocks.next_retry(Instant::now()) };
             match retry {
                 Some(at) => {
                     shared.worker_cv.wait_until(&mut state, at);
@@ -3122,6 +3132,31 @@ mod tests {
         assert!(fetcher_wakeups(&ra) - wakeups <= 2, "fetch threads woke while suspended");
         assert_eq!(src.calls(), calls, "requests while suspended");
         monitor.resume();
+    }
+
+    #[test]
+    fn byte_source_failing_block_surfaces_within_its_budget_while_others_arrive() {
+        const BUDGET: Duration = Duration::from_millis(300);
+        // The reader's block fails; the 127 others arrive every 20 ms, for
+        // longer than the budget.
+        let src = Arc::new(TestSource {
+            latency: Duration::from_millis(20),
+            fail_block: Some(0),
+            concurrent: true,
+            ..TestSource::new(128 * BLOCK_SIZE)
+        });
+        let source = Arc::clone(&src) as Arc<dyn ByteSource>;
+        let (failed, took) = within(Duration::from_secs(20), move || {
+            let mut ra = ReadAheadSource::from_byte_source_inner(source, BUDGET);
+            let t0 = Instant::now();
+            let got = ra.read(&mut [0u8; 16]);
+            (got.is_err(), t0.elapsed())
+        });
+        assert!(failed, "a block that keeps failing surfaces an error");
+        // Retries at 0, 70, 190 and 410 ms: the error surfaces near 430 ms.
+        assert!(took < BUDGET * 4, "error after {took:?}, budget {BUDGET:?}");
+        let tries = src.fail_calls.load(Ordering::SeqCst);
+        assert!(tries <= 8, "{tries} requests for the failing block: its backoff restarted");
     }
 
     #[test]
