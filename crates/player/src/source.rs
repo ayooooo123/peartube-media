@@ -231,6 +231,9 @@ struct Blocks {
     failure_start: Option<Instant>,
     backoff: Duration,
     retry_at: Option<Instant>,
+    /// Times a fetch thread woke from waiting for work.
+    #[cfg(test)]
+    wakeups: u64,
 }
 
 struct Block {
@@ -255,6 +258,8 @@ impl Blocks {
             failure_start: None,
             backoff: Duration::from_millis(50),
             retry_at: None,
+            #[cfg(test)]
+            wakeups: 0,
         }
     }
 
@@ -1280,9 +1285,23 @@ fn fetch_loop(source: Arc<dyn ByteSource>, shared: Arc<SharedRing>, retry_budget
             state.blocks.as_mut().expect("a block source").start_fetch(cur_pos)
         };
         let Some((index, from, len)) = job else {
-            let wake = state.blocks.as_ref().and_then(|blocks| blocks.retry_at);
-            let deadline = Instant::now() + Duration::from_millis(100);
-            shared.worker_cv.wait_until(&mut state, wake.map_or(deadline, |at| at.min(deadline)));
+            // Nothing to request until a seek, the reader leaving its block,
+            // a resume, a failure or a stop, which all notify; or, backing
+            // off, until the failed request may go out again. Suspended or
+            // failed for good, only a notify.
+            let parked = state.suspended || state.fatal_error.is_some();
+            let blocks = state.blocks.as_ref().expect("a block source");
+            let retry = blocks.retry_at.filter(|&at| !parked && Instant::now() < at);
+            match retry {
+                Some(at) => {
+                    shared.worker_cv.wait_until(&mut state, at);
+                }
+                None => shared.worker_cv.wait(&mut state),
+            }
+            #[cfg(test)]
+            {
+                state.blocks.as_mut().expect("a block source").wakeups += 1;
+            }
             continue;
         };
         let got = MutexGuard::unlocked(&mut state, || source.read_at(from, &mut buf[..len]));
@@ -1292,8 +1311,13 @@ fn fetch_loop(source: Arc<dyn ByteSource>, shared: Arc<SharedRing>, retry_budget
         let suspended = state.suspended;
         let blocks = state.blocks.as_mut().expect("a block source");
         let got = got.map(|n| &buf[..n.min(len)]);
+        let failed = got.is_err();
         if let Some(err) = blocks.finish_fetch(index, from, got, suspended, retry_budget) {
             state.fatal_error = Some(err);
+        }
+        if failed {
+            // The others wait for the retry time, or park on a fatal error.
+            shared.worker_cv.notify_all();
         }
         shared.consumer_cv.notify_all();
     }
@@ -3052,6 +3076,52 @@ mod tests {
             assert_eq!(rest.len() as u64, size - early);
             assert_pattern(early, &rest);
         });
+    }
+
+    fn fetcher_wakeups(ra: &ReadAheadSource) -> u64 {
+        ra.shared.state.lock().blocks.as_ref().expect("a block source").wakeups
+    }
+
+    #[test]
+    fn byte_source_fetchers_sleep_while_backing_off_failed_or_suspended() {
+        // One block, so every request after the first is a retry of it.
+        let src = Arc::new(TestSource {
+            fail_block: Some(0),
+            concurrent: true,
+            ..TestSource::new(BLOCK_SIZE)
+        });
+        let mut ra = ReadAheadSource::from_byte_source_inner(
+            Arc::clone(&src) as Arc<dyn ByteSource>,
+            Duration::from_millis(300),
+        );
+        // Backing off: a retry wakes each fetch thread about twice (its
+        // timer, the failure's notify).
+        std::thread::sleep(Duration::from_millis(250));
+        let (wakeups, calls) = (fetcher_wakeups(&ra), src.calls());
+        assert!(
+            wakeups <= 8 * (calls as u64 + 1),
+            "{wakeups} wakeups for {calls} requests while backing off"
+        );
+
+        // Failed for good: the fetch threads park until a seek.
+        let err = ra.read(&mut [0u8; 16]).unwrap_err();
+        assert!(err.to_string().contains("block unavailable"), "{err}");
+        std::thread::sleep(Duration::from_millis(100));
+        let (wakeups, calls) = (fetcher_wakeups(&ra), src.calls());
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(fetcher_wakeups(&ra) - wakeups <= 2, "fetch threads woke after a fatal error");
+        assert_eq!(src.calls(), calls, "requests after a fatal error");
+
+        // Suspended: they park until resumed.
+        let monitor = ra.monitor();
+        ra.seek(SeekFrom::Start(0)).unwrap();
+        monitor.suspend();
+        std::thread::sleep(Duration::from_millis(100));
+        let (wakeups, calls) = (fetcher_wakeups(&ra), src.calls());
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(fetcher_wakeups(&ra) - wakeups <= 2, "fetch threads woke while suspended");
+        assert_eq!(src.calls(), calls, "requests while suspended");
+        monitor.resume();
     }
 
     #[test]
