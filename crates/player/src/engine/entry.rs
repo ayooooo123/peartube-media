@@ -465,8 +465,9 @@ pub(super) const CLOSURE_PAST_SHOWN: usize = 48;
 /// a later one may reference ([`Closure::needed`]), so stopping early is
 /// safe; [`Closure::settled`] tells when reading on changes nothing.
 /// Anything the models do not follow (an entry that is not a random-access
-/// point, long-term references, scalable layers, a header that does not
-/// parse) gives up the whole closure ([`Closure::push`]).
+/// point, long-term references, scalable layers, Dolby Vision's enhancement
+/// layer, a header that does not parse) gives up the whole closure
+/// ([`Closure::push`]).
 pub(super) struct Closure {
     model: Model,
     /// Per packet, in decoding order: the earlier packets it predicts from.
@@ -486,7 +487,8 @@ enum Model {
 #[derive(Default)]
 struct Step {
     deps: Vec<usize>,
-    /// It must be decoded: it carries stream headers or no picture.
+    /// It must be decoded: it carries stream headers, an end of sequence or
+    /// no picture.
     root: bool,
 }
 
@@ -754,6 +756,9 @@ impl HevcDpb {
                 36 => end_of_sequence = true,
                 // Reserved VCL types.
                 22..=31 => return None,
+                // Dolby Vision profile 7's enhancement layer: the base
+                // rule ([`NonReference`]) keeps every packet carrying it.
+                63 => return None,
                 kind @ 0..=21 => {
                     // The slice header is well within the payload's start.
                     let payload = &nal[2..nal.len().min(4096 + 2)];
@@ -785,6 +790,9 @@ impl HevcDpb {
             step.root = true;
             return Some(step);
         };
+        // The decoder restarts at the next IRAP picture only if it sees the
+        // end of sequence.
+        step.root |= end_of_sequence;
         let restart = kind.is_irap() && (kind.is_idr() || kind.is_bla() || self.restart);
         if kind.is_irap() {
             self.rasl_dropped = restart;
@@ -1780,11 +1788,14 @@ mod tests {
         pictures
     }
 
-    /// Real encodes with one 300-picture GOP: a seek to pictures across it
-    /// that decodes only the packets [`Closure`] keeps (and none
-    /// [`NonReference`] skips) shows every picture from its target on
-    /// bit-exact, and decodes fewer packets than the non-reference rule
-    /// alone where the GOP is hierarchical (SVT-AV1).
+    /// Real encodes: a seek to pictures across them, decoding from the
+    /// random-access packet before its target only the packets [`Closure`]
+    /// keeps (and none [`NonReference`] skips), shows every picture from its
+    /// target on bit-exact, and decodes fewer packets than the
+    /// non-reference rule alone where the GOP is hierarchical (SVT-AV1).
+    /// libaom's frames name several reference slots each; the open-GOP
+    /// encode starts most seeks at a CRA picture whose RASL pictures are
+    /// not decoded.
     #[test]
     fn seeking_decodes_only_what_the_target_needs_bit_exact() {
         let x265: &[&str] = &["-c:v", "libx265", "-preset", "medium", "-x265-params",
@@ -1793,11 +1804,15 @@ mod tests {
         // before the target's is predicted from by nothing shown.
         let x265_ref1: &[&str] = &["-c:v", "libx265", "-preset", "medium", "-x265-params",
             "log-level=error:keyint=300:min-keyint=300:scenecut=0:bframes=4:b-pyramid=1:ref=1"];
-        let encodes: [(&str, &[&str]); 4] = [
+        let x265_open: &[&str] = &["-c:v", "libx265", "-preset", "medium", "-x265-params",
+            "log-level=error:keyint=50:min-keyint=50:scenecut=0:open-gop=1:bframes=4:b-pyramid=1:ref=1"];
+        let encodes: [(&str, &[&str]); 6] = [
             ("hevc.mkv", x265),
             ("hevc.ts", x265),
             ("hevc_ref1.mkv", x265_ref1),
+            ("hevc_open.mkv", x265_open),
             ("av1.mkv", &["-c:v", "libsvtav1", "-preset", "10", "-g", "300", "-svtav1-params", "hierarchical-levels=3"]),
+            ("av1_aom.mkv", &["-c:v", "libaom-av1", "-cpu-used", "8", "-g", "300", "-lag-in-frames", "25", "-b:v", "300k"]),
         ];
         for (name, codec) in encodes {
             let path = std::env::temp_dir().join(format!("peartube_seek_closure_{}_{name}", std::process::id()));
@@ -1818,11 +1833,18 @@ mod tests {
             let reference: std::collections::HashMap<_, _> = all.into_iter().collect();
             for target in [60, 150, 240, 299] {
                 let show_from = order[target];
-                let decode = seek_decodes(&stream, &packets, show_from, true);
-                let non_ref = seek_decodes(&stream, &packets, show_from, false);
+                // Where a seek lands: the latest random-access packet at or
+                // before the target.
+                let start = (0..packets.len())
+                    .rev()
+                    .find(|&i| packets[i].flags.keyframe && packets[i].pts.is_some_and(|pts| pts <= show_from))
+                    .unwrap();
+                let packets = &packets[start..];
+                let decode = seek_decodes(&stream, packets, show_from, true);
+                let non_ref = seek_decodes(&stream, packets, show_from, false);
                 let before = |d: &[bool]| packets.iter().zip(d).filter(|&(p, &d)| d && p.pts < Some(show_from)).count();
                 let (kept, kept_non_ref) = (before(&decode), before(&non_ref));
-                let mut shown: Vec<_> = decode_md5(&stream, &packets, &decode)
+                let mut shown: Vec<_> = decode_md5(&stream, packets, &decode)
                     .into_iter()
                     .filter(|(pts, _)| pts.is_some_and(|pts| pts >= show_from))
                     .collect();
@@ -1832,12 +1854,123 @@ mod tests {
                     assert_eq!(reference.get(pts), Some(md5), "{name} target {target}: picture at pts {pts:?}");
                 }
                 assert!(kept <= kept_non_ref, "{name} target {target}: {kept} packets before it, non-reference rule {kept_non_ref}");
-                if (name.starts_with("av1") || name.contains("ref1")) && target >= 150 {
+                if matches!(name, "av1.mkv" | "hevc_ref1.mkv") && target >= 150 {
                     assert!(kept < kept_non_ref, "{name} target {target}: closure {kept} vs non-reference rule {kept_non_ref}");
                 }
                 eprintln!("{name} target {target}: decoded {kept} packets before it (non-reference rule {kept_non_ref}), {} shown bit-exact", shown.len());
             }
         }
+    }
+
+    /// An end of sequence (NAL type 36) at the end of the packet before a
+    /// CRA picture: the decoder restarts there and drops the CRA's RASL
+    /// pictures. A seek into that RASL range keeps the end of sequence's
+    /// packet, so the decoder refuses no packet and shows every picture the
+    /// non-reference rule alone shows.
+    #[test]
+    fn seeking_past_an_end_of_sequence_keeps_its_packet() {
+        use oxideav_core::{Error, Frame};
+        let path = std::env::temp_dir().join(format!("peartube_seek_eos_{}.ts", std::process::id()));
+        let status = std::process::Command::new(refcheck::system_ffmpeg())
+            .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=6",
+                "-pix_fmt", "yuv420p", "-c:v", "libx265", "-preset", "medium", "-x265-params",
+                "log-level=error:keyint=50:min-keyint=50:scenecut=0:open-gop=1:bframes=4:b-pyramid=1:ref=1"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "encode");
+        let (stream, mut packets) = video_packets(&path);
+        std::fs::remove_file(&path).expect("remove temp fixture");
+        assert_eq!(hevc_framing(&stream.params.extradata), Framing::AnnexB);
+        let kind = |p: &oxideav_core::Packet| {
+            nals(&p.data, Framing::AnnexB).iter().filter_map(|n| hevc_nal_header(n)).map(|h| h.0).find(|&t| t <= 21)
+        };
+        let cra = (1..packets.len()).find(|&i| kind(&packets[i]) == Some(21)).expect("a CRA picture");
+        let rasl: Vec<i64> =
+            packets[cra + 1..].iter().take_while(|p| matches!(kind(p), Some(8 | 9))).filter_map(|p| p.pts).collect();
+        let show_from = *rasl.iter().min().expect("RASL pictures");
+        let eos = &mut packets[cra - 1];
+        let mut data = eos.data.to_vec();
+        data.extend_from_slice(&[0, 0, 1, 0x48, 0x01]);
+        let mut with_eos = oxideav_core::Packet::new(eos.stream_index, eos.time_base, data);
+        (with_eos.pts, with_eos.dts, with_eos.duration, with_eos.flags) = (eos.pts, eos.dts, eos.duration, eos.flags);
+        *eos = with_eos;
+        // As the engine feeds them: a packet the decoder refuses is dropped.
+        let shown = |decode: &[bool]| {
+            let ctx = codecs::context();
+            let mut decoder = ctx.codecs.first_decoder(&stream.params).unwrap();
+            let (mut refused, mut shown) = (0, 0);
+            for (packet, _) in packets.iter().zip(decode).filter(|&(_, &d)| d) {
+                if decoder.send_packet(packet).is_err() {
+                    refused += 1;
+                    continue;
+                }
+                loop {
+                    match decoder.receive_frame() {
+                        Ok(Frame::Video(f)) => shown += usize::from(f.pts.is_some_and(|pts| pts >= show_from)),
+                        Ok(_) => {}
+                        Err(Error::NeedMore | Error::Eof) => break,
+                        Err(e) => panic!("receive: {e}"),
+                    }
+                }
+            }
+            (refused, shown)
+        };
+        let closure = seek_decodes(&stream, &packets, show_from, true);
+        assert!(closure[cra - 1], "the end of sequence's packet is decoded");
+        let (refused, pictures) = shown(&closure);
+        assert_eq!(refused, 0, "packets refused");
+        assert_eq!(pictures, shown(&seek_decodes(&stream, &packets, show_from, false)).1, "pictures shown");
+        assert!(pictures > 50, "{pictures} pictures shown");
+    }
+
+    /// Dolby Vision profile 7 carries its enhancement layer in NAL units of
+    /// type 63 beside the base layer: the closure gives up, and every such
+    /// packet stays decoded as the non-reference rule keeps it.
+    #[test]
+    fn a_dolby_vision_enhancement_layer_gives_up_the_closure() {
+        let p = params("hevc", &[]);
+        let mut closure = Closure::new(&p).unwrap();
+        let enhancement = annex_b(&[&[0x7E, 0x01, 0x26, 0x09, 0xDE, 0xAD]]);
+        assert!(!closure.push(&enhancement, false));
+        assert!(!non_reference(&p, &enhancement));
+    }
+
+    /// A skipped picture whose order count a decoded picture's derives from
+    /// (its `prevTid0Pic`) stays decoded: with 4-bit order count LSBs the
+    /// picture at LSB 2 counts 18 after the one at 12, and 2 after the one
+    /// at 6.
+    #[test]
+    fn the_picture_an_order_count_derives_from_stays_decoded() {
+        let mut dpb = HevcDpb::new(&params("hevc", &[]));
+        let count = |kind: u8, lsb: u32, poc: i32| Some(PocStep { kind: NalKind::new(kind), temporal: 0, lsb, max_lsb: 16, restart: kind == 19, poc });
+        dpb.counts = vec![count(19, 0, 0), count(1, 6, 6), count(1, 12, 12), count(1, 2, 18)];
+        let closure = Closure {
+            model: Model::Hevc(dpb),
+            deps: vec![Vec::new(), vec![0], vec![1], vec![1]],
+            roots: vec![false, false, false, true],
+            first_shown: Some(3),
+        };
+        assert_eq!(closure.needed(), [true, true, true, true]);
+    }
+
+    /// The closure reads at most [`CLOSURE_PAST_SHOWN`] packets past the
+    /// first one shown, and then decodes every picture a later packet may
+    /// still predict from.
+    #[test]
+    fn the_closure_settles_after_its_read_ahead_cap() {
+        let mut slots = Av1Slots { seq: None, slots: [None; 8] };
+        // Packet 0 holds a slot nothing given predicts from.
+        slots.slots[7] = Some((0, true));
+        let mut closure = Closure { model: Model::Av1(slots), deps: vec![Vec::new()], roots: vec![false], first_shown: None };
+        for n in 1..=CLOSURE_PAST_SHOWN + 1 {
+            assert!(!closure.settled(), "settled after {n} packets");
+            closure.deps.push(Vec::new());
+            closure.roots.push(true);
+            closure.first_shown.get_or_insert(n);
+        }
+        assert!(closure.settled());
+        assert!(closure.needed()[0], "a picture a later packet may predict from");
     }
 
     /// Frames decoded and decode time per seek into a GOP, from its
