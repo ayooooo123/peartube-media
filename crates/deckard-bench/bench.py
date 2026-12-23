@@ -234,6 +234,14 @@ def fmt(v, unit):
     return f"{v:.2f}" if isinstance(v, float) else str(v)
 
 
+def spread(values, unit):
+    """Format min/median/max over the repetitions, or None without measurements."""
+    vals = [v for v in values if v is not None]
+    if not vals:
+        return None
+    return "/".join(fmt(v, unit) for v in (min(vals), statistics.median(vals), max(vals)))
+
+
 def report(work):
     db = json.load(open(os.path.join(work, "results.json")))
     meta = db["meta"]
@@ -267,11 +275,12 @@ def report(work):
                         return f"VOID ({side} #{i}: landing timestamp differs)"
         return ""
 
-    def add(metric, label, codec, unit, lower_better, pt, dk, st, bad, note=""):
+    def add(metric, label, codec, unit, lower_better, pt, dk, st, bad, note="", pt_spread=None, dk_spread=None, st_spread=None):
         adv = None if not pt or not dk else (dk / pt if lower_better else pt / dk)
         v = bad or verdict(adv)
         rows.append({"metric": metric, "case": label, "unit": unit, "pt": pt, "dk": dk, "st": st, "adv": adv,
-                     "verdict": v, "lever": "" if "PASS" in v else lever(metric, codec), "note": note})
+                     "verdict": v, "lever": "" if "PASS" in v else lever(metric, codec), "note": note,
+                     "pt_spread": pt_spread, "dk_spread": dk_spread, "st_spread": st_spread})
 
     for cid, entry in sorted(db["runs"].items()):
         case, runs = entry["case"], entry["runs"]
@@ -288,30 +297,52 @@ def report(work):
                 bound = f"FAIL (PT hit the engine's 5 s seek deadline; advantage ≤ {dk / 5000:.2f}x)" if dk else "ERR"
                 rows.append({"metric": "seek", "case": label, "unit": "ms", "pt": None, "pt_text": "> 5000",
                              "dk": dk, "st": med(runs["stock"], "ms"), "adv": None, "verdict": bound,
-                             "lever": lever("seek", codec), "note": ""})
+                             "lever": lever("seek", codec), "note": "",
+                             "dk_spread": spread([r.get("ms") for r in runs["deckard"]], "ms"),
+                             "st_spread": spread([r.get("ms") for r in runs["stock"]], "ms")})
                 continue
             add(case["mode"], label, codec, "ms", True,
-                med(runs["pt"], "ms"), dk, med(runs["stock"], "ms"), bad)
+                med(runs["pt"], "ms"), dk, med(runs["stock"], "ms"), bad, pt_spread=spread([r.get("ms") for r in runs["pt"]], "ms"),
+                dk_spread=spread([r.get("ms") for r in runs["deckard"]], "ms"),
+                st_spread=spread([r.get("ms") for r in runs["stock"]], "ms"))
             if case["mode"] == "seek":
                 add("seek frames out", label, codec, "frames", True,
-                    med(runs["pt"], "decoded"), med(runs["deckard"], "decoded"), med(runs["stock"], "decoded"), bad)
+                    med(runs["pt"], "decoded"), med(runs["deckard"], "decoded"), med(runs["stock"], "decoded"), bad,
+                    pt_spread=spread([r.get("decoded") for r in runs["pt"]], "frames"),
+                    dk_spread=spread([r.get("decoded") for r in runs["deckard"]], "frames"),
+                    st_spread=spread([r.get("decoded") for r in runs["stock"]], "frames"))
         else:
             label = f"{case['file']} ({m['width']}x{m['height']} {m['depth']}-bit, {case['arg']} frames)"
             add("decode", label, codec, "fps", False,
-                med(runs["pt"], "fps"), med(runs["deckard"], "fps"), med(runs["stock"], "fps"), bad)
+                med(runs["pt"], "fps"), med(runs["deckard"], "fps"), med(runs["stock"], "fps"), bad,
+                pt_spread=spread([r.get("fps") for r in runs["pt"]], "fps"),
+                dk_spread=spread([r.get("fps") for r in runs["deckard"]], "fps"),
+                st_spread=spread([r.get("fps") for r in runs["stock"]], "fps"))
 
-            def cpu_per_min(side):
-                c, f = med(runs[side], "cpu_ms"), med(runs[side], "frames")
-                return c / 1e3 / (f / m["fps"]) * 60 if c and f else None
+            def cpu_per_min_values(side):
+                vals = []
+                for r in runs[side]:
+                    c, f = r.get("cpu_ms"), r.get("frames")
+                    if c and f:
+                        vals.append(c / 1e3 / (f / m["fps"]) * 60)
+                return vals
 
-            add("CPU-s / min", label, codec, "s", True, cpu_per_min("pt"), cpu_per_min("deckard"), cpu_per_min("stock"), bad)
+            def med_vals(vals):
+                return statistics.median(vals) if vals else None
 
-            def mib(side, k):
-                v = med(runs[side], k)
-                return v / 1024 if v else None
+            pt_cpu, dk_cpu, st_cpu = cpu_per_min_values("pt"), cpu_per_min_values("deckard"), cpu_per_min_values("stock")
+            add("CPU-s / min", label, codec, "s", True, med_vals(pt_cpu), med_vals(dk_cpu), med_vals(st_cpu), bad,
+                pt_spread=spread(pt_cpu, "s"), dk_spread=spread(dk_cpu, "s"), st_spread=spread(st_cpu, "s"))
 
-            add("peak RSS", label, codec, "MiB", True, mib("pt", "peak_rss_kb"), mib("deckard", "peak_rss_kb"), mib("stock", "peak_rss_kb"), "")
-            add("peak PSS", label, codec, "MiB", True, mib("pt", "peak_pss_kb"), mib("deckard", "peak_pss_kb"), mib("stock", "peak_pss_kb"), "")
+            def mib_values(side, k):
+                return [r[k] / 1024 for r in runs[side] if r.get(k)]
+
+            pt_rss, dk_rss, st_rss = mib_values("pt", "peak_rss_kb"), mib_values("deckard", "peak_rss_kb"), mib_values("stock", "peak_rss_kb")
+            add("peak RSS", label, codec, "MiB", True, med_vals(pt_rss), med_vals(dk_rss), med_vals(st_rss), "",
+                pt_spread=spread(pt_rss, "MiB"), dk_spread=spread(dk_rss, "MiB"), st_spread=spread(st_rss, "MiB"))
+            pt_pss, dk_pss, st_pss = mib_values("pt", "peak_pss_kb"), mib_values("deckard", "peak_pss_kb"), mib_values("stock", "peak_pss_kb")
+            add("peak PSS", label, codec, "MiB", True, med_vals(pt_pss), med_vals(dk_pss), med_vals(st_pss), "",
+                pt_spread=spread(pt_pss, "MiB"), dk_spread=spread(dk_pss, "MiB"), st_spread=spread(st_pss, "MiB"))
 
     size_path = os.path.join(work, "size.json")
     if os.path.exists(size_path):
@@ -321,9 +352,20 @@ def report(work):
             mb = lambda v: v / 2**20 if v else None
             add("size (stripped)", target, "*", "MiB", True, mb(pt), mb(dk), mb(st), "", s.get("note", ""))
 
+    for item in meta.get("not_measured", []):
+        case = item["case"]
+        if case.get("id") in db["runs"]:
+            continue
+        m = files[case["file"]]
+        label = f"{case['file']} ({m['width']}x{m['height']} {m['depth']}-bit, {case['arg']} frames)"
+        for metric, unit in (("decode", "fps"), ("CPU-s / min", "s"), ("peak RSS", "MiB"), ("peak PSS", "MiB")):
+            rows.append({"metric": metric, "case": label, "unit": unit, "pt": None, "dk": None, "st": None,
+                         "adv": None, "verdict": item["reason"], "lever": lever(metric, m["codec"]),
+                         "note": "", "pt_text": "–", "unmeasured": True})
+
     out = []
     out.append(f"Machine: {meta.get('cpu')} ({meta.get('nproc')} threads), software decode on both sides. "
-               f"n = {meta.get('n')} per side per case, alternating order, medians.")
+               f"n = {meta.get('n')} per side per case, alternating order; speed cells are min/median/max, ratios use medians.")
     if meta.get("measured_commit"):
         dirty = " (dirty)" if meta.get("measured_dirty") else ""
         out.append(f"Measured commit: `{meta['measured_commit']}`{dirty}.")
@@ -335,13 +377,19 @@ def report(work):
     if loads:
         out.append(f"1-min load at each run start: min {min(loads):.1f}, median {statistics.median(loads):.1f}, max {max(loads):.1f}.")
     out.append("")
-    out.append("| metric | case | PearTube | Deckard | stock 9.1 | PT advantage | verdict | lever |")
+    out.append("| metric | case | PearTube (min/med/max) | Deckard (min/med/max) | stock 9.1 (min/med/max) | PT advantage | verdict | lever |")
     out.append("|---|---|---:|---:|---:|---:|---|---|")
     for r in rows:
         adv = f"{r['adv']:.2f}x" if r["adv"] else "–"
         case = r["case"] + (f" — {r['note']}" if r["note"] else "")
-        out.append(f"| {r['metric']} ({r['unit']}) | {case} | {r.get('pt_text') or fmt(r['pt'], r['unit'])} | {fmt(r['dk'], r['unit'])} | "
-                   f"{fmt(r['st'], r['unit'])} | {adv} | {r['verdict']} | {r['lever']} |")
+        if r["metric"].startswith("size (stripped)"):
+            single = lambda v: f"–/{fmt(v, r['unit'])}/–" if v is not None else "–/–/–"
+            pt, dk, st = single(r.get("pt")), single(r.get("dk")), single(r.get("st"))
+        else:
+            pt = r.get("pt_text") or r.get("pt_spread") or fmt(r["pt"], r["unit"])
+            dk = r.get("dk_spread") or fmt(r["dk"], r["unit"])
+            st = r.get("st_spread") or fmt(r["st"], r["unit"])
+        out.append(f"| {r['metric']} ({r['unit']}) | {case} | {pt} | {dk} | {st} | {adv} | {r['verdict']} | {r['lever']} |")
     out.append("")
     families = {}
     for r in rows:
@@ -349,9 +397,10 @@ def report(work):
     out.append("| metric | rows | PASS | geomean advantage |")
     out.append("|---|---:|---:|---:|")
     for k, rs in families.items():
-        advs = [r["adv"] for r in rs if r["adv"] and not r["verdict"].startswith(("VOID", "ERR"))]
+        measured = [r for r in rs if not r.get("unmeasured")]
+        advs = [r["adv"] for r in measured if r["adv"] and not r["verdict"].startswith(("VOID", "ERR"))]
         gm = math.exp(sum(math.log(a) for a in advs) / len(advs)) if advs else None
-        out.append(f"| {k} | {len(rs)} | {sum(1 for r in rs if 'PASS' in r['verdict'])} | {f'{gm:.2f}x' if gm else '–'} |")
+        out.append(f"| {k} | {len(measured)} | {sum(1 for r in measured if 'PASS' in r['verdict'])} | {f'{gm:.2f}x' if gm else '–'} |")
     text = "\n".join(out) + "\n"
     open(os.path.join(work, "scoreboard.md"), "w").write(text)
     print(text)
