@@ -204,8 +204,12 @@ def run_all(work, n, only):
     return db
 
 
+def numeric(runs, key, scale=1):
+    return [r[key] * scale for r in runs if isinstance(r.get(key), (int, float)) and "error" not in r]
+
+
 def med(runs, key):
-    vals = [r[key] for r in runs if isinstance(r.get(key), (int, float)) and "error" not in r]
+    vals = numeric(runs, key)
     return statistics.median(vals) if vals else None
 
 
@@ -298,32 +302,32 @@ def report(work):
                 rows.append({"metric": "seek", "case": label, "unit": "ms", "pt": None, "pt_text": "> 5000",
                              "dk": dk, "st": med(runs["stock"], "ms"), "adv": None, "verdict": bound,
                              "lever": lever("seek", codec), "note": "",
-                             "dk_spread": spread([r.get("ms") for r in runs["deckard"]], "ms"),
-                             "st_spread": spread([r.get("ms") for r in runs["stock"]], "ms")})
+                             "dk_spread": spread(numeric(runs["deckard"], "ms"), "ms"),
+                             "st_spread": spread(numeric(runs["stock"], "ms"), "ms")})
                 continue
             add(case["mode"], label, codec, "ms", True,
-                med(runs["pt"], "ms"), dk, med(runs["stock"], "ms"), bad, pt_spread=spread([r.get("ms") for r in runs["pt"]], "ms"),
-                dk_spread=spread([r.get("ms") for r in runs["deckard"]], "ms"),
-                st_spread=spread([r.get("ms") for r in runs["stock"]], "ms"))
+                med(runs["pt"], "ms"), dk, med(runs["stock"], "ms"), bad, pt_spread=spread(numeric(runs["pt"], "ms"), "ms"),
+                dk_spread=spread(numeric(runs["deckard"], "ms"), "ms"),
+                st_spread=spread(numeric(runs["stock"], "ms"), "ms"))
             if case["mode"] == "seek":
                 add("seek frames out", label, codec, "frames", True,
                     med(runs["pt"], "decoded"), med(runs["deckard"], "decoded"), med(runs["stock"], "decoded"), bad,
-                    pt_spread=spread([r.get("decoded") for r in runs["pt"]], "frames"),
-                    dk_spread=spread([r.get("decoded") for r in runs["deckard"]], "frames"),
-                    st_spread=spread([r.get("decoded") for r in runs["stock"]], "frames"))
+                    pt_spread=spread(numeric(runs["pt"], "decoded"), "frames"),
+                    dk_spread=spread(numeric(runs["deckard"], "decoded"), "frames"),
+                    st_spread=spread(numeric(runs["stock"], "decoded"), "frames"))
         else:
             label = f"{case['file']} ({m['width']}x{m['height']} {m['depth']}-bit, {case['arg']} frames)"
             add("decode", label, codec, "fps", False,
                 med(runs["pt"], "fps"), med(runs["deckard"], "fps"), med(runs["stock"], "fps"), bad,
-                pt_spread=spread([r.get("fps") for r in runs["pt"]], "fps"),
-                dk_spread=spread([r.get("fps") for r in runs["deckard"]], "fps"),
-                st_spread=spread([r.get("fps") for r in runs["stock"]], "fps"))
+                pt_spread=spread(numeric(runs["pt"], "fps"), "fps"),
+                dk_spread=spread(numeric(runs["deckard"], "fps"), "fps"),
+                st_spread=spread(numeric(runs["stock"], "fps"), "fps"))
 
             def cpu_per_min_values(side):
                 vals = []
                 for r in runs[side]:
                     c, f = r.get("cpu_ms"), r.get("frames")
-                    if c and f:
+                    if c and f and "error" not in r:
                         vals.append(c / 1e3 / (f / m["fps"]) * 60)
                 return vals
 
@@ -335,7 +339,7 @@ def report(work):
                 pt_spread=spread(pt_cpu, "s"), dk_spread=spread(dk_cpu, "s"), st_spread=spread(st_cpu, "s"))
 
             def mib_values(side, k):
-                return [r[k] / 1024 for r in runs[side] if r.get(k)]
+                return numeric(runs[side], k, 1 / 1024)
 
             pt_rss, dk_rss, st_rss = mib_values("pt", "peak_rss_kb"), mib_values("deckard", "peak_rss_kb"), mib_values("stock", "peak_rss_kb")
             add("peak RSS", label, codec, "MiB", True, med_vals(pt_rss), med_vals(dk_rss), med_vals(st_rss), "",
