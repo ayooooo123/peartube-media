@@ -98,6 +98,9 @@ struct HeadlessInner {
     /// rate.
     audio_speed: f64,
     passthrough_capture: bool,
+    /// Frames hashed after each video start or flush; later ones record an
+    /// empty `frame_md5`. `None` hashes every frame.
+    md5_limit: Option<usize>,
     video: Vec<VideoCapture>,
     audio: Vec<AudioCapture>,
     subtitles: Vec<SubtitleCapture>,
@@ -312,6 +315,7 @@ impl Headless {
                 realtime: true,
                 audio_speed: 1.0,
                 passthrough_capture: false,
+                md5_limit: None,
                 video: Vec::new(),
                 audio: Vec::new(),
                 subtitles: Vec::new(),
@@ -373,6 +377,22 @@ impl Headless {
     /// audio sink when `PlayerOptions.audio_mode == AudioOutputMode::Passthrough`.
     pub fn set_passthrough_capture(&self, enabled: bool) {
         self.inner.lock().passthrough_capture = enabled;
+    }
+
+    /// Hashes only the first `limit` frames after each video start or flush
+    /// (`None`: every frame), so a throughput measurement does not time MD5.
+    pub fn set_frame_md5_limit(&self, limit: Option<usize>) {
+        self.inner.lock().md5_limit = limit;
+    }
+
+    /// The first video capture's frames shown, flushes, and frames shown
+    /// before the last flush, without copying the capture: cheap enough to
+    /// poll while the playback runs.
+    pub fn video_progress(&self) -> (usize, usize, usize) {
+        let inner = self.inner.lock();
+        inner.video.first().map_or((0, 0, 0), |v| {
+            (v.pts.len(), v.flushes.len(), v.flushes.last().copied().unwrap_or(0))
+        })
     }
 
     pub fn capture(&self) -> Capture {
@@ -808,11 +828,16 @@ impl VideoSink for HeadlessVideoSink {
         let Some(mut inner) = self.inner.try_video(&current.control) else {
             return Err(SinkError::WouldBlock.into());
         };
+        let md5_limit = inner.md5_limit;
         let vc = inner.video.iter_mut().find(|v| v.stream == self.stream_index)
             .ok_or_else(|| SinkError::Fatal("video capture not configured".into()))?;
         let shown_at = current_monotonic_ns();
-        let packed = pack_frame(frame, self.pixel_format, self.width, self.height);
-        vc.frame_md5.push(format!("{:x}", md5::compute(&packed)));
+        let since_flush = vc.frame_md5.len() - vc.flushes.last().copied().unwrap_or(0);
+        vc.frame_md5.push(if md5_limit.is_none_or(|limit| since_flush < limit) {
+            format!("{:x}", md5::compute(&pack_frame(frame, self.pixel_format, self.width, self.height)))
+        } else {
+            String::new()
+        });
         vc.pts.push(pts);
         vc.shown_at.push(shown_at);
         drop(inner);
@@ -1008,5 +1033,40 @@ mod video_lifecycle_tests {
         assert!(matches!(sink.poll_finish(ProducerId(3)), Poll::Ready(Ok(()))));
         assert!(sink.push_frame(ProducerId(3), &mut stale, Duration::ZERO).is_err());
         assert!(stale.is_some());
+    }
+
+    #[test]
+    fn md5_limit_hashes_only_the_first_frames_after_start_and_flush() {
+        let backend = Headless::new();
+        backend.set_frame_md5_limit(Some(2));
+        let mut sink = backend.video(backend.audio().clock());
+        let control = Arc::new(Control::default());
+        let start = request(1, true, control.clone(), PictureReady::new(|_| {}));
+        assert!(matches!(sink.poll_transition(&start), Poll::Ready(Ok(VideoMode::Frames))));
+        for secs in 0..4 {
+            let mut input = Some(frame());
+            sink.push_frame(ProducerId(1), &mut input, Duration::from_secs(secs)).unwrap();
+        }
+        let capture = backend.capture();
+        let video = &capture.video[0];
+        assert_eq!(video.frame_md5.len(), 4);
+        assert_eq!(video.frame_md5[0].len(), 32);
+        assert_eq!(video.frame_md5[1].len(), 32);
+        assert!(video.frame_md5[2].is_empty());
+        assert!(video.frame_md5[3].is_empty());
+
+        let replacement = request(2, true, control, PictureReady::new(|_| {}));
+        assert!(matches!(sink.poll_transition(&replacement), Poll::Ready(Ok(VideoMode::Frames))));
+        for secs in 4..7 {
+            let mut input = Some(frame());
+            sink.push_frame(ProducerId(2), &mut input, Duration::from_secs(secs)).unwrap();
+        }
+        let capture = backend.capture();
+        let video = &capture.video[0];
+        assert_eq!(video.flushes, [4]);
+        assert_eq!(video.frame_md5.len(), 7);
+        assert_eq!(video.frame_md5[4].len(), 32);
+        assert_eq!(video.frame_md5[5].len(), 32);
+        assert!(video.frame_md5[6].is_empty());
     }
 }

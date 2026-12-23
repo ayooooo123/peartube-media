@@ -1,6 +1,6 @@
 # Crates
 
-The workspace has 51 crates under `crates/`. OxideAV provides the formats that are not listed here. See [Dependencies](dependencies.md) for its pins.
+The workspace has 52 crates under `crates/`. OxideAV provides the formats that are not listed here. See [Dependencies](dependencies.md) for its pins.
 
 LGPL-2.1-or-later crates port code from FFmpeg, VLC or FluidSynth. `codec-tracker` ports libopenmpt, and `subs-render` ports libass. These crates keep the upstream headers. The LGPL crates (except `demux-seek-core`) and `codec-tracker` also have their own `LICENSE` file.
 
@@ -78,6 +78,7 @@ LGPL-2.1-or-later crates port code from FFmpeg, VLC or FluidSynth. `codec-tracke
 | Crate | Purpose | License |
 |---|---|---|
 | `e2e` | Headless corpus runner (`target/e2e/codecs.json`) | MIT |
+| `deckard-bench` | PearTube vs Deckard and stock FFmpeg A/B harness (`ptdrive`, `ffdrive.c`, `run.sh`) | MIT |
 | `perf` | Decoder speed audit | MIT |
 | `refcheck` | Test helper that compares OxideAV output with FFmpeg output | MIT |
 | `check-aac` | AAC tests against FFmpeg, libxaac and ISO references | MIT |
