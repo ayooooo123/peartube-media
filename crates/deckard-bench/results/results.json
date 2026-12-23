@@ -7341,7 +7341,7 @@
      "arg": 90,
      "rtt": false
     },
-    "reason": "not measured: no whole-host mode on qotom after 2026-12-23"
+    "reason": "not measured: no whole-host mode on the build host after 2026-12-23"
    }
   ]
  }

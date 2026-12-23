@@ -342,10 +342,10 @@ def report(work):
                 return numeric(runs[side], k, 1 / 1024)
 
             pt_rss, dk_rss, st_rss = mib_values("pt", "peak_rss_kb"), mib_values("deckard", "peak_rss_kb"), mib_values("stock", "peak_rss_kb")
-            add("peak RSS", label, codec, "MiB", True, med_vals(pt_rss), med_vals(dk_rss), med_vals(st_rss), "",
+            add("peak RSS", label, codec, "MiB", True, med_vals(pt_rss), med_vals(dk_rss), med_vals(st_rss), bad,
                 pt_spread=spread(pt_rss, "MiB"), dk_spread=spread(dk_rss, "MiB"), st_spread=spread(st_rss, "MiB"))
             pt_pss, dk_pss, st_pss = mib_values("pt", "peak_pss_kb"), mib_values("deckard", "peak_pss_kb"), mib_values("stock", "peak_pss_kb")
-            add("peak PSS", label, codec, "MiB", True, med_vals(pt_pss), med_vals(dk_pss), med_vals(st_pss), "",
+            add("peak PSS", label, codec, "MiB", True, med_vals(pt_pss), med_vals(dk_pss), med_vals(st_pss), bad,
                 pt_spread=spread(pt_pss, "MiB"), dk_spread=spread(dk_pss, "MiB"), st_spread=spread(st_pss, "MiB"))
 
     size_path = os.path.join(work, "size.json")
