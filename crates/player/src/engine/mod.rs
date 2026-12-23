@@ -1545,8 +1545,59 @@ fn decoder_threads(
 
 #[cfg(test)]
 mod decoder_threads_tests {
-    use super::decoder_threads;
-    use oxideav_core::Rational;
+    use super::{decoder_threads, make_decoder};
+    use oxideav_core::{
+        CodecCapabilities, CodecId, CodecInfo, CodecParameters, Decoder, Frame, Packet, Rational,
+        RuntimeContext,
+    };
+    use std::cell::RefCell;
+
+    thread_local! {
+        static BUDGET_CALLS: RefCell<Vec<(&'static str, usize)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn reset_budget_calls() {
+        BUDGET_CALLS.with(|calls| calls.borrow_mut().clear());
+    }
+
+    fn budget_calls() -> Vec<(&'static str, usize)> {
+        BUDGET_CALLS.with(|calls| calls.borrow().clone())
+    }
+
+    struct RecordingDecoder {
+        id: CodecId,
+        tag: &'static str,
+    }
+
+    impl Decoder for RecordingDecoder {
+        fn codec_id(&self) -> &CodecId {
+            &self.id
+        }
+
+        fn send_packet(&mut self, _: &Packet) -> oxideav_core::Result<()> {
+            Ok(())
+        }
+
+        fn receive_frame(&mut self) -> oxideav_core::Result<Frame> {
+            Err(oxideav_core::Error::NeedMore)
+        }
+
+        fn flush(&mut self) -> oxideav_core::Result<()> {
+            Ok(())
+        }
+
+        fn set_execution_context(&mut self, ctx: &oxideav_core::ExecutionContext) {
+            BUDGET_CALLS.with(|calls| calls.borrow_mut().push((self.tag, ctx.threads)));
+        }
+    }
+
+    fn open_recording_h264(_: &CodecParameters) -> oxideav_core::Result<Box<dyn Decoder>> {
+        Ok(Box::new(RecordingDecoder { id: CodecId::new("h264"), tag: "h264" }))
+    }
+
+    fn open_recording_serial(_: &CodecParameters) -> oxideav_core::Result<Box<dyn Decoder>> {
+        Ok(Box::new(RecordingDecoder { id: CodecId::new("mpeg2video"), tag: "mpeg2video" }))
+    }
 
     fn fps(num: i64, den: i64) -> Option<Rational> {
         Some(Rational { num, den })
@@ -1613,13 +1664,73 @@ mod decoder_threads_tests {
         assert_eq!(threads(1280, 720, fps(30, 0)), 4);
         assert_eq!(threads(1280, 720, fps(-30, 1)), 4);
         assert_eq!(threads(3840, 2160, None), 8);
+        // A negative denominator is invalid and must use the 60 fps tier.
+        assert_eq!(decoder_threads("av1", Some(1920), Some(1080), fps(30, -1), 64), 4);
+        assert_eq!(decoder_threads("av1", Some(3840), Some(2160), fps(30, -1), 64), 8);
     }
 
     #[test]
     fn unknown_size_counts_as_1080p() {
         assert_eq!(decoder_threads("hevc", None, None, fps(60, 1), 64), 4);
+        assert_eq!(decoder_threads("hevc", None, None, fps(30, 1), 64), 4);
+        assert_eq!(decoder_threads("hevc", Some(1920), Some(0), fps(30, 1), 64), 4);
         assert_eq!(decoder_threads("hevc", Some(3840), None, fps(60, 1), 64), 4);
         assert_eq!(decoder_threads("hevc", Some(0), Some(0), None, 64), 4);
+    }
+
+    #[test]
+    fn make_decoder_sets_budget_by_pixel_rate_and_skips_serial_codecs() {
+        reset_budget_calls();
+        let mut ctx = RuntimeContext::new();
+        let h264 = CodecId::new("h264");
+        ctx.codecs.register(
+            CodecInfo::new(h264.clone())
+                .capabilities(CodecCapabilities::video("recording_h264"))
+                .decoder(open_recording_h264),
+        );
+        let mpeg2 = CodecId::new("mpeg2video");
+        ctx.codecs.register(
+            CodecInfo::new(mpeg2.clone())
+                .capabilities(CodecCapabilities::video("recording_mpeg2"))
+                .decoder(open_recording_serial),
+        );
+
+        let available = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let mut low = CodecParameters::video(h264);
+        low.width = Some(640);
+        low.height = Some(360);
+        low.frame_rate = Some(fps(30, 1).unwrap());
+        make_decoder(&ctx, &low).expect("open low-rate fake h264 decoder");
+
+        let mut high = CodecParameters::video(CodecId::new("h264"));
+        high.width = Some(3840);
+        high.height = Some(2160);
+        high.frame_rate = Some(fps(60, 1).unwrap());
+        make_decoder(&ctx, &high).expect("open high-rate fake h264 decoder");
+
+        let mut serial = CodecParameters::video(mpeg2);
+        serial.width = Some(3840);
+        serial.height = Some(2160);
+        serial.frame_rate = Some(fps(60, 1).unwrap());
+        make_decoder(&ctx, &serial).expect("open serial fake mpeg2 decoder");
+
+        let calls = budget_calls();
+        if available > 1 {
+            assert_eq!(
+                calls,
+                vec![("h264", 2.min(available)), ("h264", 8.min(available))],
+                "make_decoder called set_execution_context with unexpected budgets"
+            );
+        } else {
+            assert!(calls.is_empty(), "one available core leaves decoders serial: {calls:?}");
+        }
+        if available >= 3 {
+            assert_ne!(calls[0].1, calls[1].1, "two pixel rates must get different budgets (available={available})");
+        }
+        assert!(
+            calls.iter().all(|(codec, _)| *codec == "h264"),
+            "serial mpeg2video must not be given an execution context: {calls:?}"
+        );
     }
 }
 
