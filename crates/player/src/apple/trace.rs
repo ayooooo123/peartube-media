@@ -26,7 +26,8 @@ use objc2_core_media::{CMTime, CMTimeFlags};
 
 pub(crate) const ENV: &str = "PEARTUBE_PLAYER_TRACE";
 
-static SINK: LazyLock<Option<File>> = LazyLock::new(|| resolve(std::env::var_os(ENV)));
+static SINK: LazyLock<Option<File>> =
+    LazyLock::new(|| resolve(std::env::var_os(ENV), &mut io::stderr()));
 /// Last enqueued frame PTS in ns; `u64::MAX` = none yet. Written only while tracing.
 static LAST_PTS_NS: AtomicU64 = AtomicU64::new(u64::MAX);
 /// CLOCK_MONOTONIC ms of the last heartbeat line; 0 = none yet.
@@ -46,12 +47,14 @@ macro_rules! ptrace {
 }
 pub(crate) use ptrace;
 
-fn resolve(var: Option<OsString>) -> Option<File> {
+/// Opens the trace file; an open failure is reported once to `report` (stderr).
+fn resolve(var: Option<OsString>, report: &mut impl Write) -> Option<File> {
     let path = var.filter(|p| !p.is_empty())?;
     match OpenOptions::new().create(true).append(true).open(&path) {
         Ok(file) => Some(file),
         Err(e) => {
-            eprintln!(
+            let _ = writeln!(
+                report,
                 "[peartube-apple] {ENV}={}: cannot open trace file, tracing off: {e}",
                 path.to_string_lossy()
             );
@@ -81,20 +84,36 @@ pub(crate) fn note_enqueued(pts: Duration) {
 /// Writes `ev=hb` with the layer's current EDR request at most once per second.
 /// Called from the per-frame enqueue path only while tracing.
 pub(crate) fn heartbeat(pts: Duration, edr: bool, stream_edr: bool) {
-    let now = mono_ms() as u64;
-    let last = LAST_HB_MS.load(Ordering::Relaxed);
+    heartbeat_with(&LAST_HB_MS, mono_ms() as u64, edr, stream_edr, |line| {
+        emit(Some(pts), line)
+    });
+}
+
+/// Emits the heartbeat line through `out` when `slot` allows one at `now`.
+fn heartbeat_with(
+    slot: &AtomicU64,
+    now: u64,
+    edr: bool,
+    stream_edr: bool,
+    out: impl FnOnce(fmt::Arguments<'_>),
+) {
+    if heartbeat_due(slot, now) {
+        out(format_args!(
+            "hb edr={} stream_edr={}",
+            u8::from(edr),
+            u8::from(stream_edr)
+        ));
+    }
+}
+
+/// Claims the heartbeat slot when none was written in the last `HEARTBEAT_MS`.
+fn heartbeat_due(slot: &AtomicU64, now: u64) -> bool {
+    let last = slot.load(Ordering::Relaxed);
     if last != 0 && now.saturating_sub(last) < HEARTBEAT_MS {
-        return;
+        return false;
     }
-    if LAST_HB_MS
-        .compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+    slot.compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
         .is_ok()
-    {
-        emit(
-            Some(pts),
-            format_args!("hb edr={} stream_edr={}", u8::from(edr), u8::from(stream_edr)),
-        );
-    }
 }
 
 pub(crate) fn cm_pts(t: CMTime) -> Option<Duration> {
@@ -113,11 +132,19 @@ pub(crate) fn emit(pts: Option<Duration>, event: fmt::Arguments<'_>) {
             u64::MAX => None,
             ns => Some(Duration::from_nanos(ns)),
         };
-        if let Err(e) = write_line(file, mono_ms(), unix_ms(), is_main(), pts, last, event)
-            && !WRITE_FAILED.swap(true, Ordering::Relaxed)
-        {
-            eprintln!("[peartube-apple] {ENV}: trace append failed, later lines may be missing: {e}");
+        if let Err(e) = write_line(file, mono_ms(), unix_ms(), is_main(), pts, last, event) {
+            report_append_failure(&WRITE_FAILED, &e, &mut io::stderr());
         }
+    }
+}
+
+/// Reports only the first append failure per latch, so a full disk warns once.
+fn report_append_failure(latch: &AtomicBool, e: &io::Error, report: &mut impl Write) {
+    if !latch.swap(true, Ordering::Relaxed) {
+        let _ = writeln!(
+            report,
+            "[peartube-apple] {ENV}: trace append failed, later lines may be missing: {e}"
+        );
     }
 }
 
@@ -179,8 +206,10 @@ mod tests {
 
     #[test]
     fn unset_or_empty_opens_nothing_and_set_appends_across_opens() {
-        assert!(resolve(None).is_none());
-        assert!(resolve(Some(OsString::new())).is_none());
+        let mut err = Vec::new();
+        assert!(resolve(None, &mut err).is_none());
+        assert!(resolve(Some(OsString::new()), &mut err).is_none());
+        assert!(err.is_empty());
 
         let path = std::env::temp_dir().join(format!(
             "peartube-player-trace-{}-{}.log",
@@ -191,7 +220,7 @@ mod tests {
             assert_eq!(e.kind(), io::ErrorKind::NotFound, "stale trace file: {e}");
         }
         for (i, pts) in [(1, Some(Duration::from_millis(1500))), (2, None)] {
-            let file = resolve(Some(path.clone().into_os_string())).expect("trace file");
+            let file = resolve(Some(path.clone().into_os_string()), &mut err).expect("trace file");
             write_line(
                 &file,
                 10.0,
@@ -213,5 +242,60 @@ mod tests {
                 "mono_ms=10.000 unix_ms=20.000 thr=bg pts=- last_pts=- ev=edr_set on=2",
             ]
         );
+    }
+
+    #[test]
+    fn heartbeat_writes_at_most_once_per_second() {
+        let slot = AtomicU64::new(0);
+        let mut lines = Vec::new();
+        for now in 5_000..8_010 {
+            heartbeat_with(&slot, now, now % 2 == 0, false, |l| {
+                lines.push(format!("{now} {l}"))
+            });
+        }
+        assert_eq!(
+            lines,
+            [
+                "5000 hb edr=1 stream_edr=0",
+                "6000 hb edr=1 stream_edr=0",
+                "7000 hb edr=1 stream_edr=0",
+                "8000 hb edr=1 stream_edr=0",
+            ]
+        );
+    }
+
+    #[test]
+    fn append_failure_reports_once() {
+        let latch = AtomicBool::new(false);
+        let mut err = Vec::new();
+        let e = io::Error::other("disk full");
+        for _ in 0..3 {
+            report_append_failure(&latch, &e, &mut err);
+        }
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            format!(
+                "[peartube-apple] {ENV}: trace append failed, later lines may be missing: disk full\n"
+            )
+        );
+    }
+
+    #[test]
+    fn open_failure_reports_path_and_turns_tracing_off() {
+        let path = std::env::temp_dir()
+            .join(format!(
+                "peartube-player-trace-missing-{}",
+                std::process::id()
+            ))
+            .join("trace.log");
+        let mut err = Vec::new();
+        assert!(resolve(Some(path.clone().into_os_string()), &mut err).is_none());
+        let msg = String::from_utf8(err).unwrap();
+        let want = format!(
+            "[peartube-apple] {ENV}={}: cannot open trace file, tracing off: ",
+            path.display()
+        );
+        assert!(msg.starts_with(&want), "{msg:?}");
+        assert_eq!(msg.lines().count(), 1, "{msg:?}");
     }
 }
