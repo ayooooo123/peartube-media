@@ -3160,6 +3160,81 @@ mod tests {
     }
 
     #[test]
+    fn byte_source_requests_the_last_block_with_the_first() {
+        let src = Arc::new(TestSource {
+            latency: Duration::from_millis(50),
+            concurrent: true,
+            ..TestSource::new(40 * BLOCK_SIZE + 100)
+        });
+        let mut ra = ReadAheadSource::from_byte_source(Arc::clone(&src) as Arc<dyn ByteSource>);
+        let mut head = [0u8; 16];
+        ra.read_exact(&mut head).unwrap();
+        assert_pattern(0, &head);
+        let asked = src.offsets.lock().clone();
+        assert!(
+            asked.contains(&(40 * BLOCK_SIZE)),
+            "the last block was not requested with the first: {asked:?}"
+        );
+    }
+
+    #[test]
+    fn byte_source_keeps_at_most_max_blocks() {
+        let size = (MAX_BLOCKS as u64 + 16) * BLOCK_SIZE + 77;
+        let src = Arc::new(TestSource::new(size));
+        let mut ra = ReadAheadSource::from_byte_source(Arc::clone(&src) as Arc<dyn ByteSource>);
+        let mut buf = vec![0u8; 256 * 1024];
+        let (mut at, mut most) = (0u64, 0usize);
+        loop {
+            let n = ra.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            assert_pattern(at, &buf[..n]);
+            at += n as u64;
+            most = most.max(ra.shared.state.lock().blocks.as_ref().unwrap().map.len());
+        }
+        assert_eq!(at, size);
+        // Only the reader's block and the next may go over the budget.
+        assert!(most <= MAX_BLOCKS + 2, "{most} blocks kept, budget {MAX_BLOCKS}");
+        // The blocks just behind the reader stay.
+        let calls = src.calls();
+        ra.seek(SeekFrom::End(-(KEEP_BLOCKS as i64 / 2) * BLOCK_SIZE as i64)).unwrap();
+        ra.read_exact(&mut buf).unwrap();
+        assert_eq!(src.calls(), calls, "a seek back within the kept window made a request");
+    }
+
+    #[test]
+    fn byte_source_short_reads_resume_where_they_stopped() {
+        let src = Arc::new(TestSource {
+            max_read: 100_003,
+            ..TestSource::new(6 * BLOCK_SIZE)
+        });
+        let mut ra = ReadAheadSource::from_byte_source(Arc::clone(&src) as Arc<dyn ByteSource>);
+        for at in [1000, 4 * BLOCK_SIZE + 99_999] {
+            ra.seek(SeekFrom::Start(at)).unwrap();
+            let mut got = vec![0u8; BLOCK_SIZE as usize + 12_345];
+            ra.read_exact(&mut got).unwrap();
+            assert_pattern(at, &got);
+        }
+    }
+
+    #[test]
+    fn byte_source_reads_ahead_one_request_at_a_time() {
+        let src = Arc::new(TestSource {
+            latency: Duration::from_millis(30),
+            concurrent: true,
+            ..TestSource::new(32 * BLOCK_SIZE)
+        });
+        let mut ra = ReadAheadSource::from_byte_source(Arc::clone(&src) as Arc<dyn ByteSource>);
+        ra.read_exact(&mut [0u8; 16]).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        drop(ra);
+        // The reader's block, the next, and one read ahead.
+        let most = src.max_inflight.load(Ordering::SeqCst);
+        assert!(most <= 3, "{most} requests in flight at once");
+    }
+
+    #[test]
     fn byte_source_reads_one_at_a_time_unless_the_source_allows_more() {
         for concurrent in [false, true] {
             let src = Arc::new(TestSource {
