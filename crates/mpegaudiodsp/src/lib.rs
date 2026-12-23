@@ -310,18 +310,22 @@ fn round_sample(sum: &mut i64) -> i16 {
 /// All indices are compile-time constants, so the array accesses carry no
 /// bounds checks and the window coefficients fold to immediates.
 #[inline(always)]
-fn window_stage<const J: usize>(src: &[i32; 512], sum: i64) -> (i64, i64) {
+fn window_stage<const J: usize>(
+    src: &[i32; 512],
+    window: &[i32; 512],
+    sum: i64,
+) -> (i64, i64) {
     let mut s = sum;
     let mut s2 = 0i64;
 
     macro_rules! step {
         ($k:expr) => {{
             let t = src[16 + J + 64 * $k] as i64;
-            s = s.wrapping_add((MPA_SYNTH_WINDOW_FIXED[J + 64 * $k] as i64) * t);
-            s2 = s2.wrapping_add((MPA_SYNTH_WINDOW_FIXED[32 - J + 64 * $k] as i64) * t);
+            s = s.wrapping_add((window[J + 64 * $k] as i64) * t);
+            s2 = s2.wrapping_add((window[32 - J + 64 * $k] as i64) * t);
             let t = src[48 - J + 64 * $k] as i64;
-            s = s.wrapping_sub((MPA_SYNTH_WINDOW_FIXED[J + 32 + 64 * $k] as i64) * t);
-            s2 = s2.wrapping_add((MPA_SYNTH_WINDOW_FIXED[64 - J + 64 * $k] as i64) * t);
+            s = s.wrapping_sub((window[J + 32 + 64 * $k] as i64) * t);
+            s2 = s2.wrapping_add((window[64 - J + 64 * $k] as i64) * t);
         }};
     }
     step!(0);
@@ -341,7 +345,7 @@ pub fn apply_window_fixed(synth_buf: &mut [i32], dither_state: &mut i32, samples
     dst[..32].copy_from_slice(&src[..32]);
     let src: &[i32; 512] = (&*src).try_into().unwrap();
     let samples: &mut [i16; 32] = (&mut samples[..32]).try_into().unwrap();
-
+    let window: &[i32; 512] = &MPA_SYNTH_WINDOW_FIXED;
     let mut sum = *dither_state as i64;
 
     macro_rules! dot8 {
@@ -351,7 +355,7 @@ pub fn apply_window_fixed(synth_buf: &mut [i32], dither_state: &mut i32, samples
             while k < 8 {
                 let wi = $wbase + k * 64;
                 let si = $sbase + k * 64;
-                acc = acc.wrapping_add((MPA_SYNTH_WINDOW_FIXED[wi] as i64) * (src[si] as i64));
+                acc = acc.wrapping_add((window[wi] as i64) * (src[si] as i64));
                 k += 1;
             }
             acc
@@ -366,7 +370,7 @@ pub fn apply_window_fixed(synth_buf: &mut [i32], dither_state: &mut i32, samples
 
     macro_rules! stage {
         ($j:literal) => {{
-            let (s, s2) = window_stage::<$j>(src, sum);
+            let (s, s2) = window_stage::<$j>(src, window, sum);
             sum = s;
             samples[$j] = round_sample(&mut sum);
             sum = sum.wrapping_sub(s2);
@@ -444,6 +448,25 @@ mod tests {
         dct32_fixed(&mut out_vec, &in_vec);
         let expected_first8 = [16000, -207437, 0, -22983, 0, -8224, 0, -4153];
         assert_eq!(&out_vec[..8], &expected_first8);
+    }
+
+    #[test]
+    fn test_window_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut synth = [0i32; 544];
+                for (i, v) in synth.iter_mut().enumerate() {
+                    *v = ((i as i64 * 7919 + 12345) % 200001 - 100000) as i32 * 3;
+                }
+                let mut dither = 0x0012_3456i32;
+                let mut samples = [0i16; 32];
+                apply_window_fixed(&mut synth, &mut dither, &mut samples);
+                assert_eq!(samples[0], 1375);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
