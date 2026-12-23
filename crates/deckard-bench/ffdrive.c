@@ -10,8 +10,8 @@
  *                                    first frame at or after the target;
  *                                    packets before it go in with skip_frame
  *                                    NONREF, as Deckard's player seeks
- *   ffdrive decode <url> <frames>    rate and CPU over `frames` frames after
- *                                    the first
+ * ffdrive decode <url> <frames> rate and CPU over `frames` frames after
+ * the 17-frame warm-up (16 frames hashed for MD5, then one unhashed frame)
  *
  * AV1 decodes with libdav1d (the native av1 decoder is hardware-only).
  * Frame MD5s hash the planes packed without padding, as FFmpeg's framemd5
@@ -181,19 +181,22 @@ int main(int argc, char **argv)
         int want = atoi(argv[3]), frames = 0;
         char md5s[16 * 33 + 1] = "";
         drive_open(&d, url);
+        for (int i = 0; i < 16; ++i) {
+            if (next_frame(&d, AV_NOPTS_VALUE) < 0)
+                fail("incomplete_warmup");
+            frame_md5(d.frame, md5);
+            if (i)
+                strcat(md5s, ",");
+            strcat(md5s, md5);
+        }
         if (next_frame(&d, AV_NOPTS_VALUE) < 0)
-            fail("no_video_frame");
-        frame_md5(d.frame, md5);
-        strcat(md5s, md5);
+            fail("incomplete_warmup");
         double t0 = now_ms(), c0 = cpu_ms();
         d.decoded = 0;
-        while (frames < want && next_frame(&d, AV_NOPTS_VALUE) == 0) {
+        while (frames < want) {
+            if (next_frame(&d, AV_NOPTS_VALUE) < 0)
+                fail("incomplete_decode");
             frames++;
-            if (frames < 16) {
-                frame_md5(d.frame, md5);
-                strcat(md5s, ",");
-                strcat(md5s, md5);
-            }
         }
         double ms = now_ms() - t0, cpu = cpu_ms() - c0;
         printf("RESULT ms=%.3f fps=%.3f frames=%d decoded=%d cpu_ms=%.1f md5=%s\n",

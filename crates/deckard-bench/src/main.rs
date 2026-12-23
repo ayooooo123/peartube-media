@@ -7,7 +7,7 @@
 //!   ptdrive seek   <url> <seconds>   exact seek on an open playback: request
 //!                                    to the first frame shown at or after it
 //!   ptdrive decode <url> <frames>    playback rate and CPU over `frames`
-//!                                    frames after the first
+//!                                    frames after the warm-up
 //!
 //! `decoded` counts the frames the video decoder output in the measured span
 //! (a counting wrapper around the registered factory), the same count
@@ -119,8 +119,9 @@ impl Run {
         let player = Player::open(url, backend.clone(), ctx,
             PlayerOptions { realtime: false, ..PlayerOptions::default() },
             move |event| {
-                // The receiver is gone only once the run is over; later events are moot.
-                if tx.send(event).is_err() {}
+                if tx.send(event).is_err() {
+                    eprintln!("ptdrive: event receiver closed; event dropped");
+                }
             });
         Run { player, backend, events, opened_at }
     }
@@ -198,19 +199,22 @@ fn main() {
         "decode" => {
             let want: usize = arg(3).parse().unwrap_or_else(|_| fail("bad frames"));
             let run = Run::open(url, 16);
-            if !run.wait(|frames, _, _| frames >= 1) {
-                fail("no_video_frame");
+            // shown_at is taken before hashing. Start on the first un-hashed
+            // frame, just as ffdrive does, so neither clock includes a hash.
+            if !run.wait(|frames, _, _| frames > 16) {
+                fail("incomplete_warmup");
             }
             let cpu_start = cpu_ms();
-            run.wait(|frames, _, _| frames > want);
+            if !run.wait(|frames, _, _| frames.saturating_sub(17) >= want) {
+                fail("incomplete_decode");
+            }
             let cpu = cpu_ms() - cpu_start;
             let capture = run.backend.capture();
             let video = &capture.video[0];
-            let last = want.min(video.shown_at.len() - 1);
-            let (first_at, last_at) = (video.shown_at[0], video.shown_at[last]);
+            let (first_at, last_at) = (video.shown_at[16], video.shown_at[16 + want]);
             let md5: Vec<&str> = video.frame_md5.iter().take(16).map(String::as_str).collect();
-            println!("RESULT ms={:.3} fps={:.3} frames={last} decoded={} cpu_ms={cpu:.1} md5={}",
-                (last_at - first_at) as f64 / 1e6, last as f64 * 1e9 / (last_at - first_at) as f64,
+            println!("RESULT ms={:.3} fps={:.3} frames={want} decoded={} cpu_ms={cpu:.1} md5={}",
+                (last_at - first_at) as f64 / 1e6, want as f64 * 1e9 / (last_at - first_at) as f64,
                 decoded_between(first_at, last_at), md5.join(","));
         }
         _ => fail("unknown mode"),

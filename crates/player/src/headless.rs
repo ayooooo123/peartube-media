@@ -1034,4 +1034,39 @@ mod video_lifecycle_tests {
         assert!(sink.push_frame(ProducerId(3), &mut stale, Duration::ZERO).is_err());
         assert!(stale.is_some());
     }
+
+    #[test]
+    fn md5_limit_hashes_only_the_first_frames_after_start_and_flush() {
+        let backend = Headless::new();
+        backend.set_frame_md5_limit(Some(2));
+        let mut sink = backend.video(backend.audio().clock());
+        let control = Arc::new(Control::default());
+        let start = request(1, true, control.clone(), PictureReady::new(|_| {}));
+        assert!(matches!(sink.poll_transition(&start), Poll::Ready(Ok(VideoMode::Frames))));
+        for secs in 0..4 {
+            let mut input = Some(frame());
+            sink.push_frame(ProducerId(1), &mut input, Duration::from_secs(secs)).unwrap();
+        }
+        let capture = backend.capture();
+        let video = &capture.video[0];
+        assert_eq!(video.frame_md5.len(), 4);
+        assert_eq!(video.frame_md5[0].len(), 32);
+        assert_eq!(video.frame_md5[1].len(), 32);
+        assert!(video.frame_md5[2].is_empty());
+        assert!(video.frame_md5[3].is_empty());
+
+        let replacement = request(2, true, control, PictureReady::new(|_| {}));
+        assert!(matches!(sink.poll_transition(&replacement), Poll::Ready(Ok(VideoMode::Frames))));
+        for secs in 4..7 {
+            let mut input = Some(frame());
+            sink.push_frame(ProducerId(2), &mut input, Duration::from_secs(secs)).unwrap();
+        }
+        let capture = backend.capture();
+        let video = &capture.video[0];
+        assert_eq!(video.flushes, [4]);
+        assert_eq!(video.frame_md5.len(), 7);
+        assert_eq!(video.frame_md5[4].len(), 32);
+        assert_eq!(video.frame_md5[5].len(), 32);
+        assert!(video.frame_md5[6].is_empty());
+    }
 }

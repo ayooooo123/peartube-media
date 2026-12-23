@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Serves a directory over HTTP/1.1 (Range, keep-alive) as a distant peer
 would: every request waits RTT before its first byte, and all response
-bodies share one link of BW bytes/s. The same model as the player's
-open_seek_rtt test (per-request round trip, one shared link), so both
-players' HTTP readers see the same network.
+bodies share one link of BW bytes/s. Both players' HTTP readers see the
+same network; the player's HTTP relay tests live in
+crates/player/tests/iron_man_relay_smooth.rs (per-Range-request latency).
 
     rtt_server.py <dir> [--rtt-ms 80] [--bw 5e6] [--port 0]
 

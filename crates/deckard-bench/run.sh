@@ -14,7 +14,7 @@
 #   ONLY              regex of case ids for `bench`
 #   MEDIA_DIR         required by `fixtures`: the local folder that holds the
 #                     source files named in MEDIA; a missing file is an error
-#   CORPUS_DIR        holds av1_opus.mkv / hevc10_eac3.mkv from corpus/generate.sh
+#   PEARTUBE_CORPUS_DIR holds av1_opus.mkv / hevc10_eac3.mkv from corpus/generate.sh
 #   ANDROID_NDK_HOME  adds the android-arm64 size rows
 set -euo pipefail
 
@@ -24,7 +24,7 @@ WORK=${WORK:-$HOME/build/pt-scoreboard}
 N=${N:-3}
 JOBS=${JOBS:-3}
 RUN=${RUN:-}
-CORPUS_DIR=${CORPUS_DIR:-$HOME/projects/peartube-media-corpus}
+CORPUS_DIR=${PEARTUBE_CORPUS_DIR:-$HOME/projects/peartube-media-corpus}
 
 # Deckard's fork (deckard/9.1), the upstream branch it tracks, and the dav1d
 # it builds (12da134 = 1.5.5; Deckard applies its patches/dav1d on top).
@@ -132,7 +132,11 @@ step_fixtures() {
   # The exact-seek case uses this source file unchanged.
   ln -sf "$media/jf_4k_av1_hdr10_40m.mp4" "$WORK/fixtures/jf_4k_av1_hdr10_40m.mp4"
   for f in av1_opus.mkv hevc10_eac3.mkv; do
-    [ -f "$CORPUS_DIR/$f" ] && cp "$CORPUS_DIR/$f" "$WORK/fixtures/"
+    if [ ! -s "$CORPUS_DIR/$f" ]; then
+      echo "run.sh: $CORPUS_DIR lacks: $f (run corpus/generate.sh)" >&2
+      return 1
+    fi
+    cp "$CORPUS_DIR/$f" "$WORK/fixtures/"
   done
   # 10 s of real footage, a keyframe every 240 frames, no scene-cut keyframes.
   local depth src pix res scale

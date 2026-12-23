@@ -156,6 +156,16 @@ def start_server(work, here):
     return p, port
 
 
+def repo_state():
+    repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    try:
+        commit = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+        dirty = bool(subprocess.check_output(["git", "-C", repo, "status", "--porcelain"], text=True).strip())
+    except (OSError, subprocess.CalledProcessError):
+        return None, None
+    return commit, dirty
+
+
 def run_all(work, n, only):
     here = os.path.dirname(os.path.abspath(__file__))
     cases, meta = build_cases(work)
@@ -165,8 +175,10 @@ def run_all(work, n, only):
     server, port = start_server(work, here)
     path = os.path.join(work, "results.json")
     db = json.load(open(path)) if os.path.exists(path) else {"runs": {}, "meta": {}}
+    commit, dirty = repo_state()
     db["meta"].update({"uptime_start": subprocess.check_output(["uptime"], text=True).strip(),
-                       "n": n, "files": meta,
+                       "n": n, "files": meta, "measured_commit": commit, "measured_dirty": dirty,
+                       "warmup_frames": 17, "md5_frames": 16,
                        "cpu": next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "?"),
                        "nproc": os.cpu_count()})
     try:
@@ -228,29 +240,31 @@ def report(work):
     files = meta["files"]
     rows = []
 
-    def check(entry, keys):
-        """'' when PearTube's output matches Deckard's (and Deckard's stock's), else why not."""
-        runs = entry["runs"]
+    def check(entry, n):
+        """'' when all repetitions match Deckard's output, else why not."""
+        case, runs = entry["case"], entry["runs"]
+        decode = case["mode"] == "decode"
+        if n < 1 or any(len(runs.get(side, [])) != n for side in SIDES):
+            return "ERR (incomplete runs)"
         for side in SIDES:
-            if not runs[side] or all("error" in r for r in runs[side]):
-                err = next((r.get("error") for r in runs[side] if "error" in r), "no runs")
-                return f"ERR ({side}: {err})"
-        firsts = {s: next(r for r in runs[s] if "error" not in r) for s in SIDES}
-        for k in keys:
-            if firsts["deckard"].get(k) != firsts["stock"].get(k):
-                return f"VOID (stock≠Deckard {k})"
-            pv, dv = firsts["pt"].get(k), firsts["deckard"].get(k)
-            if k == "pts":
-                if abs(float(pv) - float(dv)) > 0.0015:
-                    return f"VOID (landed {pv:.3f}s vs {dv:.3f}s)"
-            elif k == "md5" and isinstance(pv, str) and isinstance(dv, str):
-                pl, dl = pv.split(","), dv.split(",")
-                m = min(len(pl), len(dl))
-                if pl[:m] != dl[:m]:
-                    bad = next(i for i in range(m) if pl[i] != dl[i])
-                    return f"VOID (frame {bad} MD5 differs)"
-            elif pv != dv:
-                return f"VOID ({k} differs)"
+            for i, run in enumerate(runs[side]):
+                if "error" in run or run.get("exit") != 0:
+                    return f"ERR ({side} #{i}: {run.get('error', 'process failed')})"
+                if decode and run.get("frames") != case["arg"]:
+                    return f"VOID ({side} #{i}: incomplete decode)"
+                expected = 16 if decode else 1
+                hashes = str(run.get("md5", "")).split(",")
+                if len(hashes) != expected or not all(re.fullmatch("[0-9a-f]{32}", h) for h in hashes):
+                    return f"VOID ({side} #{i}: incomplete frame hashes)"
+        ref = runs["deckard"][0]
+        for side in SIDES:
+            for i, run in enumerate(runs[side]):
+                if run.get("md5") != ref.get("md5"):
+                    return f"VOID ({side} #{i}: frame MD5 differs)"
+                if not decode:
+                    pts, ref_pts = run.get("pts"), ref.get("pts")
+                    if not all(isinstance(t, (int, float)) and math.isfinite(t) for t in (pts, ref_pts)) or abs(pts - ref_pts) > 0.0015:
+                        return f"VOID ({side} #{i}: landing timestamp differs)"
         return ""
 
     def add(metric, label, codec, unit, lower_better, pt, dk, st, bad, note=""):
@@ -264,6 +278,7 @@ def report(work):
         m = files[case["file"]]
         codec = m["codec"]
         net = " (80 ms RTT, 5 MB/s)" if case["rtt"] else ""
+        bad = check(entry, meta["n"])
         if case["mode"] in ("open", "seek"):
             label = f"{case['file']}{'' if case['mode'] == 'open' else ' → ' + cid.split('@')[1]}{net}"
             dk = med(runs["deckard"], "ms")
@@ -275,14 +290,12 @@ def report(work):
                              "dk": dk, "st": med(runs["stock"], "ms"), "adv": None, "verdict": bound,
                              "lever": lever("seek", codec), "note": ""})
                 continue
-            bad = check(entry, ["md5", "pts"])
             add(case["mode"], label, codec, "ms", True,
                 med(runs["pt"], "ms"), dk, med(runs["stock"], "ms"), bad)
             if case["mode"] == "seek":
                 add("seek frames out", label, codec, "frames", True,
                     med(runs["pt"], "decoded"), med(runs["deckard"], "decoded"), med(runs["stock"], "decoded"), bad)
         else:
-            bad = check(entry, ["md5"])
             label = f"{case['file']} ({m['width']}x{m['height']} {m['depth']}-bit, {case['arg']} frames)"
             add("decode", label, codec, "fps", False,
                 med(runs["pt"], "fps"), med(runs["deckard"], "fps"), med(runs["stock"], "fps"), bad)
@@ -311,6 +324,12 @@ def report(work):
     out = []
     out.append(f"Machine: {meta.get('cpu')} ({meta.get('nproc')} threads), software decode on both sides. "
                f"n = {meta.get('n')} per side per case, alternating order, medians.")
+    if meta.get("measured_commit"):
+        dirty = " (dirty)" if meta.get("measured_dirty") else ""
+        out.append(f"Measured commit: `{meta['measured_commit']}`{dirty}.")
+    if meta.get("warmup_frames"):
+        out.append(f"PearTube: Rust. Decode timing starts after {meta['warmup_frames']} frames "
+                   "(16 checked by MD5, then one unmeasured frame on each side; hashing is outside the timed span).")
     out.append(f"Load: start `{meta.get('uptime_start')}`; end `{meta.get('uptime_end')}`.")
     loads = [r["load1"] for e in db["runs"].values() for s in SIDES for r in e["runs"][s] if "load1" in r]
     if loads:
