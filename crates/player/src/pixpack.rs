@@ -9,47 +9,57 @@
 //! `opt-level = "z"`, where LLVM does not vectorise loops, so the explicit SIMD is
 //! what makes these kernels run at memory speed.
 
-// Each platform sink uses a subset of the kernels.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::mem::MaybeUninit;
 
 /// A destination row: initialised bytes, or a locked native buffer that may be uninitialised.
 /// Kernels only ever write initialised bytes into it.
-pub(crate) trait Dst {
+///
+/// # Safety
+///
+/// `raw` must return a pointer valid for reads and writes of the returned
+/// length for the whole `&mut self` borrow, and must stay within the same
+/// allocation on every call. Kernels write only inside that range.
+pub(crate) unsafe trait Dst {
     fn raw(&mut self) -> (*mut u8, usize);
 }
 
-impl Dst for [u8] {
+// SAFETY: `[u8]` returns its own valid, writable buffer for the borrow.
+unsafe impl Dst for [u8] {
     fn raw(&mut self) -> (*mut u8, usize) {
         (self.as_mut_ptr(), self.len())
     }
 }
 
-impl Dst for [MaybeUninit<u8>] {
+// SAFETY: `[MaybeUninit<u8>]` has the same layout and returns its own valid,
+// writable buffer for the borrow.
+unsafe impl Dst for [MaybeUninit<u8>] {
     fn raw(&mut self) -> (*mut u8, usize) {
         (self.as_mut_ptr().cast(), self.len())
     }
 }
 
 /// Copies `src` into the start of `dst`.
+#[cfg(any(test, target_os = "android"))]
 #[inline]
 pub(crate) fn copy<D: Dst + ?Sized>(src: &[u8], dst: &mut D) {
     let (d, len) = dst.raw();
     assert!(src.len() <= len);
-    // SAFETY: `d` is valid for `len >= src.len()` bytes and cannot overlap the shared `src`.
+    // SAFETY: the `Dst` contract makes `d` valid for `len >= src.len()` bytes
+    // and it cannot overlap the shared `src`.
     unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), d, src.len()) }
 }
 
 /// Sets every byte of `dst` to `byte`.
+#[cfg(any(test, target_os = "android"))]
 #[inline]
 pub(crate) fn fill<D: Dst + ?Sized>(dst: &mut D, byte: u8) {
     let (d, len) = dst.raw();
-    // SAFETY: `d` is valid for `len` bytes.
+    // SAFETY: the `Dst` contract makes `d` valid for writes of `len` bytes.
     unsafe { std::ptr::write_bytes(d, byte, len) }
 }
 
 /// Interleaves `u` and `v` into `dst` as `u0 v0 u1 v1 …`, for `dst.len() / 2` pairs.
+#[cfg(any(test, target_os = "macos", target_os = "ios"))]
 pub(crate) fn interleave_u8<D: Dst + ?Sized>(u: &[u8], v: &[u8], dst: &mut D) {
     let (d, len) = dst.raw();
     let n = len / 2;
@@ -99,13 +109,13 @@ pub(crate) fn interleave_shift_u16<D: Dst + ?Sized>(
 /// Scalar references. Each processes items `from..n`.
 mod scalar {
     #[inline]
-    fn sample(p: *const u8, i: usize) -> u16 {
+    unsafe fn sample(p: *const u8, i: usize) -> u16 {
         // SAFETY: callers keep `i` below the sample count `p` holds.
         unsafe { u16::from_le_bytes([*p.add(2 * i), *p.add(2 * i + 1)]) }
     }
 
     #[inline]
-    fn put(d: *mut u8, i: usize, s: u16) {
+    unsafe fn put(d: *mut u8, i: usize, s: u16) {
         let b = s.to_le_bytes();
         // SAFETY: callers keep `i` below the sample count `d` holds.
         unsafe {
@@ -114,8 +124,12 @@ mod scalar {
         }
     }
 
+    #[cfg(any(test, target_os = "macos", target_os = "ios"))]
     pub(super) unsafe fn interleave_u8(u: *const u8, v: *const u8, d: *mut u8, from: usize, n: usize) {
         for i in from..n {
+            // SAFETY: `from..n` is within the caller-validated `n` items, so
+            // `i` indexes one readable byte in `u` and `v` and one writable
+            // output pair in `d`.
             unsafe {
                 *d.add(2 * i) = *u.add(i);
                 *d.add(2 * i + 1) = *v.add(i);
@@ -125,7 +139,11 @@ mod scalar {
 
     pub(super) unsafe fn shift_u16(s: *const u8, d: *mut u8, from: usize, n: usize, shift: u32, mask: u16) {
         for i in from..n {
-            put(d, i, (sample(s, i) << shift) & mask);
+            // SAFETY: `from..n` is within the caller-validated `n` samples, so
+            // `sample` reads and `put` writes inside the source and destination.
+            unsafe {
+                put(d, i, (sample(s, i) << shift) & mask);
+            }
         }
     }
 
@@ -139,8 +157,13 @@ mod scalar {
         mask: u16,
     ) {
         for i in from..n {
-            put(d, 2 * i, (sample(u, i) << shift) & mask);
-            put(d, 2 * i + 1, (sample(v, i) << shift) & mask);
+            // SAFETY: `from..n` is within the caller-validated `n` pairs, so
+            // the two samples read from `u` and `v` and both output samples
+            // written to `d` stay in bounds.
+            unsafe {
+                put(d, 2 * i, (sample(u, i) << shift) & mask);
+                put(d, 2 * i + 1, (sample(v, i) << shift) & mask);
+            }
         }
     }
 }
@@ -160,7 +183,10 @@ mod simd {
         std::is_x86_feature_detected!("avx2")
     }
 
+    #[cfg(any(test, target_os = "macos", target_os = "ios"))]
     pub(super) unsafe fn interleave_u8(u: *const u8, v: *const u8, d: *mut u8, n: usize) -> usize {
+        // SAFETY: the caller passes buffers valid for `n` items; SSE2 is
+        // baseline on x86_64 and AVX2 is selected only when detected.
         unsafe {
             if has_avx2() {
                 avx2::interleave_u8(u, v, d, n)
@@ -171,6 +197,8 @@ mod simd {
     }
 
     pub(super) unsafe fn shift_u16(s: *const u8, d: *mut u8, n: usize, shift: u32, mask: u16) -> usize {
+        // SAFETY: the caller passes buffers valid for `n` samples; SSE2 is
+        // baseline on x86_64 and AVX2 is selected only when detected.
         unsafe {
             if has_avx2() {
                 avx2::shift_u16(s, d, n, shift, mask)
@@ -188,6 +216,8 @@ mod simd {
         shift: u32,
         mask: u16,
     ) -> usize {
+        // SAFETY: the caller passes buffers valid for `n` pairs; SSE2 is
+        // baseline on x86_64 and AVX2 is selected only when detected.
         unsafe {
             if has_avx2() {
                 avx2::interleave_shift_u16(u, v, d, n, shift, mask)
@@ -200,6 +230,7 @@ mod simd {
 
 #[cfg(not(any(all(target_arch = "aarch64", target_endian = "little"), target_arch = "x86_64")))]
 mod simd {
+    #[cfg(any(test, target_os = "macos", target_os = "ios"))]
     pub(super) unsafe fn interleave_u8(_: *const u8, _: *const u8, _: *mut u8, _: usize) -> usize {
         0
     }
@@ -223,8 +254,11 @@ mod simd {
 mod neon {
     use std::arch::aarch64::*;
 
+    #[cfg(any(test, target_os = "macos", target_os = "ios"))]
     pub(crate) unsafe fn interleave_u8(u: *const u8, v: *const u8, d: *mut u8, n: usize) -> usize {
         let mut i = 0;
+        // SAFETY: callers pass `n` readable bytes in `u` and `v` and `2n`
+        // writable bytes in `d`; both loops stop at or below `n`.
         unsafe {
             while i + 32 <= n {
                 let (a, b) = (vld1q_u8_x2(u.add(i)), vld1q_u8_x2(v.add(i)));
@@ -242,11 +276,16 @@ mod neon {
 
     #[inline(always)]
     unsafe fn load(p: *const u8, i: usize, sh: int16x8_t, m: uint16x8_t) -> uint16x8_t {
+        // SAFETY: `load` is called with `i + 8 <= n` and `p` has `2n` bytes,
+        // so the 16 bytes read from `p + 2 * i` are in bounds.
         unsafe { vandq_u16(vshlq_u16(vreinterpretq_u16_u8(vld1q_u8(p.add(2 * i))), sh), m) }
     }
 
     pub(crate) unsafe fn shift_u16(s: *const u8, d: *mut u8, n: usize, shift: u32, mask: u16) -> usize {
         let mut i = 0;
+        // SAFETY: callers pass `2n` readable bytes in `s` and `2n` writable
+        // bytes in `d`; `load` reads 16 samples and the stores write 32 bytes
+        // only while `i + 16 <= n`.
         unsafe {
             let sh = vdupq_n_s16(shift as i16);
             let m = vdupq_n_u16(mask);
@@ -270,6 +309,9 @@ mod neon {
         mask: u16,
     ) -> usize {
         let mut i = 0;
+        // SAFETY: callers pass `2n` readable bytes in `u` and `v` and `4n`
+        // writable bytes in `d`; the loop reads 8 pairs and writes 32 bytes
+        // only while `i + 8 <= n`.
         unsafe {
             let sh = vdupq_n_s16(shift as i16);
             let m = vdupq_n_u16(mask);
@@ -289,8 +331,11 @@ mod neon {
 mod sse2 {
     use std::arch::x86_64::*;
 
+    #[cfg(any(test, target_os = "macos", target_os = "ios"))]
     pub(crate) unsafe fn interleave_u8(u: *const u8, v: *const u8, d: *mut u8, n: usize) -> usize {
         let mut i = 0;
+        // SAFETY: callers pass `n` readable bytes in `u` and `v` and `2n`
+        // writable bytes in `d`; the loop stops at or below `n`.
         unsafe {
             while i + 16 <= n {
                 let a = _mm_loadu_si128(u.add(i).cast());
@@ -305,11 +350,16 @@ mod sse2 {
 
     #[inline(always)]
     unsafe fn load(p: *const u8, i: usize, sh: __m128i, m: __m128i) -> __m128i {
+        // SAFETY: `load` is called with `i + 8 <= n` and `p` has `2n` bytes,
+        // so the 16 bytes read from `p + 2 * i` are in bounds.
         unsafe { _mm_and_si128(_mm_sll_epi16(_mm_loadu_si128(p.add(2 * i).cast()), sh), m) }
     }
 
     pub(crate) unsafe fn shift_u16(s: *const u8, d: *mut u8, n: usize, shift: u32, mask: u16) -> usize {
         let mut i = 0;
+        // SAFETY: callers pass `2n` readable bytes in `s` and `2n` writable
+        // bytes in `d`; `load` reads 8 samples and the stores write 16 bytes
+        // only while `i + 16 <= n`.
         unsafe {
             let sh = _mm_cvtsi32_si128(shift as i32);
             let m = _mm_set1_epi16(mask as i16);
@@ -331,6 +381,9 @@ mod sse2 {
         mask: u16,
     ) -> usize {
         let mut i = 0;
+        // SAFETY: callers pass `2n` readable bytes in `u` and `v` and `4n`
+        // writable bytes in `d`; the loop reads 8 pairs and writes 32 bytes
+        // only while `i + 8 <= n`.
         unsafe {
             let sh = _mm_cvtsi32_si128(shift as i32);
             let m = _mm_set1_epi16(mask as i16);
@@ -352,8 +405,11 @@ mod avx2 {
     use std::arch::x86_64::*;
 
     #[target_feature(enable = "avx2")]
+    #[cfg(any(test, target_os = "macos", target_os = "ios"))]
     pub(crate) unsafe fn interleave_u8(u: *const u8, v: *const u8, d: *mut u8, n: usize) -> usize {
         let mut i = 0;
+        // SAFETY: callers pass `n` readable bytes in `u` and `v` and `2n`
+        // writable bytes in `d`; the loop stops at or below `n`.
         unsafe {
             while i + 32 <= n {
                 let a = _mm256_loadu_si256(u.add(i).cast());
@@ -372,12 +428,17 @@ mod avx2 {
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn load(p: *const u8, i: usize, sh: __m128i, m: __m256i) -> __m256i {
+        // SAFETY: `load` is called with `i + 8 <= n` and `p` has `2n` bytes,
+        // so the 16 bytes read from `p + 2 * i` are in bounds.
         unsafe { _mm256_and_si256(_mm256_sll_epi16(_mm256_loadu_si256(p.add(2 * i).cast()), sh), m) }
     }
 
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn shift_u16(s: *const u8, d: *mut u8, n: usize, shift: u32, mask: u16) -> usize {
         let mut i = 0;
+        // SAFETY: callers pass `2n` readable bytes in `s` and `2n` writable
+        // bytes in `d`; `load` reads 8 samples and the stores write 32 bytes
+        // only while `i + 32 <= n`.
         unsafe {
             let sh = _mm_cvtsi32_si128(shift as i32);
             let m = _mm256_set1_epi16(mask as i16);
@@ -400,6 +461,9 @@ mod avx2 {
         mask: u16,
     ) -> usize {
         let mut i = 0;
+        // SAFETY: callers pass `2n` readable bytes in `u` and `v` and `4n`
+        // writable bytes in `d`; the loop reads 16 pairs and writes 64 bytes
+        // only while `i + 16 <= n`.
         unsafe {
             let sh = _mm_cvtsi32_si128(shift as i32);
             let m = _mm256_set1_epi16(mask as i16);

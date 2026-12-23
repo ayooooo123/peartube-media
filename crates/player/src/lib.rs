@@ -28,6 +28,7 @@ pub mod subtitle_compose;
 pub mod cue;
 #[forbid(unsafe_code)]
 mod declick;
+// Safety exception: SIMD row kernels; see the Safety section in docs/architecture.md.
 #[cfg(any(target_os = "android", target_os = "macos", target_os = "ios", test))]
 mod pixpack;
 

@@ -169,6 +169,20 @@ fn padded_odd_frames_pack_exactly_and_keep_row_padding() {
 }
 
 #[test]
+fn fill_writes_every_byte_of_both_destination_types() {
+    for &(len, byte) in &[(0usize, 0xA5u8), (1, 0x00), (7, 0xA5), (31, 0x3C), (33, 0xFF), (259, 0x81)] {
+        let mut init = vec![0x5Au8; len];
+        fill(&mut init[..], byte);
+        assert!(init.iter().all(|&b| b == byte), "fill [u8] len={len} byte={byte:#x}");
+        let mut uninit = vec![MaybeUninit::<u8>::uninit(); len];
+        fill(&mut uninit[..], byte);
+        // SAFETY: `fill` initialized every byte of `uninit` above.
+        let got: Vec<u8> = uninit.iter().map(|b| unsafe { b.assume_init() }).collect();
+        assert!(got.iter().all(|&b| b == byte), "fill MaybeUninit len={len} byte={byte:#x}");
+    }
+}
+
+#[test]
 fn uninit_destinations_take_the_same_bytes() {
     let mut rng = Rng(7);
     let n = 77;
