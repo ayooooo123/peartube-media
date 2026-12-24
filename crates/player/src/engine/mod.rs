@@ -564,6 +564,13 @@ struct SharedState {
     /// Seek the demux loop has applied (`seek_to` returned): generation and
     /// target. Decoder threads read it to drop pre-target output.
     pub(crate) active_seek: Mutex<Option<Seek>>,
+    /// The video packets before a seek's target its shown pictures do not
+    /// predict from (`plan_seek_skips`).
+    seek_skips: Mutex<SeekSkips>,
+    /// The video pipeline decodes in software (`VideoSession::sw_decoder`),
+    /// as of the latest packet it took: only then does `plan_seek_skips`
+    /// read ahead.
+    software_video: AtomicBool,
     /// Video wake latch for bounded non-blocking waits.
     pub(crate) video_wake: AtomicBool,
     /// When true, the video pipeline drains video packets paced against the
@@ -625,6 +632,20 @@ pub(crate) enum SeekOrigin {
 pub(crate) struct SeekTarget {
     pub(crate) target: Duration,
     pub(crate) origin: SeekOrigin,
+}
+
+/// The video packets of seek generation `generation` its video pipeline
+/// does not decode, by pts, sorted.
+#[derive(Default)]
+struct SeekSkips {
+    generation: u64,
+    pts: Vec<i64>,
+}
+
+impl SeekSkips {
+    fn skips(&self, generation: u64, pts: i64) -> bool {
+        self.generation == generation && self.pts.binary_search(&pts).is_ok()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -757,6 +778,8 @@ impl Player {
             seek_gen: AtomicU64::new(0),
             seek_target: Mutex::new(None),
             active_seek: Mutex::new(None),
+            seek_skips: Mutex::default(),
+            software_video: AtomicBool::new(false),
             video_wake: AtomicBool::new(false),
             background_audio: AtomicBool::new(false),
             background_audio_epoch: AtomicU64::new(0),
@@ -2030,7 +2053,77 @@ fn do_seek(run: &mut Run<'_>, pending: SeekTarget, generation: u64, eof: &mut bo
                 }
             }
         }
+        plan_seek_skips(run, seek_stream, generation);
     }
+}
+
+/// Reads on, into `Run::replay`, from the video's first random-access
+/// packet after a seek's landing until `entry::Closure` settles which of
+/// the packets before the seek's `show_from` the pictures shown from there
+/// predict from, and hands the video pipeline the others to leave
+/// undecoded (`SeekSkips`). Reads at most `ENTRY_READ_LIMIT` packets and
+/// `VIDEO_MAX_BYTES` of video; where it stops early, every picture a later
+/// packet may predict from is decoded.
+///
+/// No packet reaches the video lane until it returns, so the seek's
+/// preview waits for the whole read from the landing to the target plus
+/// the closure's read-ahead past it. It runs only for video the pipeline
+/// decodes in software (a platform decoder takes every packet), and stops
+/// planning when a newer seek or a stop arrives.
+fn plan_seek_skips(run: &mut Run<'_>, video: u32, generation: u64) {
+    let shared = run.shared;
+    if !shared.software_video.load(Ordering::SeqCst) {
+        return;
+    }
+    let streams = run.streams;
+    let Some(stream) = streams.iter().find(|s| s.index == video) else { return };
+    let Some(mut closure) = entry::Closure::new(&stream.params) else { return };
+    let Some(show_from) = shared.active_seek.lock().filter(|s| s.generation == generation).map(|s| s.show_from) else {
+        return;
+    };
+    let mut window: Vec<Option<i64>> = Vec::new();
+    let (mut at, mut bytes) = (0, 0usize);
+    while !closure.settled() {
+        if at == run.replay.len() {
+            if at >= ENTRY_READ_LIMIT || bytes > VIDEO_MAX_BYTES {
+                break;
+            }
+            if shared.seek_gen.load(Ordering::SeqCst) != generation || shared.stopped.load(Ordering::SeqCst) {
+                return;
+            }
+            let read = read_packet(run.demuxer);
+            let more = matches!(read, Ok(Ok(_)));
+            run.replay.push_back(read);
+            if !more {
+                break;
+            }
+        }
+        let Ok(Ok(q)) = &run.replay[at] else { break };
+        at += 1;
+        let random_access = q.packet.flags.keyframe || q.metadata.container_keyframe;
+        if q.packet.stream_index != video || (window.is_empty() && !random_access) {
+            continue;
+        }
+        bytes += q.packet.data.len();
+        let shown = q.packet.pts.map_or(true, |pts| stream.time_base.seconds_of(pts) >= show_from);
+        if !closure.push(&q.packet.data, shown) {
+            return;
+        }
+        window.push(q.packet.pts);
+    }
+    let needed = closure.needed();
+    let mut kept: Vec<i64> = window.iter().zip(&needed).filter(|&(_, &n)| n).filter_map(|(pts, _)| *pts).collect();
+    kept.sort_unstable();
+    // A pts that a needed packet shares stays decoded.
+    let mut pts: Vec<i64> = window
+        .iter()
+        .zip(&needed)
+        .filter(|&(_, &n)| !n)
+        .filter_map(|(pts, _)| *pts)
+        .filter(|pts| kept.binary_search(pts).is_err())
+        .collect();
+    pts.sort_unstable();
+    *shared.seek_skips.lock() = SeekSkips { generation, pts };
 }
 
 /// `Demuxer::seek_to`; false when it failed. A panic is the playback's
@@ -5705,6 +5798,7 @@ fn step_video_phase(
             }
             session.frame_clock.note_duration(packet.duration);
 
+            shared.software_video.store(!session.target_compressed && session.sw_decoder.is_some(), Ordering::SeqCst);
             let random_access = packet.flags.keyframe || metadata.container_keyframe;
             if session.need_keyframe && !random_access {
                 // Drop dependents until a restart keyframe is accepted.
@@ -6204,8 +6298,8 @@ fn preroll_seek(
 }
 
 /// Whether `packet` holds a picture `preroll_seek` would drop once
-/// decoded and that no other picture predicts from
-/// (`entry::NonReference`): such a picture is not decoded at all, so the
+/// decoded and that no picture shown predicts from (`SeekSkips`, else
+/// `entry::NonReference`): such a picture is not decoded at all, so the
 /// pictures a seek decodes before its target cost less.
 fn skips_before_target(
     shared: &SharedState,
@@ -6218,7 +6312,7 @@ fn skips_before_target(
     let Some(seek) = *shared.active_seek.lock() else { return false };
     seek.generation > shown_seek
         && stream.time_base.seconds_of(pts) < seek.show_from
-        && non_reference.check(&stream.params, &packet.data)
+        && (shared.seek_skips.lock().skips(seek.generation, pts) || non_reference.check(&stream.params, &packet.data))
 }
 
 /// Where the video of seek generation `generation` shows from: the latest
@@ -6742,6 +6836,8 @@ mod smoothness_tests {
             seek_gen: AtomicU64::new(0),
             seek_target: Mutex::new(None),
             active_seek: Mutex::new(None),
+            seek_skips: Mutex::default(),
+            software_video: AtomicBool::new(false),
             video_wake: AtomicBool::new(false),
             background_audio: AtomicBool::new(false),
             background_audio_epoch: AtomicU64::new(0),
@@ -7239,6 +7335,8 @@ mod passthrough_fallback_tests {
             seek_gen: AtomicU64::new(0),
             seek_target: Mutex::new(None),
             active_seek: Mutex::new(None),
+            seek_skips: Mutex::default(),
+            software_video: AtomicBool::new(false),
             video_wake: AtomicBool::new(false),
             background_audio: AtomicBool::new(false),
             background_audio_epoch: AtomicU64::new(0),
@@ -7703,6 +7801,8 @@ mod passthrough_fallback_tests {
             seek_gen: AtomicU64::new(0),
             seek_target: Mutex::new(None),
             active_seek: Mutex::new(None),
+            seek_skips: Mutex::default(),
+            software_video: AtomicBool::new(false),
             video_wake: AtomicBool::new(false),
             background_audio: AtomicBool::new(false),
             background_audio_epoch: AtomicU64::new(0),
@@ -7991,6 +8091,8 @@ mod passthrough_fallback_tests {
             seek_gen: AtomicU64::new(0),
             seek_target: Mutex::new(None),
             active_seek: Mutex::new(None),
+            seek_skips: Mutex::default(),
+            software_video: AtomicBool::new(false),
             video_wake: AtomicBool::new(false),
             background_audio: AtomicBool::new(false),
             background_audio_epoch: AtomicU64::new(0),
@@ -8417,7 +8519,7 @@ mod platform_sw_fallback_tests {
         }))
     }
 
-    fn make_video_stream_and_shared(with_rust_decoder: bool) -> (StreamInfo, Arc<SharedState>) {
+    pub(super) fn make_video_stream_and_shared(with_rust_decoder: bool) -> (StreamInfo, Arc<SharedState>) {
         reset_rust_opens();
         let mut ctx = RuntimeContext::new();
         let id = CodecId::new("h265");
@@ -8456,6 +8558,8 @@ mod platform_sw_fallback_tests {
             seek_gen: AtomicU64::new(0),
             seek_target: Mutex::new(None),
             active_seek: Mutex::new(None),
+            seek_skips: Mutex::default(),
+            software_video: AtomicBool::new(false),
             video_wake: AtomicBool::new(false),
             background_audio: AtomicBool::new(false),
             background_audio_epoch: AtomicU64::new(0),
@@ -10240,5 +10344,346 @@ mod platform_sw_fallback_tests {
             log.shown
         );
         assert_eq!(log.pictures()[2..], [picture_time(5_000), picture_time(5_033)]);
+    }
+}
+
+/// Seeks through `do_seek` and `skips_before_target` on real encodes
+/// (FFmpeg encodes the fixtures, as for `entry`'s tests).
+#[cfg(test)]
+mod entry_seek_tests {
+    use super::platform_sw_fallback_tests::make_video_stream_and_shared;
+    use super::*;
+    use oxideav_core::{Decoder, Frame, MediaType, Packet, StreamInfo};
+    use std::sync::atomic::AtomicUsize;
+
+    /// A demuxer over a file that counts its reads, takes as long over each
+    /// packet as a source delivering `kbps` would, and requests a newer
+    /// seek or a stop at a given read.
+    struct SeekSource {
+        inner: Box<dyn Demuxer>,
+        reads: Arc<AtomicUsize>,
+        kbps: Option<u64>,
+        newer_seek_at: Option<usize>,
+        stop_at: Option<usize>,
+        shared: Arc<SharedState>,
+    }
+
+    impl Demuxer for SeekSource {
+        fn format_name(&self) -> &str {
+            self.inner.format_name()
+        }
+        fn streams(&self) -> &[StreamInfo] {
+            self.inner.streams()
+        }
+        fn next_packet(&mut self) -> oxideav_core::Result<Packet> {
+            let read = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.newer_seek_at == Some(read) {
+                self.shared.request_seek(Duration::from_millis(100));
+            }
+            if self.stop_at == Some(read) {
+                self.shared.stopped.store(true, Ordering::SeqCst);
+            }
+            let packet = self.inner.next_packet();
+            if let (Some(kbps), Ok(packet)) = (self.kbps, &packet) {
+                std::thread::sleep(Duration::from_micros(packet.data.len() as u64 * 8_000 / kbps));
+            }
+            packet
+        }
+        fn set_active_streams(&mut self, indices: &[u32]) {
+            self.inner.set_active_streams(indices)
+        }
+        fn seek_to(&mut self, stream_index: u32, pts: i64) -> oxideav_core::Result<i64> {
+            self.inner.seek_to(stream_index, pts)
+        }
+        fn packet_metadata(&self) -> PacketMetadata {
+            self.inner.packet_metadata()
+        }
+    }
+
+    fn open_file(path: &std::path::Path) -> Box<dyn Demuxer> {
+        let ctx = codecs::context();
+        let format = refcheck::probe_container(&ctx, path).unwrap();
+        let file = Box::new(std::fs::File::open(path).unwrap());
+        ctx.containers.open_demuxer(&format, file, &ctx.codecs).unwrap()
+    }
+
+    fn video_stream(demuxer: &dyn Demuxer) -> StreamInfo {
+        demuxer.streams().iter().find(|s| s.params.media_type == MediaType::Video).unwrap().clone()
+    }
+
+    /// Runs `do_seek` to `millis` on `source` with the video decoded in
+    /// software or not, then hands `rest` the run (its replay holding what
+    /// the seek read): the seek's generation and the reads inside
+    /// `do_seek`, and what `rest` returns.
+    fn seek_file<R>(
+        source: &mut SeekSource,
+        software: bool,
+        millis: u64,
+        rest: impl FnOnce(&mut Run<'_>, u64, usize) -> R,
+    ) -> R {
+        let shared = Arc::clone(&source.shared);
+        shared.software_video.store(software, Ordering::SeqCst);
+        let streams = source.inner.streams().to_vec();
+        let stream = video_stream(source.inner.as_ref());
+        let cv = Arc::new(Condvar::new());
+        let (video_lane, audio_lane, sub_lane) = (Lane::new(), Lane::new(), Lane::new());
+        let options = PlayerOptions::default();
+        shared.request_seek(Duration::from_millis(millis));
+        let generation = shared.seek_gen.load(Ordering::SeqCst);
+        let reads = Arc::clone(&source.reads);
+        let mut run = Run {
+            shared: &shared,
+            demuxer: source,
+            streams: &streams,
+            options: &options,
+            video_lane: &video_lane,
+            audio_lane: &audio_lane,
+            sub_lane: &sub_lane,
+            demux_cv: &cv,
+            video_tb: stream.time_base,
+            audio_tb: stream.time_base,
+            sub_tb: stream.time_base,
+            select_gen: 1,
+            current_video: Some(stream.index),
+            current_audio: None,
+            current_subtitle: None,
+            video_thread: None,
+            audio_thread: None,
+            sub_thread: None,
+            replay: VecDeque::new(),
+            subtitle_read_ahead: Vec::new(),
+            last_non_audio: None,
+            refresh_until: None,
+        };
+        let mut eof = false;
+        do_seek(&mut run, SeekTarget { target: Duration::from_millis(millis), origin: SeekOrigin::User }, generation, &mut eof);
+        let read = reads.load(Ordering::SeqCst);
+        rest(&mut run, generation, read)
+    }
+
+    /// The video packets the video lane gets after a seek, from its first
+    /// random-access one: the replay, then the rest of the file.
+    fn video_from_landing(run: &mut Run<'_>, video: u32) -> Vec<Packet> {
+        let mut packets = Vec::new();
+        let mut landed = false;
+        let mut take = |packet: Packet, keyframe: bool| {
+            landed |= packet.stream_index == video && keyframe;
+            if landed && packet.stream_index == video {
+                packets.push(packet);
+            }
+        };
+        for read in run.replay.drain(..) {
+            if let Ok(Ok(q)) = read {
+                let keyframe = q.packet.flags.keyframe || q.metadata.container_keyframe;
+                take(q.packet, keyframe);
+            }
+        }
+        while let Ok(packet) = run.demuxer.next_packet() {
+            let keyframe = packet.flags.keyframe || run.demuxer.packet_metadata().container_keyframe;
+            take(packet, keyframe);
+        }
+        packets
+    }
+
+    /// The pictures a decode of `packets` that leaves out the ones
+    /// `skip` names shows, by pts, as MD5.
+    fn shown_md5(stream: &StreamInfo, packets: &[Packet], mut skip: impl FnMut(&Packet) -> bool) -> std::collections::HashMap<Option<i64>, String> {
+        let ctx = codecs::context();
+        let mut decoder = ctx.codecs.first_decoder(&stream.params).unwrap();
+        let mut pictures = std::collections::HashMap::new();
+        let mut drain = |decoder: &mut dyn Decoder| loop {
+            match decoder.receive_frame() {
+                Ok(Frame::Video(f)) => {
+                    pictures.insert(f.pts, refcheck::md5_hex(&refcheck::pack(&f, &[(320, 240), (160, 120), (160, 120)])));
+                }
+                Ok(_) => {}
+                Err(oxideav_core::Error::NeedMore | oxideav_core::Error::Eof) => break,
+                Err(e) => panic!("receive: {e}"),
+            }
+        };
+        for packet in packets {
+            if !skip(packet) {
+                decoder.send_packet(packet).unwrap();
+                drain(decoder.as_mut());
+            }
+        }
+        decoder.flush().unwrap();
+        drain(decoder.as_mut());
+        pictures
+    }
+
+    /// A seek the video pipeline decodes in software leaves undecoded the
+    /// packets before its target that the pictures it shows do not predict
+    /// from (`skips_before_target`), more than the non-reference rule
+    /// alone, and shows every picture from its target on bit-exact. With a
+    /// platform decoder the seek reads nothing ahead, and a newer seek or a
+    /// stop ends the read-ahead at once.
+    #[test]
+    fn a_software_seek_decodes_only_what_its_pictures_predict_from() {
+        let path = std::env::temp_dir().join(format!("peartube_engine_seek_{}.mkv", std::process::id()));
+        let status = std::process::Command::new(refcheck::system_ffmpeg())
+            .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=12",
+                "-pix_fmt", "yuv420p", "-c:v", "libx265", "-preset", "medium", "-x265-params",
+                "log-level=error:keyint=300:min-keyint=300:scenecut=0:bframes=4:b-pyramid=1:ref=1"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "encode");
+        let source = |shared: &Arc<SharedState>, newer_seek_at, stop_at| SeekSource {
+            inner: open_file(&path),
+            reads: Arc::new(AtomicUsize::new(0)),
+            kbps: None,
+            newer_seek_at,
+            stop_at,
+            shared: Arc::clone(shared),
+        };
+        let mut file = open_file(&path);
+        let stream = video_stream(file.as_ref());
+        let mut all = Vec::new();
+        while let Ok(packet) = file.next_packet() {
+            if packet.stream_index == stream.index {
+                all.push(packet);
+            }
+        }
+        let reference = shown_md5(&stream, &all, |_| false);
+        assert_eq!(reference.len(), 300, "complete decode");
+
+        let (_, shared) = make_video_stream_and_shared(false);
+        let (generation, read, packets) =
+            seek_file(&mut source(&shared, None, None), true, 10_000, |run, generation, read| {
+                (generation, read, video_from_landing(run, stream.index))
+            });
+        let show_from = shared.active_seek.lock().unwrap().show_from;
+        let before = |p: &Packet| p.pts.is_some_and(|pts| stream.time_base.seconds_of(pts) < show_from);
+        let mut non_reference = entry::NonReference::default();
+        let mut skipped = 0;
+        let shown = shown_md5(&stream, &packets, |p| {
+            let skip = skips_before_target(&shared, &stream, p, generation - 1, &mut non_reference);
+            skipped += usize::from(skip);
+            skip
+        });
+        let mut non_reference = entry::NonReference::default();
+        let rule = packets.iter().filter(|p| before(p) && non_reference.check(&stream.params, &p.data)).count();
+        assert!(read > 1, "the seek read ahead: {read} reads");
+        assert!(skipped > rule, "{skipped} packets skipped, the non-reference rule {rule}");
+        let mut wanted = 0;
+        for (pts, md5) in &reference {
+            if pts.is_some_and(|pts| stream.time_base.seconds_of(pts) >= show_from) {
+                wanted += 1;
+                assert_eq!(shown.get(pts), Some(md5), "picture at pts {pts:?}");
+            }
+        }
+        assert_eq!(wanted, 50, "pictures from the target on");
+
+        let (_, shared) = make_video_stream_and_shared(false);
+        let read = seek_file(&mut source(&shared, None, None), false, 10_000, |_, _, read| read);
+        assert!(read <= 1, "platform decode: {read} reads");
+        for (newer_seek_at, stop_at) in [(Some(8), None), (None, Some(8))] {
+            let (_, shared) = make_video_stream_and_shared(false);
+            let read = seek_file(&mut source(&shared, newer_seek_at, stop_at), true, 10_000, |_, _, read| read);
+            assert_eq!(read, 8, "newer seek at {newer_seek_at:?}, stop at {stop_at:?}");
+        }
+        std::fs::remove_file(&path).expect("remove temp fixture");
+    }
+
+    /// Time from a seek's request to its first picture out of the software
+    /// decoder (the preview) and to its target picture, the source
+    /// delivering `$SEEK_LATENCY_KBPS` (default 8000) kbit/s and the
+    /// decoder on its own thread as the video pipeline's. Fixtures
+    /// `av1.mkv`, `hevc.mkv` and `hevc_ref1.mkv`, those present, in
+    /// `$SEEK_LATENCY_FIXTURES`, targets at 25, 50 and 100 % of a
+    /// `$SEEK_LATENCY_GOP` (default 240) picture GOP at 25 fps; run with
+    /// `--release --ignored`.
+    #[test]
+    #[ignore]
+    fn seek_latency_on_a_throttled_source() {
+        let dir = std::path::PathBuf::from(std::env::var("SEEK_LATENCY_FIXTURES").unwrap());
+        let kbps: u64 = std::env::var("SEEK_LATENCY_KBPS").map_or(8000, |k| k.parse().unwrap());
+        let gop: u64 = std::env::var("SEEK_LATENCY_GOP").map_or(240, |g| g.parse().unwrap());
+        for name in ["av1.mkv", "hevc.mkv", "hevc_ref1.mkv"] {
+            let path = dir.join(name);
+            if !path.exists() {
+                continue;
+            }
+            for percent in [25, 50, 100] {
+                let millis = (gop * percent / 100 - 1) * 40;
+                let (_, shared) = make_video_stream_and_shared(false);
+                let mut source = SeekSource {
+                    inner: open_file(&path),
+                    reads: Arc::new(AtomicUsize::new(0)),
+                    kbps: Some(kbps),
+                    newer_seek_at: None,
+                    stop_at: None,
+                    shared: Arc::clone(&shared),
+                };
+                let stream = video_stream(source.inner.as_ref());
+                let start = Instant::now();
+                let (in_seek, seek_ms, preview, target, decoded) = seek_file(&mut source, true, millis, |run, generation, read| {
+                    let seek_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    let (tx, rx) = std::sync::mpsc::channel::<Packet>();
+                    let done = Arc::new(AtomicBool::new(false));
+                    let decoder = {
+                        let (shared, stream, done) = (Arc::clone(run.shared), stream.clone(), Arc::clone(&done));
+                        std::thread::spawn(move || {
+                            let ctx = codecs::context();
+                            let mut decoder = ctx.codecs.first_decoder(&stream.params).unwrap();
+                            let mut non_reference = entry::NonReference::default();
+                            let show_from = shared.active_seek.lock().unwrap().show_from;
+                            let (mut preview, mut decoded) = (None, 0);
+                            for packet in rx {
+                                if skips_before_target(&shared, &stream, &packet, generation - 1, &mut non_reference) {
+                                    continue;
+                                }
+                                decoder.send_packet(&packet).unwrap();
+                                decoded += 1;
+                                while let Ok(frame) = decoder.receive_frame() {
+                                    let Frame::Video(f) = frame else { continue };
+                                    let at = start.elapsed().as_secs_f64() * 1000.0;
+                                    preview.get_or_insert(at);
+                                    if f.pts.is_some_and(|pts| stream.time_base.seconds_of(pts) >= show_from) {
+                                        done.store(true, Ordering::SeqCst);
+                                        return (preview, Some(at), decoded);
+                                    }
+                                }
+                            }
+                            (preview, None, decoded)
+                        })
+                    };
+                    let mut landed = false;
+                    let mut send = |packet: Packet, keyframe: bool| {
+                        landed |= packet.stream_index == stream.index && keyframe;
+                        if !landed || packet.stream_index != stream.index {
+                            return true;
+                        }
+                        tx.send(packet).is_ok()
+                    };
+                    for read in run.replay.drain(..) {
+                        if let Ok(Ok(q)) = read {
+                            let keyframe = q.packet.flags.keyframe || q.metadata.container_keyframe;
+                            if !send(q.packet, keyframe) {
+                                break;
+                            }
+                        }
+                    }
+                    while !done.load(Ordering::SeqCst) {
+                        let Ok(packet) = run.demuxer.next_packet() else { break };
+                        let keyframe = packet.flags.keyframe || run.demuxer.packet_metadata().container_keyframe;
+                        if !send(packet, keyframe) {
+                            break;
+                        }
+                    }
+                    drop(send);
+                    drop(tx);
+                    let (preview, target, decoded) = decoder.join().unwrap();
+                    (read, seek_ms, preview, target, decoded)
+                });
+                let ms = |t: Option<f64>| t.map_or("none".to_string(), |t| format!("{t:.0}"));
+                println!(
+                    "{name} target {percent}% of GOP at {kbps} kbit/s: reads in do_seek {in_seek}, do_seek {seek_ms:.0} ms, preview {} ms, target {} ms, packets decoded {decoded}",
+                    ms(preview),
+                    ms(target)
+                );
+            }
+        }
     }
 }
