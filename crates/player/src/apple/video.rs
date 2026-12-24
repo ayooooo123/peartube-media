@@ -2241,6 +2241,9 @@ impl AppleMain {
                             }));
                         }
                         this_ready.renderer_ready.store(true, Ordering::Release);
+                        // Serialize with the owner's ready check under the mailbox lock so
+                        // this wake cannot land between that check and its condvar wait.
+                        drop(mailbox_ready.lock());
                         mailbox_ready.condvar.notify_all();
                         control_ready.wake();
                     });
@@ -2953,6 +2956,10 @@ fn owner_loop(
     let mut pending_replacement: Option<VideoRequest> = None;
     // Bounded held output while renderer is not ready.
     let mut held_output: Option<HeldSample> = None;
+    // Lost-callback fallback: a held sample normally waits for the armed
+    // `requestMediaDataWhenReady` block; this only bounds a callback that never fires.
+    const HELD_FORCED_RETRY: Duration = Duration::from_millis(250);
+    let mut held_forced_retry_at: Option<Instant> = None;
     // Drain completed locally for producer (mailbox also records it).
     let mut local_drain_done: Option<ProducerId> = None;
     // VT finish() completed once per producer (separate from tail delivery).
@@ -2974,20 +2981,27 @@ fn owner_loop(
 
         let (setup, drain, retired, control_snap) = {
             let mut state = mailbox.lock();
+            let renderer_ready = main_bridge.is_renderer_ready();
+            let held_blocked = held_output.is_some() && !renderer_ready;
+            if !held_blocked {
+                held_forced_retry_at = None;
+            }
             if !Mailbox::owner_wait_predicate(
                 &state,
                 applied_control_revision,
-                held_output.is_some() && main_bridge.is_renderer_ready(),
+                held_output.is_some() && renderer_ready,
             ) {
                 // Timed wait so VT failure cells or fallback polling still progress cleanly.
-                let timeout = if held_output.is_some() {
-                    Duration::from_millis(8)
-                } else {
-                    Duration::from_millis(50)
-                };
-                mailbox.condvar.wait_for(&mut state, timeout);
-                if held_output.is_some() {
-                    main_bridge.renderer_ready.store(true, Ordering::Release);
+                // Renderer capacity arrives through the armed ready block, which
+                // notifies this condvar; no short poll is needed while it is armed.
+                mailbox.condvar.wait_for(&mut state, Duration::from_millis(50));
+                if held_blocked && !main_bridge.is_renderer_ready() {
+                    let now = Instant::now();
+                    let due = *held_forced_retry_at.get_or_insert(now + HELD_FORCED_RETRY);
+                    if now >= due {
+                        held_forced_retry_at = None;
+                        main_bridge.renderer_ready.store(true, Ordering::Release);
+                    }
                 }
             }
             if state.retired {
@@ -3486,6 +3500,7 @@ fn owner_loop(
                     if held.input_credit {
                         mailbox.release_input_credit();
                     }
+                    req.control.wake();
                 } else {
                     let returned = Arc::new(Mutex::new(None));
                     let input_credit = held.input_credit;
@@ -3542,6 +3557,7 @@ fn owner_loop(
                                 });
                             } else if input_credit {
                                 mailbox.release_input_credit();
+                                req.control.wake();
                             }
                         }
                         Err(e) => {

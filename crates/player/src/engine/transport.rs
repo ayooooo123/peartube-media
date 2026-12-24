@@ -49,6 +49,14 @@ const TAIL_SLACK: Duration = Duration::from_secs(1);
 /// A packet more than this past the delivered timeline is a discontinuity
 /// (corrupt or hostile stamp), not the stream's end.
 const MAX_JUMP_SECS: f64 = 10.0;
+/// How often the video pipeline re-polls a sink that has never woken it, and
+/// conditions nothing announces (a superseded request, the clock reaching a
+/// time).
+const VIDEO_RETRY_POLL: Duration = Duration::from_millis(5);
+/// The longest retry wait once the video sink has shown it wakes the
+/// pipeline (`VideoControl::wake`) when it can make progress: only a guard
+/// against a wake it misses.
+const VIDEO_RETRY_MAX: Duration = Duration::from_millis(50);
 
 /// The pipelines whose data the clock waits for (subtitles never hold it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +122,9 @@ pub(super) struct Transport {
     tail_limit: Option<Duration>,
     /// The demuxer waits because a lane is full: it cannot buffer more.
     demux_full: bool,
+    /// A video retry wait ended on the sink's wake: the sink announces when
+    /// it can make progress, so retries wait for that instead of polling.
+    video_sink_wakes: bool,
     pipes: [PipeState; 2],
 }
 
@@ -139,6 +150,7 @@ impl Transport {
             demux_eof: false,
             tail_limit: None,
             demux_full: false,
+            video_sink_wakes: false,
             pipes: Default::default(),
         }
     }
@@ -890,12 +902,43 @@ impl SharedState {
         !self.superseded(seen_seek, retired)
     }
 
-    pub(super) fn video_wait_retry(&self) {
-        if self.video_wake.load(Ordering::SeqCst) {
-            return;
-        }
+    /// The video sink refused input, or has a transition, finish or first
+    /// picture still pending: the caller retries. Waits for the sink's wake
+    /// (`video_wake`), a seek past `seen_seek`, a change of the clock's run
+    /// state, or the end of the pipeline. A sink that has never woken the
+    /// pipeline is re-polled every `VIDEO_RETRY_POLL`; once one has, the
+    /// timed wait is only a guard against a missed wake.
+    pub(super) fn video_wait_retry(&self, seen_seek: u64, retired: &AtomicBool) {
         let mut t = self.transport.lock();
-        self.transport_cv.wait_for(&mut t, Duration::from_millis(5));
+        let running = t.running;
+        let cap = if t.video_sink_wakes { VIDEO_RETRY_MAX } else { VIDEO_RETRY_POLL };
+        let deadline = Instant::now() + cap;
+        let mut waited = false;
+        loop {
+            // Checked under the lock `wake_clock_waiters` takes before it
+            // notifies: a wake after this check ends the wait below.
+            if self.video_wake.load(Ordering::SeqCst) {
+                // A wake that ended a wait: the sink announces progress.
+                t.video_sink_wakes |= waited;
+                return;
+            }
+            if t.running != running || self.superseded(seen_seek, retired) {
+                return;
+            }
+            if self.transport_cv.wait_until(&mut t, deadline).timed_out() {
+                return;
+            }
+            waited = true;
+        }
+    }
+
+    /// A short fixed wait for what nothing announces: a superseded request,
+    /// or the clock reaching a time. Ends early on a video wake.
+    pub(super) fn video_wait_brief(&self) {
+        let mut t = self.transport.lock();
+        if !self.video_wake.load(Ordering::SeqCst) {
+            self.transport_cv.wait_for(&mut t, VIDEO_RETRY_POLL);
+        }
     }
 
     /// Without realtime pacing nothing waits on the clock: a paused player
@@ -1015,6 +1058,71 @@ mod preroll_tests {
             .expect("preroll did not wake on unpause");
         handle.join().unwrap();
         assert!(got_go, "unpaused buffering preroll should return Go");
+    }
+}
+
+#[cfg(test)]
+mod video_retry_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// Runs one `video_wait_retry` on its own thread while `act` runs under
+    /// the transport lock until the wait returns or `act` reports done.
+    /// Under that lock the waiter is either before its first check or
+    /// parked on `transport_cv`, never between the two.
+    fn retry_while(shared: &Arc<SharedState>, mut act: impl FnMut(&SharedState) -> bool) {
+        let done = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let (shared, done) = (Arc::clone(shared), Arc::clone(&done));
+            std::thread::spawn(move || {
+                shared.video_wait_retry(0, &AtomicBool::new(false));
+                done.store(true, Ordering::SeqCst);
+            })
+        };
+        while !done.load(Ordering::SeqCst) {
+            let t = shared.transport.lock();
+            let finished = act(shared);
+            drop(t);
+            if finished {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn a_sink_wake_ends_a_parked_video_retry_and_is_remembered() {
+        let shared = super::super::smoothness_tests::test_shared();
+        // A round misses only when the 5 ms poll expires before this thread
+        // sees the parked waiter; the wake itself is never timed.
+        for _ in 0..100 {
+            shared.video_wake.store(false, Ordering::SeqCst);
+            retry_while(&shared, |shared| {
+                // Wake the way a sink does, but only once the waiter is parked.
+                shared.video_wake.store(true, Ordering::SeqCst);
+                if shared.transport_cv.notify_all() > 0 {
+                    return true;
+                }
+                shared.video_wake.store(false, Ordering::SeqCst);
+                false
+            });
+            if shared.transport.lock().video_sink_wakes {
+                return;
+            }
+        }
+        panic!("a sink wake never ended a parked video retry wait");
+    }
+
+    #[test]
+    fn a_pending_sink_wake_skips_the_video_retry_wait_without_latching() {
+        let shared = super::super::smoothness_tests::test_shared();
+        shared.video_wake.store(true, Ordering::SeqCst);
+        retry_while(&shared, |shared| {
+            assert_eq!(shared.transport_cv.notify_all(), 0, "parked despite a pending sink wake");
+            false
+        });
+        assert!(!shared.transport.lock().video_sink_wakes, "a wake that ended no wait latched the sink");
     }
 }
 
