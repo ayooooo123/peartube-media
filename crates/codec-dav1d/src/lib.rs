@@ -16,8 +16,10 @@
 //! This crate has no `unsafe`: the FFI is in the `dav1d` and `dav1d-sys`
 //! binding crates, and only the player's Apple backend depends on this crate.
 //! The crate itself builds on every host, so its tests run on Linux too.
+//! Without the `link` feature it is empty and needs no libdav1d.
 
 #![forbid(unsafe_code)]
+#![cfg(feature = "link")]
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};

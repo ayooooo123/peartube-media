@@ -20,7 +20,7 @@ https = ["oxideav-http/tls"]
 # assembly) instead of oxideav-av1, which stays its fallback. VideoToolbox
 # stays first. Other targets ignore it. Off; the build needs libdav1d for the
 # target: see scripts/build-dav1d.sh.
-dav1d = ["dep:codec-dav1d"]
+dav1d = ["dep:codec-dav1d", "codec-dav1d/link"]
 
 [dependencies]
 audio-trim = { path = "../audio-trim" }

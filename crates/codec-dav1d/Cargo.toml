@@ -6,14 +6,28 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Links libdav1d; without it the crate is empty, so workspace-wide builds
+# (`cargo clippy --workspace`) need no libdav1d. The player's `dav1d`
+# feature turns it on.
+link = ["dep:dav1d"]
+
 [dependencies]
 # Safe bindings: the FFI and its `unsafe` are in dav1d and dav1d-sys.
 # dav1d-sys links the libdav1d that pkg-config finds; scripts/build-dav1d.sh
 # builds stock 1.5.5 for each target.
-dav1d = "0.12.1"
+dav1d = { version = "0.12.1", optional = true }
 oxideav-core = { workspace = true, features = ["decode-only"] }
 oxideav-av1.workspace = true
 
 [dev-dependencies]
 oxideav-mkv.workspace = true
 md5 = "0.7"
+
+[[test]]
+name = "matches_oxideav"
+required-features = ["link"]
+
+[[example]]
+name = "parity"
+required-features = ["link"]

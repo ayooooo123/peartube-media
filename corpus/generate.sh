@@ -91,7 +91,8 @@ run "${V_IN[@]}" "${A_IN[@]}" "${DUR[@]}" -c:v libvpx-vp9 -pix_fmt yuv420p \
 run "${V_IN[@]}" "${A_IN[@]}" "${DUR[@]}" -c:v libsvtav1 -pix_fmt yuv420p \
   -c:a libopus "$CORPUS_DIR/av1_opus.mkv"
 # 2 s IVF for crates/codec-dav1d: film grain synthesis on a noisy picture,
-# and 321x179 (odd sizes; SVT-AV1 rounds them to even, libaom keeps them).
+# and 321x179 (odd sizes: ffmpeg's testsrc2 and crop round 4:2:0 sizes to
+# even, so the crop happens in 4:4:4).
 # A key frame every 10 frames for the seek tests.
 run "${V_IN[@]}" -t 2 -vf noise=alls=24:allf=t -c:v libsvtav1 -pix_fmt yuv420p -g 10 \
   -svtav1-params film-grain=10 "$CORPUS_DIR/av1_grain.ivf"

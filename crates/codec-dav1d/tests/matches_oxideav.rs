@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use codec_dav1d::Dav1dDecoder;
+use codec_dav1d::{Dav1dDecoder, Settings};
 use oxideav_av1::ivf::IvfReader;
 use oxideav_av1::obu::{ObuIter, ObuType};
 use oxideav_av1::sequence_header::parse_sequence_header;
@@ -232,6 +232,51 @@ fn truncated_stream_ends_cleanly() {
         let same = in_pts(&full, frame.pts.unwrap()..frame.pts.unwrap() + 1);
         assert_same_frames(std::slice::from_ref(frame), &same, &format!("frame at {:?}", frame.pts));
     }
+}
+
+/// One frame in the middle of a group is cut in half, which dav1d rejects:
+/// the decoder switches to oxideav-av1 with good packets still to come. The
+/// frames before the damage are the full decode's, none comes twice or out of
+/// order, and the decode is the full decode's again from the next key frame.
+#[test]
+fn mid_stream_failure_falls_back_without_repeats() {
+    let (params, packets, full) = assert_matches("av1_grain.ivf");
+    let keys = keyframes(&packets);
+    let (start, next) = (keys[1], keys[2]);
+    let bad = start + (next - start) / 2;
+    let mut damaged = packets.clone();
+    let half = damaged[bad].data.len() / 2;
+    damaged[bad].data.truncate(half);
+    let (ours, _, uses_dav1d) = decode_dav1d(&params, damaged);
+    assert!(!uses_dav1d, "dav1d accepted the cut frame");
+    let pts: Vec<i64> = ours.iter().map(|f| f.pts.expect("pts")).collect();
+    assert!(pts.windows(2).all(|w| w[0] < w[1]), "pts repeat or go back: {pts:?}");
+    let bad_pts = packets[bad].pts.unwrap();
+    let next_pts = packets[next].pts.unwrap();
+    assert_same_frames(&in_pts(&ours, 0..bad_pts), &in_pts(&full, 0..bad_pts), "before the cut frame");
+    assert_same_frames(
+        &in_pts(&ours, next_pts..i64::MAX),
+        &in_pts(&full, next_pts..i64::MAX),
+        "from the next key frame on",
+    );
+}
+
+/// dav1d refuses its settings (more than 256 threads): the decoder opens
+/// oxideav-av1 instead, and the frames are the full decode's.
+#[test]
+fn open_failure_falls_back() {
+    let (params, packets, full) = assert_matches("av1_grain.ivf");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let settings = Settings { threads: Some(257), max_frame_delay: None };
+        let mut dav1d = Dav1dDecoder::with_settings(&params, settings).expect("decoder");
+        let (frames, errors) = decode(&mut dav1d, &packets);
+        tx.send((frames, errors, dav1d.uses_dav1d())).unwrap();
+    });
+    let (ours, errors, uses_dav1d) = rx.recv_timeout(Duration::from_secs(60)).expect("panicked or hung");
+    assert!(!uses_dav1d, "dav1d opened with 257 threads");
+    assert_eq!(errors, 0, "errors");
+    assert_same_frames(&ours, &full, "oxideav-av1 after the failed open");
 }
 
 /// One frame in the middle of a group is corrupt: no panic or hang, the

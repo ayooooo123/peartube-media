@@ -28,12 +28,15 @@ fn main() {
     let max_frame_delay: Option<u32> = rest.get(1).map(|s| s.parse().expect("max_frame_delay"));
     let (params, packets) = read(path);
 
-    let mut decoder: Box<dyn Decoder> = match backend.as_str() {
-        "dav1d" => Box::new(
+    // dav1d stays concrete so a silent fallback to oxideav-av1 is caught.
+    let mut dav1d = None;
+    let mut oxideav = None;
+    let decoder: &mut dyn Decoder = match backend.as_str() {
+        "dav1d" => dav1d.insert(
             Dav1dDecoder::with_settings(&params, Settings { threads: Some(threads as u32), max_frame_delay })
                 .expect("dav1d decoder"),
         ),
-        "oxideav" => oxideav_av1::registry::make_decoder(&params).expect("oxideav-av1 decoder"),
+        "oxideav" => oxideav.insert(oxideav_av1::registry::make_decoder(&params).expect("oxideav-av1 decoder")).as_mut(),
         other => panic!("unknown backend {other}"),
     };
     decoder.set_execution_context(&if threads == 0 {
@@ -63,11 +66,15 @@ fn main() {
     };
     for packet in &packets {
         decoder.send_packet(packet).expect("send_packet");
-        drain(decoder.as_mut());
+        drain(&mut *decoder);
     }
     decoder.flush().expect("flush");
-    drain(decoder.as_mut());
+    drain(&mut *decoder);
     let secs = start.elapsed().as_secs_f64();
+    if dav1d.as_ref().is_some_and(|d| !d.uses_dav1d()) {
+        eprintln!("parity: dav1d fell back to oxideav-av1");
+        std::process::exit(1);
+    }
     println!(
         "{backend} threads={threads} max_frame_delay={max_frame_delay:?} frames={frames} md5={:x} secs={secs:.3} fps={:.1}",
         md5.compute(),

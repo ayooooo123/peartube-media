@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Builds stock dav1d 1.5.5 (static, release, assembly on) for one Rust target
-# and prints the environment under which `--features codecs/dav1d` links it:
+# and prints the environment under which `--features player/dav1d` links it:
 # dav1d-sys finds it through pkg-config.
 #
 #   eval "$(scripts/build-dav1d.sh <rust-target> <prefix>)"
-#   cargo build --release --target <rust-target> -p <crate> --features codecs/dav1d
+#   cargo build --release --target <rust-target> -p <crate> --features player/dav1d
 #
 # Needs git, meson and ninja; nasm on x86 hosts and targets; ANDROID_NDK_HOME
 # for Android; Xcode for iOS. JOBS limits ninja's parallel jobs.
