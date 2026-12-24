@@ -1431,7 +1431,7 @@ fn make_decoder(ctx: &RuntimeContext, params: &CodecParameters) -> oxideav_core:
         let annex_b_h264 = params.codec_id.as_str() == "h264" && is_annex_b(&params.extradata);
         let mut bare = params.clone();
         let parameter_sets = if annex_b_h264 { std::mem::take(&mut bare.extradata) } else { Vec::new() };
-        let mut decoder = ctx.codecs.first_decoder(&bare)?;
+        let mut decoder = software_decoder(ctx, &bare)?;
         // Decoders that split work across threads, with output identical to the
         // serial decode: H.264 (frame threads, wavefront deblocking), VC-1
         // (B-picture coordinator), HEVC (wavefront, tiles, row-parallel in-loop
@@ -1457,6 +1457,17 @@ fn make_decoder(ctx: &RuntimeContext, params: &CodecParameters) -> oxideav_core:
         Ok(decoder)
     }));
     built.unwrap_or_else(|_| Err(oxideav_core::Error::Other("decoder panicked while opening".into())))
+}
+
+/// The registry's first decoder for `params`. With the `dav1d` feature on
+/// macOS and iOS, AV1 goes to dav1d instead, with oxideav-av1 as its
+/// fallback; VideoToolbox's hardware path comes before either.
+fn software_decoder(ctx: &RuntimeContext, params: &CodecParameters) -> oxideav_core::Result<Box<dyn Decoder>> {
+    #[cfg(all(feature = "dav1d", any(target_os = "macos", target_os = "ios")))]
+    if params.codec_id.as_str() == "av1" {
+        return crate::apple::dav1d::software_decoder(params);
+    }
+    ctx.codecs.first_decoder(params)
 }
 
 /// Annex B framing: the bytes start with a start code. (An avcC record

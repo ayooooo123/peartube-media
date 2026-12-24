@@ -16,6 +16,11 @@ probe = []
 # http streams from its worklet on 127.0.0.1, and an https URL fails to
 # open with an error that names this feature.
 https = ["oxideav-http/tls"]
+# AV1's software decode on macOS and iOS through stock dav1d (C and
+# assembly) instead of oxideav-av1, which stays its fallback. VideoToolbox
+# stays first. Other targets ignore it. Off; the build needs libdav1d for the
+# target: see scripts/build-dav1d.sh.
+dav1d = ["dep:codec-dav1d"]
 
 [dependencies]
 audio-trim = { path = "../audio-trim" }
@@ -56,6 +61,7 @@ objc2-core-foundation = "0.3"
 objc2-core-audio-types = "0.3"
 dispatch2 = "0.3"
 block2 = "0.6"
+codec-dav1d = { path = "../codec-dav1d", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = "0.3"

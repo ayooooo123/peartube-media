@@ -1,0 +1,19 @@
+[package]
+name = "codec-dav1d"
+description = "AV1 on stock dav1d for the player's Apple software path, with oxideav-av1 as the fallback"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Safe bindings: the FFI and its `unsafe` are in dav1d and dav1d-sys.
+# dav1d-sys links the libdav1d that pkg-config finds; scripts/build-dav1d.sh
+# builds stock 1.5.5 for each target.
+dav1d = "0.12.1"
+oxideav-core = { workspace = true, features = ["decode-only"] }
+oxideav-av1.workspace = true
+
+[dev-dependencies]
+oxideav-mkv.workspace = true
+md5 = "0.7"

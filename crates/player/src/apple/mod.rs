@@ -6,6 +6,8 @@
 
 pub mod audio;
 pub mod clock;
+#[cfg(feature = "dav1d")]
+pub mod dav1d;
 pub mod subtitles;
 pub(crate) mod trace;
 pub mod util;

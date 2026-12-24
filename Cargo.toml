@@ -111,6 +111,8 @@ opt-level = "z"
 opt-level = "z"
 [profile.release.package.codec-dca]
 opt-level = "z"
+[profile.release.package.codec-dav1d]
+opt-level = 3
 [profile.release.package.codec-dv]
 opt-level = "z"
 [profile.release.package.codec-gsm]
