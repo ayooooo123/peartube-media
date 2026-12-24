@@ -1061,6 +1061,71 @@ mod preroll_tests {
     }
 }
 
+#[cfg(test)]
+mod video_retry_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// Runs one `video_wait_retry` on its own thread while `act` runs under
+    /// the transport lock until the wait returns or `act` reports done.
+    /// Under that lock the waiter is either before its first check or
+    /// parked on `transport_cv`, never between the two.
+    fn retry_while(shared: &Arc<SharedState>, mut act: impl FnMut(&SharedState) -> bool) {
+        let done = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let (shared, done) = (Arc::clone(shared), Arc::clone(&done));
+            std::thread::spawn(move || {
+                shared.video_wait_retry(0, &AtomicBool::new(false));
+                done.store(true, Ordering::SeqCst);
+            })
+        };
+        while !done.load(Ordering::SeqCst) {
+            let t = shared.transport.lock();
+            let finished = act(shared);
+            drop(t);
+            if finished {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn a_sink_wake_ends_a_parked_video_retry_and_is_remembered() {
+        let shared = super::super::smoothness_tests::test_shared();
+        // A round misses only when the 5 ms poll expires before this thread
+        // sees the parked waiter; the wake itself is never timed.
+        for _ in 0..100 {
+            shared.video_wake.store(false, Ordering::SeqCst);
+            retry_while(&shared, |shared| {
+                // Wake the way a sink does, but only once the waiter is parked.
+                shared.video_wake.store(true, Ordering::SeqCst);
+                if shared.transport_cv.notify_all() > 0 {
+                    return true;
+                }
+                shared.video_wake.store(false, Ordering::SeqCst);
+                false
+            });
+            if shared.transport.lock().video_sink_wakes {
+                return;
+            }
+        }
+        panic!("a sink wake never ended a parked video retry wait");
+    }
+
+    #[test]
+    fn a_pending_sink_wake_skips_the_video_retry_wait_without_latching() {
+        let shared = super::super::smoothness_tests::test_shared();
+        shared.video_wake.store(true, Ordering::SeqCst);
+        retry_while(&shared, |shared| {
+            assert_eq!(shared.transport_cv.notify_all(), 0, "parked despite a pending sink wake");
+            false
+        });
+        assert!(!shared.transport.lock().video_sink_wakes, "a wake that ended no wait latched the sink");
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod callback_tests {
     use super::*;
