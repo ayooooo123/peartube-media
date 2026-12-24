@@ -7,6 +7,7 @@
 pub mod audio;
 pub mod clock;
 pub mod subtitles;
+pub(crate) mod trace;
 pub mod util;
 pub mod video;
 pub(crate) mod vt_caps;
@@ -96,7 +97,8 @@ impl AppleBackend {
                 let _: () =
                     objc2::msg_send![&*video_layer, setPreventsDisplaySleepDuringVideoPlayback: true];
             }
-            let _ = video::prime_and_disable_pse_mitigation_on_layer(&video_layer);
+            let pse_ok = video::prime_and_disable_pse_mitigation_on_layer(&video_layer);
+            trace::ptrace!(None, "layer_new edr=0 pse_ok={}", u8::from(pse_ok));
         }
         let subtitle_layer = CALayer::new();
         subtitle_layer.setMasksToBounds(true);
@@ -234,6 +236,11 @@ impl AppleBackend {
             CATransaction::setDisableActions(true);
             let vlayer = Retained::from_raw(video_ptr.get()).expect("video layer null");
             set_layer_edr_raw(&vlayer, false);
+            trace::ptrace!(
+                None,
+                "layer_detach edr=0 container={}",
+                u8::from(container_ptr.is_some())
+            );
             if let Some(ptr) = container_ptr {
                 // SAFETY: non-null by construction; +1 held until here.
                 let layer = Retained::from_raw(ptr.get()).expect("layer null");
@@ -370,6 +377,13 @@ impl AppleWindowSlot {
             return;
         }
         self.overlay_visible.set(visible);
+        trace::ptrace!(
+            None,
+            "overlay {} host_layer={} window={}",
+            if visible { "show" } else { "hide" },
+            u8::from(self.main_view.layer().is_some()),
+            u8::from(self.main_view.window().is_some())
+        );
         if let Some(layer) = self.main_view.layer() {
             CATransaction::begin();
             CATransaction::setDisableActions(true);
