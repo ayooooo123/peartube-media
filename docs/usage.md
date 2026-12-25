@@ -65,6 +65,7 @@ On `player`:
 - Default builds support `ByteSource`, local paths, `file://` and plain `http://`. They leave out `rustls` and `ring` to save binary size.
 - `https` enables `oxideav-http/tls` for `https://` URLs.
 - `probe` enables the Android NDK probe examples (`android_probe`, `android_sync`).
+- `dav1d` (off, no app enables it) decodes AV1 in software on macOS and iOS with stock dav1d 1.5.5, a C library with hand-written assembly, instead of oxideav-av1. VideoToolbox's hardware decoder stays first, oxideav-av1 takes over when dav1d fails to open or to decode, and other targets ignore the feature. Build the library for the target first: `eval "$(scripts/build-dav1d.sh <target> <prefix>)"`. `player::apple::dav1d::set_settings` sets dav1d's threads and frame delay; on iOS the frame delay defaults to 2 to bound memory. Ship dav1d's notice, [`LICENSE-dav1d`](../crates/codec-dav1d/LICENSE-dav1d) (BSD-2-Clause), with any build that turns it on.
 
 On `codecs`:
 

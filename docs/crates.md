@@ -1,6 +1,6 @@
 # Crates
 
-The workspace has 52 crates under `crates/`. OxideAV provides the formats that are not listed here. See [Dependencies](dependencies.md) for its pins.
+The workspace has 53 crates under `crates/`. OxideAV provides the formats that are not listed here. See [Dependencies](dependencies.md) for its pins.
 
 LGPL-2.1-or-later crates port code from FFmpeg, VLC or FluidSynth. `codec-tracker` ports libopenmpt, and `subs-render` ports libass. These crates keep the upstream headers. The LGPL crates (except `demux-seek-core`) and `codec-tracker` also have their own `LICENSE` file.
 
@@ -18,6 +18,7 @@ LGPL-2.1-or-later crates port code from FFmpeg, VLC or FluidSynth. `codec-tracke
 
 | Crate | Purpose | License |
 |---|---|---|
+| `codec-dav1d` | AV1 on stock dav1d (C) for the player's macOS and iOS software path (`player` feature `dav1d`), with oxideav-av1 as the fallback. Links dav1d, whose BSD-2-Clause notice is in `LICENSE-dav1d` | MIT |
 | `codec-dv` | DV, DVCPRO50 and DVCPRO HD video, DV audio, and the raw DV demuxer | LGPL-2.1-or-later |
 | `codec-rv` | RealVideo 1.0 to 4.0 (RV10, RV20, RV30, RV40) | LGPL-2.1-or-later |
 | `codec-svq1` | Sorenson Video 1 | LGPL-2.1-or-later |

@@ -90,6 +90,14 @@ run "${V_IN[@]}" "${A_IN[@]}" "${DUR[@]}" -c:v libvpx-vp9 -pix_fmt yuv420p \
 # ---------------- 4. AV1 + Opus in MKV ----------------
 run "${V_IN[@]}" "${A_IN[@]}" "${DUR[@]}" -c:v libsvtav1 -pix_fmt yuv420p \
   -c:a libopus "$CORPUS_DIR/av1_opus.mkv"
+# 2 s IVF for crates/codec-dav1d: film grain synthesis on a noisy picture,
+# and 321x179 (odd sizes: ffmpeg's testsrc2 and crop round 4:2:0 sizes to
+# even, so the crop happens in 4:4:4).
+# A key frame every 10 frames for the seek tests.
+run "${V_IN[@]}" -t 2 -vf noise=alls=24:allf=t -c:v libsvtav1 -pix_fmt yuv420p -g 10 \
+  -svtav1-params film-grain=10 "$CORPUS_DIR/av1_grain.ivf"
+run -f lavfi -i "testsrc2=size=336x192:rate=25" -t 2 -vf format=yuv444p,crop=321:179:3:5,format=yuv420p \
+  -c:v libaom-av1 -cpu-used 8 -g 10 "$CORPUS_DIR/av1_odd.ivf"
 
 # ---------------- 5. MPEG-2 + MP2 in MPEG-PS; MPEG-1 in PS ----------------
 run "${V_IN[@]}" "${A_IN[@]}" "${DUR[@]}" -c:v mpeg2video -pix_fmt yuv420p -q:v 8 \
