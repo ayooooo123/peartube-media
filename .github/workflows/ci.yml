@@ -28,6 +28,9 @@ jobs:
       - name: Run software frame pack kernel tests
         run: |
           cargo test -p player --lib -- pixpack 2>&1 | tee /dev/stderr | grep -E '^test result: ok\. [1-9][0-9]* passed'
+      - name: Run software decoder thread budget tests
+        run: |
+          cargo test -p player --lib -- decoder_threads 2>&1 | tee /dev/stderr | grep -E '^test result: ok\. [1-9][0-9]* passed'
       - name: Check first-byte deadlines and HTTP recovery
         run: cargo test -p player --lib -- source::tests::peer_wait_ source::tests::read_ahead_recovers_across_stalled_http_socket source::tests::http_source_config
       # `cargo test` passes when a filter matches no test. The two steps below

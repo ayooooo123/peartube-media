@@ -16,7 +16,7 @@ This page explains how the engine works. For the API, see [Using the player](usa
 - **Hardware first with software fallback:**
   - **Android (`MediaCodec`):** H.264, HEVC / Dolby Vision, VP8, VP9, AV1, MPEG-4 Part 2, H.263, and MPEG-2, with hardware VSYNC phase-centering and `ANativeWindow` fallback (`P010` / `YV12` / `RGBA_8888`).
   - **Apple (`VideoToolbox`):** H.264, HEVC / Dolby Vision, VP9, and AV1 when hardware decode is supported (`VTIsHardwareDecodeSupported`), presenting IOSurface-backed buffers on `AVSampleBufferDisplayLayer` with 8/10/16-bit 4:2:0, 4:2:2, and 4:4:4 software pools.
-  - Any declined or mid-stream hardware failure falls back to software decoding at the next keyframe. Multithreaded software decoding (`ExecutionContext::auto()`) runs on H.264, HEVC, AV1, VP9, and VC-1.
+  - Any declined or mid-stream hardware failure falls back to software decoding at the next keyframe. Software decoding uses a per-stream thread budget chosen from the coded pixel rate (`decoder_threads`), capped by available cores, on H.264, HEVC, AV1, VP9, and VC-1; wasm32 decodes serially.
 - **HDR and Dolby Vision:** Propagates HDR10 (`mdcv`/`clli`), HLG, HDR10+, and Dolby Vision metadata from MP4/Matroska containers and inline SEI/OBUs. Rewrites Dolby Vision Profile 7 packets to CRC-verified Profile 8.1 RPUs for hardware decoders, or performs safe-Rust 12-bit FEL dual-layer reconstruction when `PlayerOptions::prefer_fel_12bit` is set.
 - **Refresh rate:** `PlayerOptions::frame_rate_mode` (`Seamless`, `Exact`, `Off`) negotiates display refresh-rate matching.
 
