@@ -192,14 +192,15 @@ impl IvfDemuxer {
             }
         let pos = self.input.stream_position()? as i64;
         let mut fh = [0u8; IVF_FRAME_HEADER];
-        match self.input.read(&mut fh) {
-            Ok(0) => return Err(Error::Eof),
-            Ok(n) if n < IVF_FRAME_HEADER => {
-                // header itself truncated: nothing decodable follows
-                return Err(Error::Eof);
+        let mut got_hdr = 0usize;
+        while got_hdr < IVF_FRAME_HEADER {
+            match self.input.read(&mut fh[got_hdr..]) {
+                Ok(0) if got_hdr == 0 => return Err(Error::Eof),
+                Ok(0) => return Err(Error::invalid("ivf: truncated frame header")),
+                Ok(n) => got_hdr += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
             }
-            Ok(_) => {}
-            Err(e) => return Err(e.into()),
         }
         let size = u32::from_le_bytes([fh[0], fh[1], fh[2], fh[3]]) as usize;
         let pts = i64::from_le_bytes([
@@ -316,4 +317,86 @@ pub fn register(reg: &mut ContainerRegistry) {
     reg.register_demuxer("ivf", open_ivf);
     reg.register_probe("ivf", probe_ivf);
     reg.register_extension("ivf", "ivf");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxideav_core::CodecRegistry;
+    use std::io::{Cursor, Read, Seek};
+
+    struct ChunkedReader {
+        inner: Cursor<Vec<u8>>,
+        max_read: usize,
+    }
+
+    impl Read for ChunkedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let cap = buf.len().min(self.max_read);
+            self.inner.read(&mut buf[..cap])
+        }
+    }
+
+    impl Seek for ChunkedReader {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    fn build_valid_ivf(frames: &[(i64, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"DKIF");
+        out.extend_from_slice(&0u16.to_le_bytes()); // version
+        out.extend_from_slice(&(IVF_FILE_HEADER as u16).to_le_bytes());
+        out.extend_from_slice(b"VP80");
+        out.extend_from_slice(&160u16.to_le_bytes());
+        out.extend_from_slice(&120u16.to_le_bytes());
+        out.extend_from_slice(&30u32.to_le_bytes()); // rate
+        out.extend_from_slice(&1u32.to_le_bytes()); // scale
+        out.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for (pts, payload) in frames {
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&pts.to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+        out
+    }
+
+    #[test]
+    fn ivf_reads_valid_frames_across_short_header_reads() {
+        let f0 = [0x10u8, 0x20, 0x30, 0x40];
+        let f1 = [0x50u8, 0x60, 0x70, 0x80, 0x90];
+        let data = build_valid_ivf(&[(0, &f0), (1, &f1)]);
+        let reader = ChunkedReader {
+            inner: Cursor::new(data),
+            max_read: 4,
+        };
+        let codecs = CodecRegistry::new();
+        let mut demux = open_ivf(Box::new(reader), &codecs).expect("open ivf");
+
+        let p0 = demux.next_packet().expect("frame 0 must not hit premature EOF on 4-byte reads");
+        assert_eq!(p0.pts, Some(0));
+        assert_eq!(p0.data, f0);
+
+        let p1 = demux.next_packet().expect("frame 1 must not hit premature EOF on 4-byte reads");
+        assert_eq!(p1.pts, Some(1));
+        assert_eq!(p1.data, f1);
+
+        assert!(matches!(demux.next_packet(), Err(Error::Eof)));
+    }
+
+    #[test]
+    fn ivf_truncated_mid_header_reports_invalid_not_eof() {
+        let mut data = build_valid_ivf(&[(0, &[0x10, 0x20, 0x30, 0x40])]);
+        data.extend_from_slice(&[0x04, 0x00, 0x00, 0x00, 0x01]); // 5 of 12 header bytes
+        let codecs = CodecRegistry::new();
+        let mut demux = open_ivf(Box::new(Cursor::new(data)), &codecs).expect("open ivf");
+        let _ = demux.next_packet().expect("frame 0");
+        let err = demux.next_packet().expect_err("truncated mid-header must fail");
+        assert!(
+            matches!(err, Error::InvalidData(_)),
+            "truncated frame header must return InvalidData, got {err:?}"
+        );
+    }
 }

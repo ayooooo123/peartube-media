@@ -14,6 +14,8 @@
 //! boundary worth comparing with a reference decode. `--audio-only` skips the
 //! picture gate so surround/high-resolution fixtures with no video can run.
 
+#[cfg(target_os = "macos")]
+mod macos_example {
 use std::sync::Arc;
 use parking_lot::Mutex;
 use std::time::{Duration, Instant};
@@ -448,7 +450,7 @@ fn check_surface(phase: &'static str) {
     require_surface(dispatch2::run_on_main(move |mtm| observe_surface(mtm, phase, false).1));
 }
 
-fn main() {
+pub(super) fn main() {
     use objc2::{MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSPanel, NSWindowStyleMask};
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -1076,3 +1078,12 @@ mod surface_tests {
         assert!(guard.observe(snapshot(2, false, 8194)).is_ok());
     }
 }
+}
+
+#[cfg(target_os = "macos")]
+fn main() {
+    macos_example::main();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {}

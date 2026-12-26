@@ -223,7 +223,7 @@ impl<'a> Bits<'a> {
     }
 
     fn byte_alignment(&mut self) -> R<()> {
-        while self.pos % 8 != 0 {
+        while !self.pos.is_multiple_of(8) {
             self.fc(1, 0, 0)?;
         }
         Ok(())
@@ -975,8 +975,7 @@ impl Av1Parser {
             }
         }
         let mut earliest = -1i32;
-        for i in 0..NUM_REF_FRAMES {
-            let hint = shifted_order_hints[i];
+        for (i, &hint) in shifted_order_hints.iter().enumerate().take(NUM_REF_FRAMES) {
             if earliest < 0 || hint < earliest_order_hint {
                 earliest = i as i32;
                 earliest_order_hint = hint;

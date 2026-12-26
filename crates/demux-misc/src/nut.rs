@@ -730,7 +730,7 @@ fn decode_index(data: &[u8], streams: usize, mut entry: impl FnMut(usize, i64, i
             if run {
                 let flag = x & 1 != 0;
                 x >>= 1;
-                if x.checked_add(n as u64).is_none_or(|end| end >= count as u64 + 1) {
+                if x.checked_add(n as u64).is_none_or(|end| end > count as u64) {
                     return Err(Error::invalid("nut: index overflow"));
                 }
                 for _ in 0..x {
@@ -744,7 +744,7 @@ fn decode_index(data: &[u8], streams: usize, mut entry: impl FnMut(usize, i64, i
                     return Err(Error::invalid("nut: index keyframe bits"));
                 }
                 while x != 1 {
-                    if n >= count + 1 {
+                    if n > count {
                         return Err(Error::invalid("nut: index overflow"));
                     }
                     has_keyframe[n] = x & 1 != 0;
