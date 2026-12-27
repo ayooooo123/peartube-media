@@ -7,6 +7,8 @@
 //! One thread, the video owner, opens, draws and drops this. The codec must be gone before the drop,
 //! and the window must outlive it.
 
+use super::audio::system_property;
+use crate::android_video::switches::gl_pq_shown_right;
 use crate::headers::dovi_p5::P5Params;
 use ndk::hardware_buffer::HardwareBufferUsage;
 use ndk::media::image_reader::{AcquireResult, Image, ImageFormat, ImageReader};
@@ -140,6 +142,10 @@ pub struct P5Gpu {
 impl P5Gpu {
     /// The error names what this device lacks.
     pub fn open(window: &NativeWindow, width: u32, height: u32) -> Result<Self, String> {
+        let sdk = system_property(c"ro.build.version.sdk");
+        if !gl_pq_shown_right(&sdk) {
+            return Err(format!("no right PQ output on API {:?}", String::from_utf8_lossy(&sdk)));
+        }
         let size = (width as i32, height as i32);
         if size.0 <= 0 || size.1 <= 0 {
             return Err("no picture size".into());
