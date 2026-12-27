@@ -6,7 +6,10 @@
 //! and clamps follow `pl_shader_dovi_reshape` and `pl_shader_decode_color` of libplacebo v7.349, which made the
 //! test's reference colours. Later libplacebo versions changed them.
 
+use super::codec::{Framing, extract_nals};
 use super::dovi_rpu::{self, MappingCurvePiece, ParsedRpu, RpuHeader, RpuMapping};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// FFmpeg's `DOVI_MAX_DM_ID`: mapping ids run 0..=15.
 const MAX_VDR_ID: usize = 15;
@@ -46,7 +49,10 @@ pub enum P5Piece {
     /// `c0 + c1 * s + c2 * s^2`.
     Polynomial([f32; 3]),
     /// A constant and, for each order, factors of the three components and of their four products.
-    Mmr { constant: f32, orders: Vec<[f32; 7]> },
+    Mmr {
+        constant: f32,
+        orders: Vec<[f32; 7]>,
+    },
 }
 
 /// `pivots` has one entry more than `pieces`.
@@ -67,6 +73,48 @@ pub struct P5Params {
     pub lms_to_rgb: [f32; 9],
 }
 
+/// One frame's reshaping curves, laid out as the vec4 arrays of `dovi_p5.frag`.
+pub struct P5Uniforms {
+    pub inner: [f32; 24],
+    pub piece: [f32; 96],
+    pub mmr: [f32; 576],
+    pub range: [f32; 12],
+    pub scale: f32,
+}
+
+/// The parameters of the pictures inside a decoder, by the time each was queued with. Pictures go in
+/// in decode order and come out in display order.
+#[derive(Default)]
+pub struct P5Frames {
+    tracker: P5Tracker,
+    last: Option<Arc<P5Params>>,
+    queued: BTreeMap<u64, Arc<P5Params>>,
+}
+
+impl P5Frames {
+    /// Takes the packet queued at `stamp`. A picture without a usable RPU gets the one before it.
+    pub(crate) fn queue(&mut self, packet: &[u8], framing: Framing, stamp: u64) {
+        let params = extract_nals(packet, framing)
+            .into_iter()
+            .find(|nal| nal.first().is_some_and(|b| (b >> 1) & 0x3F == 62))
+            .and_then(|nal| self.tracker.frame_params(nal));
+        if let Some(params) = params {
+            self.last = Some(Arc::new(params));
+        }
+        if let Some(params) = &self.last {
+            self.queued.insert(stamp, params.clone());
+        }
+    }
+
+    /// The parameters of the picture that came out with `stamp`. Earlier ones are gone: the decoder
+    /// gives pictures in display order.
+    pub fn take(&mut self, stamp: u64) -> Option<Arc<P5Params>> {
+        let later = self.queued.split_off(&(stamp + 1));
+        let mut done = std::mem::replace(&mut self.queued, later);
+        done.remove(&stamp)
+    }
+}
+
 /// Decoder state across frames, as in FFmpeg's `ff_dovi_rpu_parse`: an RPU may reuse a stored mapping by id, or
 /// send a compressed payload that keeps the matrices last sent. A seek starts with a new tracker.
 #[derive(Default)]
@@ -82,7 +130,9 @@ impl P5Tracker {
         if nal.len() < 3 || ((nal[0] >> 1) & 0x3F) != 62 {
             return None;
         }
-        self.apply(dovi_rpu::parse_rpu_rbsp(&dovi_rpu::unescape_rbsp(&nal[2..]))?)
+        self.apply(dovi_rpu::parse_rpu_rbsp(&dovi_rpu::unescape_rbsp(
+            &nal[2..],
+        ))?)
     }
 
     fn apply(&mut self, parsed: ParsedRpu) -> Option<P5Params> {
@@ -92,7 +142,11 @@ impl P5Tracker {
             self.mappings[self.current] = Some((parsed.header, mapping));
         } else {
             let prev = id(parsed.header.prev_vdr_rpu_id)?;
-            self.current = if self.mappings[prev].is_some() { prev } else { 0 };
+            self.current = if self.mappings[prev].is_some() {
+                prev
+            } else {
+                0
+            };
         }
         let colour = match parsed.dm_data {
             // For this frame only: a later compressed payload still refers to the values last sent.
@@ -138,14 +192,26 @@ impl P5Params {
                 .pieces
                 .iter()
                 .map(|piece| match piece {
-                    MappingCurvePiece::Polynomial { coefs_int, coefs_frac, .. } => {
+                    MappingCurvePiece::Polynomial {
+                        coefs_int,
+                        coefs_frac,
+                        ..
+                    } => {
                         let mut out = [0.0; 3];
-                        for (o, (&int, &frac)) in out.iter_mut().zip(coefs_int.iter().zip(coefs_frac)) {
+                        for (o, (&int, &frac)) in
+                            out.iter_mut().zip(coefs_int.iter().zip(coefs_frac))
+                        {
                             *o = coef(int, frac);
                         }
                         P5Piece::Polynomial(out)
                     }
-                    MappingCurvePiece::Mmr { const_int, const_frac, coefs_int, coefs_frac, .. } => P5Piece::Mmr {
+                    MappingCurvePiece::Mmr {
+                        const_int,
+                        const_frac,
+                        coefs_int,
+                        coefs_frac,
+                        ..
+                    } => P5Piece::Mmr {
                         constant: coef(*const_int, *const_frac),
                         orders: coefs_int
                             .iter()
@@ -157,16 +223,57 @@ impl P5Params {
                 .collect();
             Some(P5Curve { pivots, pieces })
         };
-        let rgb_to_lms: [f32; 9] = std::array::from_fn(|i| f32::from(colour.rgb_to_lms_coef[i]) / 16384.0);
+        let rgb_to_lms: [f32; 9] =
+            std::array::from_fn(|i| f32::from(colour.rgb_to_lms_coef[i]) / 16384.0);
         Some(Self {
             code_range,
             curves: [curve(0)?, curve(1)?, curve(2)?],
-            offset: colour.ycc_to_rgb_offset.map(|o| (f64::from(o) / f64::from(1u32 << 28)) as f32),
+            offset: colour
+                .ycc_to_rgb_offset
+                .map(|o| (f64::from(o) / f64::from(1u32 << 28)) as f32),
             ipt_to_lms: colour.ycc_to_rgb_coef.map(|c| f32::from(c) / 8192.0),
             lms_to_rgb: std::array::from_fn(|i| {
-                (0..3).map(|k| LMS_TO_RGB[i / 3 * 3 + k] * rgb_to_lms[k * 3 + i % 3]).sum()
+                (0..3)
+                    .map(|k| LMS_TO_RGB[i / 3 * 3 + k] * rgb_to_lms[k * 3 + i % 3])
+                    .sum()
             }),
         })
+    }
+
+    /// The arrays of `dovi_p5.frag`. Pieces and orders beyond the format's 8 and 3 cannot occur.
+    pub fn uniforms(&self) -> P5Uniforms {
+        let mut u = P5Uniforms {
+            inner: [1e9; 24],
+            piece: [0.0; 96],
+            mmr: [0.0; 576],
+            range: [0.0; 12],
+            // A texture gives code / (2^depth - 1).
+            scale: (self.code_range - 1.0) / self.code_range,
+        };
+        for (c, curve) in self.curves.iter().enumerate() {
+            let last = curve.pivots.len() - 1;
+            u.range[c * 4] = curve.pivots[0];
+            u.range[c * 4 + 1] = curve.pivots[last];
+            for (k, &pivot) in curve.pivots[1..last].iter().take(7).enumerate() {
+                u.inner[c * 8 + k] = pivot;
+            }
+            for (k, piece) in curve.pieces.iter().take(8).enumerate() {
+                let index = c * 8 + k;
+                let slot = &mut u.piece[index * 4..index * 4 + 4];
+                match piece {
+                    P5Piece::Polynomial(coefs) => slot[..3].copy_from_slice(coefs),
+                    P5Piece::Mmr { constant, orders } => {
+                        slot[0] = *constant;
+                        slot[3] = orders.len().min(3) as f32;
+                        for (o, factors) in orders.iter().take(3).enumerate() {
+                            let at = index * 24 + o * 8;
+                            u.mmr[at..at + 7].copy_from_slice(factors);
+                        }
+                    }
+                }
+            }
+        }
+        u
     }
 
     /// One pixel's decoder codes (full range, no matrix applied) to non-linear BT.2020 PQ, each 0..1.
@@ -187,9 +294,16 @@ impl P5Curve {
             P5Piece::Mmr { constant, orders } => {
                 let [a, b, c] = sig;
                 let terms = [a, b, c, a * b, a * c, b * c, a * b * c];
-                orders.iter().enumerate().fold(*constant, |sum, (o, factors)| {
-                    sum + terms.iter().zip(factors).map(|(t, f)| t.powi(o as i32 + 1) * f).sum::<f32>()
-                })
+                orders
+                    .iter()
+                    .enumerate()
+                    .fold(*constant, |sum, (o, factors)| {
+                        sum + terms
+                            .iter()
+                            .zip(factors)
+                            .map(|(t, f)| t.powi(o as i32 + 1) * f)
+                            .sum::<f32>()
+                    })
             }
         };
         v.clamp(self.pivots[0], self.pivots[self.pivots.len() - 1])
@@ -223,17 +337,28 @@ mod tests {
 
     /// The RPU of an early keyframe of a Profile 5 sample. Its luma curve has eight pieces.
     fn fixture_nal() -> Vec<u8> {
-        let hex: String = include_str!("../../tests/fixtures/dovi-p5-rpu.hex").split_whitespace().collect();
-        (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
+        let hex: String = include_str!("../../tests/fixtures/dovi-p5-rpu.hex")
+            .split_whitespace()
+            .collect();
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
     }
 
     fn fixture() -> P5Params {
-        P5Tracker::default().frame_params(&fixture_nal()).expect("fixture parses")
+        P5Tracker::default()
+            .frame_params(&fixture_nal())
+            .expect("fixture parses")
     }
 
     fn limited_ycbcr([r, g, b]: [f32; 3]) -> [f32; 3] {
         let y = 0.2627 * r + 0.6780 * g + 0.0593 * b;
-        [y * 876.0 + 64.0, (b - y) / 1.8814 * 896.0 + 512.0, (r - y) / 1.4746 * 896.0 + 512.0]
+        [
+            y * 876.0 + 64.0,
+            (b - y) / 1.8814 * 896.0 + 512.0,
+            (r - y) / 1.4746 * 896.0 + 512.0,
+        ]
     }
 
     /// Flat pixels of frame 0 of "Test Jellyfin 1080p DV P5" (Gnattu / Jellyfin, CC BY-SA 4.0): the decoder's
@@ -241,9 +366,14 @@ mod tests {
     /// clip's matrices equal the fixture's; its curves are the identity.
     #[test]
     fn colours_match_libplacebo_and_not_the_plain_hevc_picture() {
-        let identity =
-            P5Curve { pivots: vec![0.0, 1023.0 / 1024.0], pieces: vec![P5Piece::Polynomial([0.0, 1.0, 0.0])] };
-        let params = P5Params { curves: [identity.clone(), identity.clone(), identity], ..fixture() };
+        let identity = P5Curve {
+            pivots: vec![0.0, 1023.0 / 1024.0],
+            pieces: vec![P5Piece::Polynomial([0.0, 1.0, 0.0])],
+        };
+        let params = P5Params {
+            curves: [identity.clone(), identity.clone(), identity],
+            ..fixture()
+        };
         for (codes, right, wrong) in [
             ([503, 456, 352], [461, 582, 488], [430, 490, 483]),
             ([0, 518, 519], [65, 511, 514], [69, 515, 515]),
@@ -253,9 +383,16 @@ mod tests {
             ([497, 471, 358], [456, 580, 495], [427, 495, 482]),
         ] {
             let got = limited_ycbcr(params.to_bt2020_pq(codes));
-            let far = |want: [i32; 3]| (0..3).map(|i| (got[i] - want[i] as f32).abs()).fold(0.0, f32::max);
+            let far = |want: [i32; 3]| {
+                (0..3)
+                    .map(|i| (got[i] - want[i] as f32).abs())
+                    .fold(0.0, f32::max)
+            };
             assert!(far(right) <= 2.5, "{codes:?}: got {got:?}, want {right:?}");
-            assert!(far(wrong) > far(right) + 1.0, "{codes:?}: got {got:?}, too close to {wrong:?}");
+            assert!(
+                far(wrong) > far(right) + 1.0,
+                "{codes:?}: got {got:?}, too close to {wrong:?}"
+            );
         }
     }
 
@@ -269,11 +406,15 @@ mod tests {
         let below = 23.0 / 1024.0;
         assert!((f64::from(luma(23)) - first(below)).abs() < 1e-6);
         // Code 24 is the second pivot, so it belongs to the next piece.
-        let P5Piece::Polynomial([c0, c1, c2]) = params.curves[0].pieces[1] else { panic!("polynomial piece") };
+        let P5Piece::Polynomial([c0, c1, c2]) = params.curves[0].pieces[1] else {
+            panic!("polynomial piece")
+        };
         assert!((f64::from(c1) - 7_635_237.0 / denom).abs() < 1e-6);
         let s = 24.0 / 1024.0;
         assert!((luma(24) - (c0 + c1 * s + c2 * s * s)).abs() < 1e-6);
-        assert!((f64::from(luma(1023)) - 1021.0 / 1024.0).abs() < 0.02 && luma(1023) <= 1021.0 / 1024.0);
+        assert!(
+            (f64::from(luma(1023)) - 1021.0 / 1024.0).abs() < 0.02 && luma(1023) <= 1021.0 / 1024.0
+        );
     }
 
     #[test]
@@ -283,7 +424,10 @@ mod tests {
         second[6] = 64.0;
         let curve = P5Curve {
             pivots: vec![0.0, 1.0],
-            pieces: vec![P5Piece::Mmr { constant: 0.125, orders: vec![[0.1, 0.0, 0.0, 0.2, 0.3, 0.0, 0.0], second] }],
+            pieces: vec![P5Piece::Mmr {
+                constant: 0.125,
+                orders: vec![[0.1, 0.0, 0.0, 0.2, 0.3, 0.0, 0.0], second],
+            }],
         };
         // 0.125 + 0.1a + 0.2ab + 0.3ac + 2b^2 + 64(abc)^2 at a = 0.5, b = 0.25, c = 0.5.
         let want = 0.125 + 0.05 + 0.025 + 0.075 + 0.125 + 64.0 * 0.0625 * 0.0625;
@@ -294,12 +438,22 @@ mod tests {
     /// compressed payload means the values last sent, also after such a frame.
     #[test]
     fn a_frame_without_colour_metadata_uses_the_default_and_not_the_last_frame() {
-        let sent = dovi_rpu::parse_rpu_rbsp(&dovi_rpu::unescape_rbsp(&fixture_nal()[2..])).expect("fixture parses");
-        let absent = ParsedRpu { dm_data: None, ..sent.clone() };
+        let sent = dovi_rpu::parse_rpu_rbsp(&dovi_rpu::unescape_rbsp(&fixture_nal()[2..]))
+            .expect("fixture parses");
+        let absent = ParsedRpu {
+            dm_data: None,
+            ..sent.clone()
+        };
         let mut compressed = sent.clone();
-        compressed.dm_data.as_mut().expect("fixture has colour metadata").compressed = true;
+        compressed
+            .dm_data
+            .as_mut()
+            .expect("fixture has colour metadata")
+            .compressed = true;
 
-        let default = P5Tracker::default().apply(absent.clone()).expect("a first frame without metadata plays");
+        let default = P5Tracker::default()
+            .apply(absent.clone())
+            .expect("a first frame without metadata plays");
         assert_eq!(default.offset, [0.25, 2.0, 2.0]);
         assert_eq!(default.ipt_to_lms[7], 17372.0 / 8192.0);
 
@@ -311,9 +465,58 @@ mod tests {
         assert_eq!(P5Tracker::default().apply(compressed), None);
     }
 
+    /// The shader reads vec4 arrays by component, piece and order: a wrong index gives a wrong colour.
+    #[test]
+    fn uniforms_put_each_piece_where_the_shader_reads_it() {
+        let mut params = fixture();
+        params.curves[2] = P5Curve {
+            pivots: vec![0.1, 0.4, 0.9],
+            pieces: vec![
+                P5Piece::Polynomial([1.0, 2.0, 3.0]),
+                P5Piece::Mmr {
+                    constant: 0.5,
+                    orders: vec![[1.0; 7], [4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]],
+                },
+            ],
+        };
+        let u = params.uniforms();
+        assert_eq!(u.inner[16..18], [0.4, 1e9]);
+        assert_eq!(u.range[8..10], [0.1, 0.9]);
+        assert_eq!(u.piece[64..72], [1.0, 2.0, 3.0, 0.0, 0.5, 0.0, 0.0, 2.0]);
+        // Piece 17, order 1: vec4s 17 * 6 + 2 and the next.
+        assert_eq!(
+            u.mmr[416..424],
+            [4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 0.0]
+        );
+        assert_eq!(u.scale, 1023.0 / 1024.0);
+    }
+
+    #[test]
+    fn each_picture_gets_its_own_parameters_in_display_order() {
+        let mut rpu = vec![0, 0, 0, 1];
+        rpu.extend(fixture_nal());
+        let plain = [0, 0, 0, 1, 1 << 1, 1, 0x80];
+        let mut frames = P5Frames::default();
+        frames.queue(&plain, Framing::AnnexB, 0);
+        assert!(frames.take(0).is_none(), "no RPU has come yet");
+        // Decode order: 10, 40, 20 (without an RPU), 30.
+        frames.queue(&rpu, Framing::AnnexB, 10);
+        frames.queue(&rpu, Framing::AnnexB, 40);
+        frames.queue(&plain, Framing::AnnexB, 20);
+        frames.queue(&rpu, Framing::AnnexB, 30);
+        assert_eq!(*frames.take(10).unwrap(), fixture());
+        // 20 was dropped late: it must not stay queued.
+        assert!(frames.take(30).is_some());
+        assert_eq!(frames.queued.keys().copied().collect::<Vec<_>>(), [40]);
+        assert!(frames.take(40).is_some() && frames.queued.is_empty());
+    }
+
     #[test]
     fn a_frame_without_known_colour_gives_none() {
         assert_eq!(P5Tracker::default().frame_params(&[62 << 1, 1, 0x19]), None);
-        assert_eq!(P5Tracker::default().frame_params(&[32 << 1, 1, 0x19, 0x08]), None);
+        assert_eq!(
+            P5Tracker::default().frame_params(&[32 << 1, 1, 0x19, 0x08]),
+            None
+        );
     }
 }
