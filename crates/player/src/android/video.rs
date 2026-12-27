@@ -923,6 +923,10 @@ impl VideoSink for AndroidVideoSink {
         true
     }
 
+    fn needs_dovi_profile(&self) -> bool {
+        true
+    }
+
     fn poll_transition(
         &mut self,
         request: &VideoRequest,
@@ -3066,6 +3070,12 @@ fn configure_and_start_codec(
                 }
             }
         }
+    }
+
+    // Profile 5 has no HDR10 base picture: a plain HEVC decoder shows its codes as wrong colours.
+    if crate::headers::codec::is_dovi_profile5(params) {
+        video_log("dv profile=5: no Dolby Vision decoder opened; video/hevc refused");
+        return Err(VideoError::Unsupported);
     }
 
     let (codec, has_hdr_static_info) = open_with_rate(|rate| {
