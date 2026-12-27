@@ -361,26 +361,20 @@ mod tests {
         ]
     }
 
-    /// Flat pixels of frame 0 of "Test Jellyfin 1080p DV P5" (Gnattu / Jellyfin, CC BY-SA 4.0): the decoder's
-    /// codes, libplacebo 7.349's BT.2020 PQ result with the metadata, and its wrong result without. That
-    /// clip's matrices equal the fixture's; its curves are the identity.
+    /// Flat patches of a synthetic lossless HEVC chart that carries the fixture's RPU: the decoder's codes,
+    /// the BT.2020 PQ result of FFmpeg 7.1.6 and libplacebo 7.349 with the metadata, and their wrong result
+    /// without. One patch for each luma piece but the first, which only gives colours outside BT.2020 here.
     #[test]
     fn colours_match_libplacebo_and_not_the_plain_hevc_picture() {
-        let identity = P5Curve {
-            pivots: vec![0.0, 1023.0 / 1024.0],
-            pieces: vec![P5Piece::Polynomial([0.0, 1.0, 0.0])],
-        };
-        let params = P5Params {
-            curves: [identity.clone(), identity.clone(), identity],
-            ..fixture()
-        };
+        let params = fixture();
         for (codes, right, wrong) in [
-            ([503, 456, 352], [461, 582, 488], [430, 490, 483]),
-            ([0, 518, 519], [65, 511, 514], [69, 515, 515]),
-            ([489, 606, 386], [445, 575, 548], [422, 541, 488]),
-            ([488, 569, 373], [446, 578, 536], [423, 530, 485]),
-            ([493, 512, 368], [455, 576, 512], [425, 511, 484]),
-            ([497, 471, 358], [456, 580, 495], [427, 495, 482]),
+            ([74, 452, 433], [109, 539, 504], [166, 481, 496]),
+            ([294, 672, 631], [189, 480, 611], [303, 591, 566]),
+            ([502, 668, 666], [307, 452, 602], [412, 569, 558]),
+            ([611, 355, 352], [321, 588, 414], [496, 452, 483]),
+            ([955, 656, 672], [503, 446, 595], [565, 544, 538]),
+            ([986, 363, 393], [495, 560, 442], [594, 475, 495]),
+            ([1019, 648, 365], [466, 600, 593], [596, 534, 495]),
         ] {
             let got = limited_ycbcr(params.to_bt2020_pq(codes));
             let far = |want: [i32; 3]| {
