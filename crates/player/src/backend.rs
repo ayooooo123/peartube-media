@@ -439,6 +439,11 @@ pub trait VideoSink: Send {
     fn prefer_software_decoder(&mut self, _prefer: bool) -> bool {
         false
     }
+    /// Whether this sink picks its decoder from the Dolby Vision profile before it sees a
+    /// packet. The engine then settles a doubtful profile from the first keyframe.
+    fn needs_dovi_profile(&self) -> bool {
+        false
+    }
     /// Continues to expose producer-tagged failures after configuration, even
     /// after the last input. Pending is not unsupported or a fallback request.
     /// A retired result requires cleanup and owner exit/reaping, not a stop flag.

@@ -454,6 +454,10 @@ impl VideoSink for VideoSinkWrapper {
         true
     }
 
+    fn needs_dovi_profile(&self) -> bool {
+        self.inner.lock().needs_dovi_profile()
+    }
+
     fn poll_transition(
         &mut self,
         request: &VideoRequest,
