@@ -1,0 +1,275 @@
+//! Dolby Vision Profile 5 colour: from the decoder's own codes to BT.2020 PQ.
+//!
+//! A Profile 5 picture has no HDR10 base layer. It holds reshaped IPT-PQ-c2 codes, and each frame's RPU says
+//! how to undo that. [`P5Tracker`] turns the RPUs into [`P5Params`], which a GPU pass takes as uniforms.
+//! [`P5Params::to_bt2020_pq`] is the same maths on the CPU, and the measure for that pass. The steps follow
+//! libplacebo's `pl_shader_dovi_reshape` and `pl_shader_decode_color`.
+
+use super::dovi_rpu::{self, MappingCurvePiece, RpuHeader, RpuMapping, VdrDmPayload};
+
+/// FFmpeg's `DOVI_MAX_DM_ID`: mapping ids run 0..=15.
+const MAX_VDR_ID: usize = 15;
+
+/// libplacebo's `dovi_lms2rgb`: Dolby's LMS to linear BT.2020.
+const LMS_TO_RGB: [f32; 9] = [
+    3.064_418_8,
+    -2.165_976_8,
+    0.101_558_18,
+    -0.656_121_1,
+    1.785_541_2,
+    -0.129_437_49,
+    0.017_363_21,
+    -0.047_251_54,
+    1.030_042_5,
+];
+
+/// One piece of a component's reshaping curve, on codes normalized to 0..1.
+#[derive(Clone, Debug, PartialEq)]
+pub enum P5Piece {
+    /// `c0 + c1 * s + c2 * s^2`.
+    Polynomial([f32; 3]),
+    /// A constant and, for each order, factors of the three components and of their four products.
+    Mmr { constant: f32, orders: Vec<[f32; 7]> },
+}
+
+/// `pivots` has one entry more than `pieces`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct P5Curve {
+    pub pivots: Vec<f32>,
+    pub pieces: Vec<P5Piece>,
+}
+
+/// All that one frame's colour conversion needs. Matrices are row-major.
+#[derive(Clone, Debug, PartialEq)]
+pub struct P5Params {
+    /// Codes are divided by this: 2^depth, as Dolby normalizes codes and pivots.
+    pub code_range: f32,
+    pub curves: [P5Curve; 3],
+    pub offset: [f32; 3],
+    pub ipt_to_lms: [f32; 9],
+    pub lms_to_rgb: [f32; 9],
+}
+
+/// Decoder state across frames, as in FFmpeg's `ff_dovi_rpu_parse`: an RPU may reuse a stored mapping by id, or
+/// send a compressed colour payload that keeps the previous matrices. A seek starts with a new tracker.
+#[derive(Default)]
+pub struct P5Tracker {
+    mappings: [Option<(RpuHeader, RpuMapping)>; MAX_VDR_ID + 1],
+    current: usize,
+    dm: Option<VdrDmPayload>,
+}
+
+impl P5Tracker {
+    /// Takes the frame's HEVC `NAL_UNSPEC62` in decode order. None when the frame's colour is not known.
+    pub fn frame_params(&mut self, nal: &[u8]) -> Option<P5Params> {
+        if nal.len() < 3 || ((nal[0] >> 1) & 0x3F) != 62 {
+            return None;
+        }
+        let parsed = dovi_rpu::parse_rpu_rbsp(&dovi_rpu::unescape_rbsp(&nal[2..]))?;
+        let id = |id: u64| usize::try_from(id).ok().filter(|&id| id <= MAX_VDR_ID);
+        if let Some(mapping) = parsed.mapping {
+            self.current = id(mapping.vdr_rpu_id)?;
+            self.mappings[self.current] = Some((parsed.header, mapping));
+        } else {
+            let prev = id(parsed.header.prev_vdr_rpu_id)?;
+            self.current = if self.mappings[prev].is_some() { prev } else { 0 };
+        }
+        if let Some(mut dm) = parsed.dm_data {
+            if dm.compressed {
+                let prev = self.dm.as_ref()?;
+                dm.ycc_to_rgb_coef = prev.ycc_to_rgb_coef;
+                dm.ycc_to_rgb_offset = prev.ycc_to_rgb_offset;
+                dm.rgb_to_lms_coef = prev.rgb_to_lms_coef;
+            }
+            self.dm = Some(dm);
+        }
+        let (header, mapping) = self.mappings[self.current].as_ref()?;
+        P5Params::new(header, mapping, self.dm.as_ref()?)
+    }
+}
+
+impl P5Params {
+    fn new(header: &RpuHeader, mapping: &RpuMapping, dm: &VdrDmPayload) -> Option<Self> {
+        let code_range = (1u32 << (header.bl_bit_depth_minus8 + 8).min(16)) as f32;
+        let coef = |int: i64, frac: u64| {
+            if header.coefficient_data_type == 1 {
+                f32::from_bits(frac as u32)
+            } else {
+                (int as f64 + frac as f64 / (1u64 << header.coefficient_log2_denom) as f64) as f32
+            }
+        };
+        let curve = |c: usize| {
+            let curve = &mapping.curves[c];
+            if curve.pieces.is_empty() || curve.pivots.len() != curve.pieces.len() + 1 {
+                return None;
+            }
+            // The bitstream codes pivots as deltas.
+            let mut pivot = 0u32;
+            let pivots = curve
+                .pivots
+                .iter()
+                .map(|&delta| {
+                    pivot += u32::from(delta);
+                    pivot as f32 / code_range
+                })
+                .collect();
+            let pieces = curve
+                .pieces
+                .iter()
+                .map(|piece| match piece {
+                    MappingCurvePiece::Polynomial { coefs_int, coefs_frac, .. } => {
+                        let mut out = [0.0; 3];
+                        for (o, (&int, &frac)) in out.iter_mut().zip(coefs_int.iter().zip(coefs_frac)) {
+                            *o = coef(int, frac);
+                        }
+                        P5Piece::Polynomial(out)
+                    }
+                    MappingCurvePiece::Mmr { const_int, const_frac, coefs_int, coefs_frac, .. } => P5Piece::Mmr {
+                        constant: coef(*const_int, *const_frac),
+                        orders: coefs_int
+                            .iter()
+                            .zip(coefs_frac)
+                            .map(|(int, frac)| std::array::from_fn(|k| coef(int[k], frac[k])))
+                            .collect(),
+                    },
+                })
+                .collect();
+            Some(P5Curve { pivots, pieces })
+        };
+        let rgb_to_lms: [f32; 9] = std::array::from_fn(|i| f32::from(dm.rgb_to_lms_coef[i]) / 16384.0);
+        Some(Self {
+            code_range,
+            curves: [curve(0)?, curve(1)?, curve(2)?],
+            offset: std::array::from_fn(|i| (f64::from(dm.ycc_to_rgb_offset[i]) / f64::from(1u32 << 28)) as f32),
+            ipt_to_lms: std::array::from_fn(|i| f32::from(dm.ycc_to_rgb_coef[i]) / 8192.0),
+            lms_to_rgb: std::array::from_fn(|i| {
+                (0..3).map(|k| LMS_TO_RGB[i / 3 * 3 + k] * rgb_to_lms[k * 3 + i % 3]).sum()
+            }),
+        })
+    }
+
+    /// One pixel's decoder codes (full range, no matrix applied) to non-linear BT.2020 PQ, each 0..1.
+    pub fn to_bt2020_pq(&self, codes: [u16; 3]) -> [f32; 3] {
+        let sig = codes.map(|c| f32::from(c) / self.code_range);
+        let ipt = std::array::from_fn(|c| self.curves[c].reshape(c, sig) - self.offset[c]);
+        let lms = mul(&self.ipt_to_lms, ipt).map(pq_to_linear);
+        mul(&self.lms_to_rgb, lms).map(|v| linear_to_pq(v.clamp(0.0, 1.0)))
+    }
+}
+
+impl P5Curve {
+    fn reshape(&self, component: usize, sig: [f32; 3]) -> f32 {
+        let s = sig[component];
+        let inner = &self.pivots[1..self.pivots.len() - 1];
+        let v = match &self.pieces[inner.iter().filter(|&&p| s >= p).count()] {
+            P5Piece::Polynomial([c0, c1, c2]) => (c2 * s + c1) * s + c0,
+            P5Piece::Mmr { constant, orders } => {
+                let [a, b, c] = sig;
+                let terms = [a, b, c, a * b, a * c, b * c, a * b * c];
+                orders.iter().enumerate().fold(*constant, |sum, (o, factors)| {
+                    sum + terms.iter().zip(factors).map(|(t, f)| t.powi(o as i32 + 1) * f).sum::<f32>()
+                })
+            }
+        };
+        v.clamp(self.pivots[0], self.pivots[self.pivots.len() - 1])
+    }
+}
+
+fn mul(m: &[f32; 9], v: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|r| m[r * 3] * v[0] + m[r * 3 + 1] * v[1] + m[r * 3 + 2] * v[2])
+}
+
+const PQ_M1: f32 = 2610.0 / 16384.0;
+const PQ_M2: f32 = 2523.0 / 32.0;
+const PQ_C1: f32 = 3424.0 / 4096.0;
+const PQ_C2: f32 = 2413.0 / 128.0;
+const PQ_C3: f32 = 2392.0 / 128.0;
+
+/// SMPTE ST 2084, with 1.0 for 10 000 nits.
+fn pq_to_linear(x: f32) -> f32 {
+    let p = x.max(0.0).powf(1.0 / PQ_M2);
+    ((p - PQ_C1).max(0.0) / (PQ_C2 - PQ_C3 * p)).powf(1.0 / PQ_M1)
+}
+
+fn linear_to_pq(y: f32) -> f32 {
+    let p = y.powf(PQ_M1);
+    ((PQ_C1 + PQ_C2 * p) / (1.0 + PQ_C3 * p)).powf(PQ_M2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The RPU of an early keyframe of a Profile 5 sample. Its luma curve has eight pieces.
+    fn fixture() -> P5Params {
+        let hex: String = include_str!("../../tests/fixtures/dovi-p5-rpu.hex").split_whitespace().collect();
+        let nal: Vec<u8> =
+            (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        P5Tracker::default().frame_params(&nal).expect("fixture parses")
+    }
+
+    fn limited_ycbcr([r, g, b]: [f32; 3]) -> [f32; 3] {
+        let y = 0.2627 * r + 0.6780 * g + 0.0593 * b;
+        [y * 876.0 + 64.0, (b - y) / 1.8814 * 896.0 + 512.0, (r - y) / 1.4746 * 896.0 + 512.0]
+    }
+
+    /// Flat pixels of frame 0 of "Test Jellyfin 1080p DV P5" (Gnattu / Jellyfin, CC BY-SA 4.0): the decoder's
+    /// codes, libplacebo 7.349's BT.2020 PQ result with the metadata, and its wrong result without. That
+    /// clip's matrices equal the fixture's; its curves are the identity.
+    #[test]
+    fn colours_match_libplacebo_and_not_the_plain_hevc_picture() {
+        let identity =
+            P5Curve { pivots: vec![0.0, 1023.0 / 1024.0], pieces: vec![P5Piece::Polynomial([0.0, 1.0, 0.0])] };
+        let params = P5Params { curves: [identity.clone(), identity.clone(), identity], ..fixture() };
+        for (codes, right, wrong) in [
+            ([503, 456, 352], [461, 582, 488], [430, 490, 483]),
+            ([0, 518, 519], [65, 511, 514], [69, 515, 515]),
+            ([489, 606, 386], [445, 575, 548], [422, 541, 488]),
+            ([488, 569, 373], [446, 578, 536], [423, 530, 485]),
+            ([493, 512, 368], [455, 576, 512], [425, 511, 484]),
+            ([497, 471, 358], [456, 580, 495], [427, 495, 482]),
+        ] {
+            let got = limited_ycbcr(params.to_bt2020_pq(codes));
+            let far = |want: [i32; 3]| (0..3).map(|i| (got[i] - want[i] as f32).abs()).fold(0.0, f32::max);
+            assert!(far(right) <= 2.5, "{codes:?}: got {got:?}, want {right:?}");
+            assert!(far(wrong) > far(right) + 1.0, "{codes:?}: got {got:?}, too close to {wrong:?}");
+        }
+    }
+
+    /// Coefficients and pivots are FFmpeg's decode of the same RPU.
+    #[test]
+    fn luma_curve_uses_the_piece_that_holds_the_code() {
+        let params = fixture();
+        let denom = f64::from(1u32 << 23);
+        let luma = |code: u16| params.curves[0].reshape(0, [f32::from(code) / 1024.0, 0.5, 0.5]);
+        let first = |s: f64| (7741.0 + 15_043_411.0 * s - 191_078_784.0 * s * s) / denom;
+        let below = 23.0 / 1024.0;
+        assert!((f64::from(luma(23)) - first(below)).abs() < 1e-6);
+        // Code 24 is the second pivot, so it belongs to the next piece.
+        let P5Piece::Polynomial([c0, c1, c2]) = params.curves[0].pieces[1] else { panic!("polynomial piece") };
+        assert!((f64::from(c1) - 7_635_237.0 / denom).abs() < 1e-6);
+        let s = 24.0 / 1024.0;
+        assert!((luma(24) - (c0 + c1 * s + c2 * s * s)).abs() < 1e-6);
+        assert!((f64::from(luma(1023)) - 1021.0 / 1024.0).abs() < 0.02 && luma(1023) <= 1021.0 / 1024.0);
+    }
+
+    #[test]
+    fn mmr_piece_sums_every_order_and_product() {
+        let mut second = [0.0; 7];
+        second[1] = 2.0;
+        second[6] = 64.0;
+        let curve = P5Curve {
+            pivots: vec![0.0, 1.0],
+            pieces: vec![P5Piece::Mmr { constant: 0.125, orders: vec![[0.1, 0.0, 0.0, 0.2, 0.3, 0.0, 0.0], second] }],
+        };
+        // 0.125 + 0.1a + 0.2ab + 0.3ac + 2b^2 + 64(abc)^2 at a = 0.5, b = 0.25, c = 0.5.
+        let want = 0.125 + 0.05 + 0.025 + 0.075 + 0.125 + 64.0 * 0.0625 * 0.0625;
+        assert!((curve.reshape(1, [0.5, 0.25, 0.5]) - want).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_frame_without_known_colour_gives_none() {
+        assert_eq!(P5Tracker::default().frame_params(&[62 << 1, 1, 0x19]), None);
+        assert_eq!(P5Tracker::default().frame_params(&[32 << 1, 1, 0x19, 0x08]), None);
+    }
+}
