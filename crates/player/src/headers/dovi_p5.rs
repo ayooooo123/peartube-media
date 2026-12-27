@@ -412,9 +412,10 @@ mod tests {
         assert!((f64::from(c1) - 7_635_237.0 / denom).abs() < 1e-6);
         let s = 24.0 / 1024.0;
         assert!((luma(24) - (c0 + c1 * s + c2 * s * s)).abs() < 1e-6);
-        assert!(
-            (f64::from(luma(1023)) - 1021.0 / 1024.0).abs() < 0.02 && luma(1023) <= 1021.0 / 1024.0
-        );
+        // Above the last pivot, 1021, the last piece goes on. This curve's output ends near code 558.
+        let s = 1023.0 / 1024.0;
+        let last = 4.623577117919922 - 8.874715805053711 * s + 4.796875 * s * s;
+        assert!((f64::from(luma(1023)) - last).abs() < 1e-5);
     }
 
     #[test]
