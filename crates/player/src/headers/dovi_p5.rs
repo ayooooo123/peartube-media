@@ -2,15 +2,32 @@
 //!
 //! A Profile 5 picture has no HDR10 base layer. It holds reshaped IPT-PQ-c2 codes, and each frame's RPU says
 //! how to undo that. [`P5Tracker`] turns the RPUs into [`P5Params`], which a GPU pass takes as uniforms.
-//! [`P5Params::to_bt2020_pq`] is the same maths on the CPU, and the measure for that pass. The steps follow
-//! libplacebo's `pl_shader_dovi_reshape` and `pl_shader_decode_color`.
+//! [`P5Params::to_bt2020_pq`] is the same maths on the CPU, and the measure for that pass. The steps, constants
+//! and clamps follow `pl_shader_dovi_reshape` and `pl_shader_decode_color` of libplacebo v7.349, which made the
+//! test's reference colours. Later libplacebo versions changed them.
 
-use super::dovi_rpu::{self, MappingCurvePiece, RpuHeader, RpuMapping, VdrDmPayload};
+use super::dovi_rpu::{self, MappingCurvePiece, ParsedRpu, RpuHeader, RpuMapping};
 
 /// FFmpeg's `DOVI_MAX_DM_ID`: mapping ids run 0..=15.
 const MAX_VDR_ID: usize = 15;
 
-/// libplacebo's `dovi_lms2rgb`: Dolby's LMS to linear BT.2020.
+/// The colour part of an RPU's display metadata, in the bitstream's units.
+#[derive(Clone, Copy)]
+struct P5Colour {
+    ycc_to_rgb_coef: [i16; 9],
+    ycc_to_rgb_offset: [u32; 3],
+    rgb_to_lms_coef: [i16; 9],
+}
+
+/// The values the specification gives a frame whose RPU has no display metadata (FFmpeg's
+/// `ff_dovi_color_default`).
+const DEFAULT_COLOUR: P5Colour = P5Colour {
+    ycc_to_rgb_coef: [9575, 0, 14742, 9575, 1754, 4383, 9575, 17372, 0],
+    ycc_to_rgb_offset: [1 << 26, 1 << 29, 1 << 29],
+    rgb_to_lms_coef: [5845, 9702, 837, 2568, 12256, 1561, 0, 679, 15705],
+};
+
+/// libplacebo v7.349's `dovi_lms2rgb`: Dolby's LMS to linear BT.2020.
 const LMS_TO_RGB: [f32; 9] = [
     3.064_418_8,
     -2.165_976_8,
@@ -51,12 +68,12 @@ pub struct P5Params {
 }
 
 /// Decoder state across frames, as in FFmpeg's `ff_dovi_rpu_parse`: an RPU may reuse a stored mapping by id, or
-/// send a compressed colour payload that keeps the previous matrices. A seek starts with a new tracker.
+/// send a compressed payload that keeps the matrices last sent. A seek starts with a new tracker.
 #[derive(Default)]
 pub struct P5Tracker {
     mappings: [Option<(RpuHeader, RpuMapping)>; MAX_VDR_ID + 1],
     current: usize,
-    dm: Option<VdrDmPayload>,
+    sent_colour: Option<P5Colour>,
 }
 
 impl P5Tracker {
@@ -65,7 +82,10 @@ impl P5Tracker {
         if nal.len() < 3 || ((nal[0] >> 1) & 0x3F) != 62 {
             return None;
         }
-        let parsed = dovi_rpu::parse_rpu_rbsp(&dovi_rpu::unescape_rbsp(&nal[2..]))?;
+        self.apply(dovi_rpu::parse_rpu_rbsp(&dovi_rpu::unescape_rbsp(&nal[2..]))?)
+    }
+
+    fn apply(&mut self, parsed: ParsedRpu) -> Option<P5Params> {
         let id = |id: u64| usize::try_from(id).ok().filter(|&id| id <= MAX_VDR_ID);
         if let Some(mapping) = parsed.mapping {
             self.current = id(mapping.vdr_rpu_id)?;
@@ -74,22 +94,23 @@ impl P5Tracker {
             let prev = id(parsed.header.prev_vdr_rpu_id)?;
             self.current = if self.mappings[prev].is_some() { prev } else { 0 };
         }
-        if let Some(mut dm) = parsed.dm_data {
-            if dm.compressed {
-                let prev = self.dm.as_ref()?;
-                dm.ycc_to_rgb_coef = prev.ycc_to_rgb_coef;
-                dm.ycc_to_rgb_offset = prev.ycc_to_rgb_offset;
-                dm.rgb_to_lms_coef = prev.rgb_to_lms_coef;
-            }
-            self.dm = Some(dm);
-        }
+        let colour = match parsed.dm_data {
+            // For this frame only: a later compressed payload still refers to the values last sent.
+            None => DEFAULT_COLOUR,
+            Some(dm) if dm.compressed => self.sent_colour?,
+            Some(dm) => *self.sent_colour.insert(P5Colour {
+                ycc_to_rgb_coef: dm.ycc_to_rgb_coef,
+                ycc_to_rgb_offset: dm.ycc_to_rgb_offset,
+                rgb_to_lms_coef: dm.rgb_to_lms_coef,
+            }),
+        };
         let (header, mapping) = self.mappings[self.current].as_ref()?;
-        P5Params::new(header, mapping, self.dm.as_ref()?)
+        P5Params::new(header, mapping, &colour)
     }
 }
 
 impl P5Params {
-    fn new(header: &RpuHeader, mapping: &RpuMapping, dm: &VdrDmPayload) -> Option<Self> {
+    fn new(header: &RpuHeader, mapping: &RpuMapping, colour: &P5Colour) -> Option<Self> {
         let code_range = (1u32 << (header.bl_bit_depth_minus8 + 8).min(16)) as f32;
         let coef = |int: i64, frac: u64| {
             if header.coefficient_data_type == 1 {
@@ -136,12 +157,12 @@ impl P5Params {
                 .collect();
             Some(P5Curve { pivots, pieces })
         };
-        let rgb_to_lms: [f32; 9] = std::array::from_fn(|i| f32::from(dm.rgb_to_lms_coef[i]) / 16384.0);
+        let rgb_to_lms: [f32; 9] = std::array::from_fn(|i| f32::from(colour.rgb_to_lms_coef[i]) / 16384.0);
         Some(Self {
             code_range,
             curves: [curve(0)?, curve(1)?, curve(2)?],
-            offset: std::array::from_fn(|i| (f64::from(dm.ycc_to_rgb_offset[i]) / f64::from(1u32 << 28)) as f32),
-            ipt_to_lms: std::array::from_fn(|i| f32::from(dm.ycc_to_rgb_coef[i]) / 8192.0),
+            offset: colour.ycc_to_rgb_offset.map(|o| (f64::from(o) / f64::from(1u32 << 28)) as f32),
+            ipt_to_lms: colour.ycc_to_rgb_coef.map(|c| f32::from(c) / 8192.0),
             lms_to_rgb: std::array::from_fn(|i| {
                 (0..3).map(|k| LMS_TO_RGB[i / 3 * 3 + k] * rgb_to_lms[k * 3 + i % 3]).sum()
             }),
@@ -201,11 +222,13 @@ mod tests {
     use super::*;
 
     /// The RPU of an early keyframe of a Profile 5 sample. Its luma curve has eight pieces.
-    fn fixture() -> P5Params {
+    fn fixture_nal() -> Vec<u8> {
         let hex: String = include_str!("../../tests/fixtures/dovi-p5-rpu.hex").split_whitespace().collect();
-        let nal: Vec<u8> =
-            (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
-        P5Tracker::default().frame_params(&nal).expect("fixture parses")
+        (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
+    }
+
+    fn fixture() -> P5Params {
+        P5Tracker::default().frame_params(&fixture_nal()).expect("fixture parses")
     }
 
     fn limited_ycbcr([r, g, b]: [f32; 3]) -> [f32; 3] {
@@ -265,6 +288,27 @@ mod tests {
         // 0.125 + 0.1a + 0.2ab + 0.3ac + 2b^2 + 64(abc)^2 at a = 0.5, b = 0.25, c = 0.5.
         let want = 0.125 + 0.05 + 0.025 + 0.075 + 0.125 + 64.0 * 0.0625 * 0.0625;
         assert!((curve.reshape(1, [0.5, 0.25, 0.5]) - want).abs() < 1e-6);
+    }
+
+    /// The order of FFmpeg's `ff_dovi_rpu_parse`: no payload means the default for that frame, and a
+    /// compressed payload means the values last sent, also after such a frame.
+    #[test]
+    fn a_frame_without_colour_metadata_uses_the_default_and_not_the_last_frame() {
+        let sent = dovi_rpu::parse_rpu_rbsp(&dovi_rpu::unescape_rbsp(&fixture_nal()[2..])).expect("fixture parses");
+        let absent = ParsedRpu { dm_data: None, ..sent.clone() };
+        let mut compressed = sent.clone();
+        compressed.dm_data.as_mut().expect("fixture has colour metadata").compressed = true;
+
+        let default = P5Tracker::default().apply(absent.clone()).expect("a first frame without metadata plays");
+        assert_eq!(default.offset, [0.25, 2.0, 2.0]);
+        assert_eq!(default.ipt_to_lms[7], 17372.0 / 8192.0);
+
+        let mut tracker = P5Tracker::default();
+        let first = tracker.apply(sent).expect("metadata sent");
+        assert_ne!(first, default);
+        assert_eq!(tracker.apply(absent), Some(default));
+        assert_eq!(tracker.apply(compressed.clone()), Some(first));
+        assert_eq!(P5Tracker::default().apply(compressed), None);
     }
 
     #[test]
