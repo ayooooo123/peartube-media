@@ -6,6 +6,7 @@ pub mod audio;
 #[forbid(unsafe_code)]
 pub mod backend;
 pub mod clock;
+mod dovi_p5_gl;
 #[forbid(unsafe_code)]
 mod position;
 #[forbid(unsafe_code)]
