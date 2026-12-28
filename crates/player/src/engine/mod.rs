@@ -5217,6 +5217,8 @@ fn run_video_thread(
         && sink.needs_dovi_profile()
         && crate::headers::codec::dovi_needs_keyframe(&stream.params);
     let mut early_bytes = 0;
+    // The seek generation and when its wait ends. A decoder's deadline may pass before the first packet is read.
+    let mut early_until = None;
     let mut detach_state = DetachState::Attached;
     let mut seen_bg_epoch = shared.background_audio_epoch.load(Ordering::SeqCst);
     const BG_VIDEO_DRAIN_AHEAD: Duration = Duration::from_millis(500);
@@ -5556,7 +5558,14 @@ fn run_video_thread(
         // limit the decoder opens on what the container says and gets the pictures kept here.
         if dovi_unsettled {
             let generation = session.seek_generation;
-            let ready_by = session.effective_deadline();
+            let ready_by = match early_until {
+                Some((of, until)) if of == generation => until,
+                _ => {
+                    let until = session.control.active_now() + READY_TIMEOUT;
+                    early_until = Some((generation, until));
+                    until
+                }
+            };
             let wake = || quit() || shared.video_wake.load(Ordering::SeqCst)
                 || shared.seek_gen.load(Ordering::SeqCst) != generation
                 || session.control.active_now() >= ready_by;
@@ -5580,7 +5589,12 @@ fn run_video_thread(
                     }
                     session.start_decoder_allowance();
                 }
-                Pop::Wake if session.readiness_expired() => session.start_decoder_allowance(),
+                Pop::Wake
+                    if session.control.active_now() >= ready_by
+                        && !session.control.cancelled(session.producer, generation) =>
+                {
+                    session.start_decoder_allowance();
+                }
                 Pop::Wake => continue,
                 Pop::Eof => session.lane_eof = true,
             }
