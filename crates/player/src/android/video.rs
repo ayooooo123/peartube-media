@@ -1459,13 +1459,22 @@ fn run_codec_session(
             };
         }
 
-        if let Some(p5) = &mut meta.p5
+        // A picture of a cancelled request must not reach the window. The next request drops it.
+        let current = req_opt.as_ref().is_some_and(|req| {
+            req.producer == meta.current_producer
+                && request_still_valid(
+                    backend,
+                    mailbox,
+                    req,
+                    meta.bound_surface_id,
+                    meta.codec_epoch,
+                )
+        });
+        if current
+            && let Some(p5) = &mut meta.p5
             && let Err(e) = p5.gpu.draw_ready()
         {
-            mailbox.set_async_error(
-                meta.current_producer,
-                VideoError::Sink(SinkError::Fallback(format!("profile 5 picture: {e}"))),
-            );
+            refuse_p5(meta, mailbox, &e);
         }
 
         if let Some(req) = &req_opt {
@@ -1632,7 +1641,7 @@ fn run_codec_session(
                                                 ))),
                                             );
                                         }
-                                        finish_p5(meta, mailbox);
+                                        finish_p5(meta, mailbox, backend, req_opt.as_ref());
                                         *accepted_in_flight = false;
                                         if mailbox.is_credit_free_and_empty()
                                             && held_output.is_none()
@@ -1642,6 +1651,9 @@ fn run_codec_session(
                                     }
                                 } else if !due || hidden {
                                     meta.trace_output(pts, if hidden { "hidden" } else { "early" }, None);
+                                    if let Some(p5) = &mut meta.p5 {
+                                        p5.frames.take(pts_us);
+                                    }
                                     if let Err(e) = codec.release_output_buffer(out_buf, false) {
                                         mailbox.set_async_error(
                                             meta.current_producer,
@@ -1751,6 +1763,9 @@ fn run_codec_session(
                         req.control.frame_dropped();
                     }
                     meta.trace_output(pts, "late", Some(target - now));
+                    if let Some(p5) = &mut meta.p5 {
+                        p5.frames.take(pts.as_micros() as u64);
+                    }
                     if let Err(e) = codec.release_output_buffer(held_buf.buffer, false) {
                         mailbox.set_async_error(
                             producer,
@@ -1779,7 +1794,7 @@ fn run_codec_session(
                         ),
                     }
                     if is_eos {
-                        finish_p5(meta, mailbox);
+                        finish_p5(meta, mailbox, backend, req_opt.as_ref());
                         *accepted_in_flight = false;
                         if mailbox.is_credit_free_and_empty() {
                             mailbox.confirm_eos(producer);
@@ -1913,7 +1928,7 @@ fn show_at(
     meta: &mut CodecMeta,
     buffer: OutputBuffer<'_>,
     pts: Duration,
-    present_ns: i64,
+    mut present_ns: i64,
 ) -> Result<(), String> {
     if let Some(p5) = &mut meta.p5 {
         let Some(params) = p5.frames.take(pts.as_micros() as u64) else {
@@ -1922,29 +1937,42 @@ fn show_at(
                 .release_output_buffer(buffer, false)
                 .map_err(|e| format!("{e:?}"));
         };
-        p5.gpu.expect(present_ns, params);
+        present_ns = p5.gpu.expect(present_ns, params);
     }
     codec
         .release_output_buffer_at_time(buffer, present_ns)
         .map_err(|e| format!("{e:?}"))
 }
 
-/// Refuses the video when the colours of its Profile 5 pictures are lost. Not a fallback: that waits for the next
-/// keyframe, and an old picture stays on screen until then.
+/// Refuses a Profile 5 video. Not a fallback: that waits for the next keyframe, and an old picture stays on screen
+/// until then.
+fn refuse_p5(meta: &CodecMeta, mailbox: &VideoMailbox, why: &str) {
+    video_log(&format!("dv profile=5: {why}; refused"));
+    mailbox.set_async_error(meta.current_producer, VideoError::Unsupported);
+}
+
+/// Refuses the video when the colours of its Profile 5 pictures are lost.
 fn refuse_lost_p5(meta: &CodecMeta, mailbox: &VideoMailbox, ended: bool) {
     if meta.p5.as_ref().is_some_and(|p5| p5.frames.colour_lost(ended)) {
-        video_log("dv profile=5: the stream's colour data cannot be used; refused");
-        mailbox.set_async_error(meta.current_producer, VideoError::Unsupported);
+        refuse_p5(meta, mailbox, "the stream's colour data cannot be used");
     }
 }
 
 /// Puts the last Profile 5 pictures on screen before the end of the stream is reported.
-fn finish_p5(meta: &mut CodecMeta, mailbox: &VideoMailbox) {
+fn finish_p5(
+    meta: &mut CodecMeta,
+    mailbox: &VideoMailbox,
+    backend: &BackendView,
+    req: Option<&VideoRequest>,
+) {
     refuse_lost_p5(meta, mailbox, true);
+    let (surface, epoch) = (meta.bound_surface_id, meta.codec_epoch);
+    let current =
+        || req.is_some_and(|req| request_still_valid(backend, mailbox, req, surface, epoch));
     if let Some(p5) = &mut meta.p5
-        && let Err(e) = p5.gpu.finish(Duration::from_millis(100))
+        && let Err(e) = p5.gpu.finish(Duration::from_millis(100), current)
     {
-        video_log(&format!("last profile 5 picture: {e}"));
+        refuse_p5(meta, mailbox, &e);
     }
 }
 

@@ -9,19 +9,16 @@
 
 use super::audio::system_property;
 use crate::android_video::switches::gl_pq_shown_right;
-use crate::headers::dovi_p5::P5Params;
+use crate::headers::dovi_p5::{P5Images, P5Params};
 use ndk::hardware_buffer::HardwareBufferUsage;
 use ndk::media::image_reader::{AcquireResult, Image, ImageFormat, ImageReader};
 use ndk::native_window::NativeWindow;
-use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// One on screen in GL, one ready, one being written.
 const MAX_IMAGES: i32 = 3;
-/// An image belongs to the picture released for the same time; pictures are at least 4 ms apart.
-const MATCH_NS: i64 = 1_000_000;
 
 const VERTEX: &str = "#version 300 es
 uniform vec2 u_crop;
@@ -135,8 +132,7 @@ pub struct P5Gpu {
     at: Uniforms,
     size: (i32, i32),
     reader: ImageReader,
-    /// Pictures the codec released, by presentation time, whose image has not come yet.
-    pending: VecDeque<(i64, Arc<P5Params>)>,
+    images: P5Images,
 }
 
 impl P5Gpu {
@@ -221,7 +217,7 @@ impl P5Gpu {
             },
             size,
             reader,
-            pending: VecDeque::new(),
+            images: P5Images::default(),
         };
         gpu.set_window(window)?;
         // SAFETY: set_window made the context current on this thread.
@@ -256,7 +252,10 @@ impl P5Gpu {
                 return Err(egl_error("eglCreateWindowSurface"));
             }
             if eglMakeCurrent(self.display, self.surface, self.surface, self.context) == 0 {
-                return Err(egl_error("eglMakeCurrent"));
+                let error = egl_error("eglMakeCurrent");
+                // The caller gives the window back after an error: nothing may stay connected to it.
+                self.detach();
+                return Err(error);
             }
         }
         Ok(())
@@ -274,18 +273,18 @@ impl P5Gpu {
         }
     }
 
-    /// The codec is about to release a picture for `present_ns`.
-    pub fn expect(&mut self, present_ns: i64, params: Arc<P5Params>) {
-        self.pending.push_back((present_ns, params));
+    /// The codec is about to release a picture for `present_ns`. Gives the time to release it with.
+    pub fn expect(&mut self, present_ns: i64, params: Arc<P5Params>) -> i64 {
+        self.images.expect(present_ns, params)
     }
 
     pub fn waiting(&self) -> bool {
-        !self.pending.is_empty()
+        self.images.waiting()
     }
 
-    /// After a codec flush: its released pictures may never come.
+    /// After a codec flush: its released pictures may never come, and must not be drawn if they do.
     pub fn forget(&mut self) {
-        self.pending.clear();
+        self.images.forget();
     }
 
     /// Draws every picture that has come.
@@ -300,13 +299,15 @@ impl P5Gpu {
         Ok(())
     }
 
-    /// Draws the last pictures of the stream, before its end is reported.
-    pub fn finish(&mut self, limit: Duration) -> Result<(), String> {
+    /// Draws the last pictures of the stream, before its end is reported, while the request is `current`.
+    pub fn finish(&mut self, limit: Duration, current: impl Fn() -> bool) -> Result<(), String> {
         let end = Instant::now() + limit;
-        self.draw_ready()?;
-        while self.waiting() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(1));
+        while self.waiting() && current() {
             self.draw_ready()?;
+            if !self.waiting() || Instant::now() >= end {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
         Ok(())
     }
@@ -315,12 +316,8 @@ impl P5Gpu {
         let time = image
             .timestamp()
             .map_err(|e| format!("image time: {e:?}"))?;
-        // Images come in release order. One the codec dropped leaves its entry behind.
-        while self.pending.front().is_some_and(|p| p.0 + MATCH_NS < time) {
-            self.pending.pop_front();
-        }
         // An image from before a flush has no entry.
-        let Some((present_ns, params)) = self.pending.pop_front_if(|p| p.0 - MATCH_NS <= time) else {
+        let Some((present_ns, params)) = self.images.take(time) else {
             return Ok(());
         };
         let buffer = image

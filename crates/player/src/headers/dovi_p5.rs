@@ -8,7 +8,7 @@
 
 use super::codec::{Framing, extract_nals};
 use super::dovi_rpu::{self, MappingCurvePiece, ParsedRpu, RpuHeader, RpuMapping};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 /// FFmpeg's `DOVI_MAX_DM_ID`: mapping ids run 0..=15.
@@ -85,6 +85,59 @@ pub struct P5Uniforms {
     pub scale: f32,
 }
 
+/// Pictures inside a decoder at once, more than any holds. Older ones never came out.
+const MAX_QUEUED: usize = 256;
+
+/// Pictures released and not yet drawn, more than an image reader and a codec hold. Older ones were dropped.
+const MAX_RELEASED: usize = 64;
+
+/// An image may carry its picture's id with this much error.
+const MATCH_NS: i64 = 1_000_000;
+
+/// The pictures a codec released to the GPU whose image has not come yet. Two pictures may be due at the same
+/// time, and the codec may drop one, so each image is known by an id time of its own.
+#[derive(Default)]
+pub struct P5Images {
+    /// The id, the time to show the picture and its colours, in release order.
+    released: VecDeque<(i64, i64, Arc<P5Params>)>,
+    last_id: i64,
+}
+
+impl P5Images {
+    /// A picture to be shown at `present_ns`. Gives the time to release it with.
+    pub fn expect(&mut self, present_ns: i64, params: Arc<P5Params>) -> i64 {
+        self.last_id = present_ns.max(self.last_id + 3 * MATCH_NS);
+        if self.released.len() == MAX_RELEASED {
+            self.released.pop_front();
+        }
+        self.released.push_back((self.last_id, present_ns, params));
+        self.last_id
+    }
+
+    pub fn waiting(&self) -> bool {
+        !self.released.is_empty()
+    }
+
+    /// Drops the pictures of an old request. Ids go on from the last one, so a late image matches nothing.
+    pub fn forget(&mut self) {
+        self.released.clear();
+    }
+
+    /// The show time and the colours of the image that came with time `id`. Images come in release order.
+    pub fn take(&mut self, id: i64) -> Option<(i64, Arc<P5Params>)> {
+        while self.released.front().is_some_and(|p| p.0 + MATCH_NS < id) {
+            self.released.pop_front();
+        }
+        let front = self.released.front()?;
+        if front.0 - MATCH_NS > id {
+            return None;
+        }
+        self.released
+            .pop_front()
+            .map(|(_, present_ns, params)| (present_ns, params))
+    }
+}
+
 /// The parameters of the pictures inside a decoder, by the time each was queued with. Pictures go in
 /// in decode order and come out in display order.
 #[derive(Default)]
@@ -110,6 +163,9 @@ impl P5Frames {
         }
         if let Some(params) = &self.last {
             self.queued.insert(stamp, params.clone());
+            if self.queued.len() > MAX_QUEUED {
+                self.queued.pop_first();
+            }
         }
     }
 
@@ -153,16 +209,17 @@ pub struct P5Tracker {
 
 impl P5Tracker {
     /// Takes the frame's HEVC `NAL_UNSPEC62` in decode order. None when the frame's colour is not known.
-    /// A malformed RPU also clears the state: what it was to store is not known, so no later RPU may refer to it.
+    /// An RPU that cannot be used also clears the state: what it was to store is not known, so no later RPU may
+    /// refer to it.
     pub fn frame_params(&mut self, nal: &[u8]) -> Option<P5Params> {
-        let parsed = (nal.len() >= 3 && (nal[0] >> 1) & 0x3F == 62)
+        let params = (nal.len() >= 3 && (nal[0] >> 1) & 0x3F == 62)
             .then(|| dovi_rpu::parse_rpu_rbsp(&dovi_rpu::unescape_rbsp(&nal[2..])))
-            .flatten();
-        let Some(parsed) = parsed else {
+            .flatten()
+            .and_then(|parsed| self.apply(parsed));
+        if params.is_none() {
             *self = Self::default();
-            return None;
-        };
-        self.apply(parsed)
+        }
+        params
     }
 
     fn apply(&mut self, parsed: ParsedRpu) -> Option<P5Params> {
@@ -218,7 +275,7 @@ impl P5Params {
                     pivot as f32 / code_range
                 })
                 .collect();
-            let pieces = curve
+            let pieces: Vec<_> = curve
                 .pieces
                 .iter()
                 .map(|piece| match piece {
@@ -251,7 +308,14 @@ impl P5Params {
                     },
                 })
                 .collect();
-            Some(P5Curve { pivots, pieces })
+            // Coefficients sent as floats can be anything.
+            let finite = pieces.iter().all(|piece| match piece {
+                P5Piece::Polynomial(c) => c.iter().all(|c| c.is_finite()),
+                P5Piece::Mmr { constant, orders } => {
+                    constant.is_finite() && orders.iter().flatten().all(|c| c.is_finite())
+                }
+            });
+            finite.then_some(P5Curve { pivots, pieces })
         };
         let rgb_to_lms: [f32; 9] =
             std::array::from_fn(|i| f32::from(colour.rgb_to_lms_coef[i]) / 16384.0);
@@ -633,6 +697,116 @@ mod tests {
         frames.queue(&malformed(), Framing::AnnexB, 2);
         frames.queue(&reuse, Framing::AnnexB, 3);
         assert!(frames.take(3).is_none());
+    }
+
+    /// This one parses, but it stores its curves under an id that does not exist.
+    #[test]
+    fn an_rpu_that_parses_but_cannot_be_used_clears_the_state_too() {
+        let mut wrong_id = fixture_rpu();
+        wrong_id
+            .mapping
+            .as_mut()
+            .expect("fixture has curves")
+            .vdr_rpu_id = MAX_VDR_ID as u64 + 1;
+        let wrong_id = wrong_id.encode_hevc_unspec62_nal();
+        assert!(dovi_rpu::parse_rpu_rbsp(&dovi_rpu::unescape_rbsp(&wrong_id[2..])).is_some());
+        let mut reuse = fixture_rpu();
+        reuse.mapping = None;
+        reuse.header.use_prev_vdr_rpu_flag = true;
+        let mut frames = P5Frames::default();
+        frames.queue(&packet(&fixture_nal()), Framing::AnnexB, 0);
+        frames.queue(&packet(&wrong_id), Framing::AnnexB, 1);
+        frames.queue(
+            &packet(&reuse.encode_hevc_unspec62_nal()),
+            Framing::AnnexB,
+            2,
+        );
+        assert!(frames.take(0).is_some());
+        assert!(frames.take(1).is_none());
+        assert!(
+            frames.take(2).is_none(),
+            "the curves from before the bad RPU came back"
+        );
+    }
+
+    #[test]
+    fn a_coefficient_that_is_not_a_number_gives_no_colour() {
+        for (bits, known) in [
+            (1.0f32.to_bits(), true),
+            (f32::INFINITY.to_bits(), false),
+            (f32::NAN.to_bits(), false),
+        ] {
+            let mut rpu = fixture_rpu();
+            rpu.header.coefficient_data_type = 1;
+            for curve in &mut rpu.mapping.as_mut().expect("fixture has curves").curves {
+                for piece in &mut curve.pieces {
+                    match piece {
+                        MappingCurvePiece::Polynomial { coefs_frac, .. } => {
+                            coefs_frac.iter_mut().for_each(|c| *c = u64::from(bits));
+                        }
+                        MappingCurvePiece::Mmr {
+                            const_frac,
+                            coefs_frac,
+                            ..
+                        } => {
+                            *const_frac = u64::from(bits);
+                            coefs_frac
+                                .iter_mut()
+                                .flatten()
+                                .for_each(|c| *c = u64::from(bits));
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                P5Tracker::default().apply(rpu).is_some(),
+                known,
+                "{bits:#x}"
+            );
+        }
+    }
+
+    fn two_scenes() -> (Arc<P5Params>, Arc<P5Params>) {
+        let mut other = fixture();
+        other.offset[0] += 1.0;
+        (Arc::new(fixture()), Arc::new(other))
+    }
+
+    #[test]
+    fn an_image_keeps_its_own_colours_when_its_twin_is_dropped() {
+        let (a, b) = two_scenes();
+        let mut images = P5Images::default();
+        // A 60 fps film on a 30 Hz screen: both are due at the same refresh. The codec drops the first.
+        images.expect(33_000_000, a);
+        let second = images.expect(33_000_000, b.clone());
+        assert_eq!(images.take(second), Some((33_000_000, b)));
+        assert!(!images.waiting());
+    }
+
+    #[test]
+    fn an_image_from_before_a_seek_is_not_drawn() {
+        let (a, b) = two_scenes();
+        let mut images = P5Images::default();
+        let old = images.expect(50_000_000, a);
+        images.forget();
+        let new = images.expect(50_000_000, b.clone());
+        assert_eq!(images.take(old), None);
+        assert_eq!(images.take(new), Some((50_000_000, b)));
+    }
+
+    #[test]
+    fn pictures_that_never_come_out_do_not_pile_up() {
+        let mut frames = P5Frames::default();
+        let mut images = P5Images::default();
+        let (params, _) = two_scenes();
+        frames.queue(&packet(&fixture_nal()), Framing::AnnexB, 0);
+        for stamp in 1..5_000 {
+            frames.queue(&NO_RPU, Framing::AnnexB, stamp);
+            images.expect(stamp as i64, params.clone());
+        }
+        assert_eq!(frames.queued.len(), MAX_QUEUED);
+        assert_eq!(images.released.len(), MAX_RELEASED);
+        assert!(frames.take(4_999).is_some(), "the newest stays");
     }
 
     /// Scene A is good and scene B is malformed. A seek or a reopen starts with new state.
