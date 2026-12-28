@@ -9,13 +9,12 @@
 
 use super::audio::system_property;
 use crate::android_video::switches::gl_pq_shown_right;
-use crate::headers::dovi_p5::{P5Images, P5Params};
+use crate::headers::dovi_p5::{P5Images, P5Params, P5Screen};
 use ndk::hardware_buffer::HardwareBufferUsage;
 use ndk::media::image_reader::{AcquireResult, Image, ImageFormat, ImageReader};
 use ndk::native_window::NativeWindow;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 /// One on screen in GL, one ready, one being written.
 const MAX_IMAGES: i32 = 3;
@@ -287,39 +286,40 @@ impl P5Gpu {
         self.images.forget();
     }
 
-    /// Draws every picture that has come.
-    pub fn draw_ready(&mut self) -> Result<(), String> {
-        while self.waiting() {
-            match self.reader.acquire_next_image() {
-                Ok(AcquireResult::Image(image)) => self.draw(&image)?,
-                Ok(_) => break,
-                Err(e) => return Err(format!("acquire image: {e:?}")),
-            }
-        }
-        Ok(())
+    /// Shows every picture that has come, while the request is `current`.
+    pub fn draw_ready(&mut self, current: &dyn Fn() -> bool) -> Result<(), String> {
+        let mut images = std::mem::take(&mut self.images);
+        let result = images.show(current, self);
+        self.images = images;
+        result
     }
 
-    /// Draws the last pictures of the stream, before its end is reported, while the request is `current`.
-    pub fn finish(&mut self, limit: Duration, current: impl Fn() -> bool) -> Result<(), String> {
-        let end = Instant::now() + limit;
-        while self.waiting() && current() {
-            self.draw_ready()?;
-            if !self.waiting() || Instant::now() >= end {
-                break;
+    /// Shows the last pictures of the stream, before its end is reported, while the request is `current`.
+    pub fn finish(&mut self, current: &dyn Fn() -> bool) -> Result<(), String> {
+        let mut images = std::mem::take(&mut self.images);
+        let result = images.finish(current, self);
+        self.images = images;
+        result
+    }
+}
+
+impl P5Screen for P5Gpu {
+    type Image = Image;
+
+    fn next_image(&mut self) -> Result<Option<(i64, Image)>, String> {
+        match self.reader.acquire_next_image() {
+            Ok(AcquireResult::Image(image)) => {
+                let time = image
+                    .timestamp()
+                    .map_err(|e| format!("image time: {e:?}"))?;
+                Ok(Some((time, image)))
             }
-            std::thread::sleep(Duration::from_millis(1));
+            Ok(_) => Ok(None),
+            Err(e) => Err(format!("acquire image: {e:?}")),
         }
-        Ok(())
     }
 
-    fn draw(&mut self, image: &Image) -> Result<(), String> {
-        let time = image
-            .timestamp()
-            .map_err(|e| format!("image time: {e:?}"))?;
-        // An image from before a flush has no entry.
-        let Some((present_ns, params)) = self.images.take(time) else {
-            return Ok(());
-        };
+    fn draw(&mut self, image: &Image, params: &P5Params) -> Result<(), String> {
         let buffer = image
             .hardware_buffer()
             .map_err(|e| format!("image buffer: {e:?}"))?;
@@ -369,8 +369,6 @@ impl P5Gpu {
             glUniformMatrix3fv(self.at.lms_to_rgb, 1, 1, params.lms_to_rgb.as_ptr());
             glDrawArrays(4, 0, 3);
             let error = glGetError();
-            (self.ext.presentation_time)(self.display, self.surface, present_ns);
-            let swapped = eglSwapBuffers(self.display, self.surface);
             // shortcut: the CPU waits for the GPU, so the codec cannot write into a picture still being
             // read. A release fence (Image::delete_async) removes the wait if 4K needs the time.
             glFinish();
@@ -378,7 +376,15 @@ impl P5Gpu {
             if error != 0 {
                 return Err(format!("draw: GL error {error:#x}"));
             }
-            if swapped == 0 {
+        }
+        Ok(())
+    }
+
+    fn swap(&mut self, present_ns: i64) -> Result<(), String> {
+        // SAFETY: the context and its window surface are current on this thread.
+        unsafe {
+            (self.ext.presentation_time)(self.display, self.surface, present_ns);
+            if eglSwapBuffers(self.display, self.surface) == 0 {
                 return Err(egl_error("eglSwapBuffers"));
             }
         }

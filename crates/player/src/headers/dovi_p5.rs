@@ -10,6 +10,7 @@ use super::codec::{Framing, extract_nals};
 use super::dovi_rpu::{self, MappingCurvePiece, ParsedRpu, RpuHeader, RpuMapping};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// FFmpeg's `DOVI_MAX_DM_ID`: mapping ids run 0..=15.
 const MAX_VDR_ID: usize = 15;
@@ -94,6 +95,24 @@ const MAX_RELEASED: usize = 64;
 /// An image may carry its picture's id with this much error.
 const MATCH_NS: i64 = 1_000_000;
 
+/// How long the end of a film waits for the images still to come, and for the first one of all.
+const LAST_IMAGES: Duration = Duration::from_millis(100);
+const FIRST_IMAGE: Duration = Duration::from_secs(1);
+
+/// Where the converted pictures go.
+pub trait P5Screen {
+    type Image;
+
+    /// The next image the codec gave and its id time. None when there is none yet.
+    fn next_image(&mut self) -> Result<Option<(i64, Self::Image)>, String>;
+
+    /// Converts the image, unseen.
+    fn draw(&mut self, image: &Self::Image, params: &P5Params) -> Result<(), String>;
+
+    /// Puts the drawn picture on the window at `present_ns`.
+    fn swap(&mut self, present_ns: i64) -> Result<(), String>;
+}
+
 /// The pictures a codec released to the GPU whose image has not come yet. Two pictures may be due at the same
 /// time, and the codec may drop one, so each image is known by an id time of its own.
 #[derive(Default)]
@@ -101,6 +120,8 @@ pub struct P5Images {
     /// The id, the time to show the picture and its colours, in release order.
     released: VecDeque<(i64, i64, Arc<P5Params>)>,
     last_id: i64,
+    /// Whether a picture reached the window since the start or the last flush.
+    shown: bool,
 }
 
 impl P5Images {
@@ -121,6 +142,54 @@ impl P5Images {
     /// Drops the pictures of an old request. Ids go on from the last one, so a late image matches nothing.
     pub fn forget(&mut self) {
         self.released.clear();
+        self.shown = false;
+    }
+
+    /// Shows the images that have come, while the request is `current`. A seek can come during a draw, so each
+    /// swap asks again.
+    pub fn show<S: P5Screen>(
+        &mut self,
+        current: &dyn Fn() -> bool,
+        screen: &mut S,
+    ) -> Result<(), String> {
+        while self.waiting() && current() {
+            let Some((id, image)) = screen.next_image()? else {
+                break;
+            };
+            // An image from before a flush has no entry.
+            let Some((present_ns, params)) = self.take(id) else {
+                continue;
+            };
+            screen.draw(&image, &params)?;
+            if !current() {
+                break;
+            }
+            screen.swap(present_ns)?;
+            self.shown = true;
+        }
+        Ok(())
+    }
+
+    /// Shows the last images before the end of the film is reported. An error when the film would end with none
+    /// shown although the codec released some.
+    pub fn finish<S: P5Screen>(
+        &mut self,
+        current: &dyn Fn() -> bool,
+        screen: &mut S,
+    ) -> Result<(), String> {
+        let start = Instant::now();
+        while self.waiting() && current() {
+            self.show(current, screen)?;
+            let limit = if self.shown { LAST_IMAGES } else { FIRST_IMAGE };
+            if !self.waiting() || start.elapsed() >= limit {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if self.waiting() && !self.shown && current() {
+            return Err("no picture came out of the decoder".into());
+        }
+        Ok(())
     }
 
     /// The show time and the colours of the image that came with time `id`. Images come in release order.
@@ -144,7 +213,9 @@ impl P5Images {
 pub struct P5Frames {
     tracker: P5Tracker,
     last: Option<Arc<P5Params>>,
-    queued: BTreeMap<u64, Arc<P5Params>>,
+    /// Each with its place in the input order.
+    queued: BTreeMap<u64, (u64, Arc<P5Params>)>,
+    inputs: u64,
     /// Pictures in a row that were due and stayed hidden.
     hidden: u32,
     /// Whether a picture that was due had a known colour.
@@ -162,9 +233,17 @@ impl P5Frames {
             self.last = self.tracker.frame_params(nal).map(Arc::new);
         }
         if let Some(params) = &self.last {
-            self.queued.insert(stamp, params.clone());
-            if self.queued.len() > MAX_QUEUED {
-                self.queued.pop_first();
+            self.inputs += 1;
+            self.queued.insert(stamp, (self.inputs, params.clone()));
+            // The oldest input goes, not the earliest time: a picture can be due before those queued ahead of it.
+            if self.queued.len() > MAX_QUEUED
+                && let Some(oldest) = self
+                    .queued
+                    .iter()
+                    .min_by_key(|(_, (input, _))| *input)
+                    .map(|(stamp, _)| *stamp)
+            {
+                self.queued.remove(&oldest);
             }
         }
     }
@@ -194,7 +273,7 @@ impl P5Frames {
     pub fn take(&mut self, stamp: u64) -> Option<Arc<P5Params>> {
         let later = self.queued.split_off(&(stamp + 1));
         let mut done = std::mem::replace(&mut self.queued, later);
-        done.remove(&stamp)
+        done.remove(&stamp).map(|(_, params)| params)
     }
 }
 
@@ -792,6 +871,100 @@ mod tests {
         let new = images.expect(50_000_000, b.clone());
         assert_eq!(images.take(old), None);
         assert_eq!(images.take(new), Some((50_000_000, b)));
+    }
+
+    #[test]
+    fn a_new_picture_that_is_due_first_keeps_its_colours_in_a_full_queue() {
+        let mut frames = P5Frames::default();
+        frames.queue(&packet(&fixture_nal()), Framing::AnnexB, 10_000);
+        for stamp in 1..MAX_QUEUED as u64 {
+            frames.queue(&NO_RPU, Framing::AnnexB, 10_000 + stamp);
+        }
+        frames.queue(&other_scene(), Framing::AnnexB, 5);
+        assert_eq!(frames.queued.len(), MAX_QUEUED);
+        assert!(!frames.queued.contains_key(&10_000), "the oldest input goes");
+        let kept = frames.take(5).expect("the new picture lost its colours");
+        assert_ne!(*kept, fixture());
+    }
+
+    /// Gives `ids` as images. A seek comes during draw number `seek_in_draw`.
+    #[derive(Default)]
+    struct TestScreen {
+        ids: VecDeque<i64>,
+        seek_in_draw: usize,
+        draws: usize,
+        swaps: Vec<i64>,
+        seek: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl P5Screen for TestScreen {
+        type Image = ();
+
+        fn next_image(&mut self) -> Result<Option<(i64, ())>, String> {
+            Ok(self.ids.pop_front().map(|id| (id, ())))
+        }
+
+        fn draw(&mut self, _: &(), _: &P5Params) -> Result<(), String> {
+            self.draws += 1;
+            if self.draws == self.seek_in_draw {
+                self.seek.set(true);
+            }
+            Ok(())
+        }
+
+        fn swap(&mut self, present_ns: i64) -> Result<(), String> {
+            self.swaps.push(present_ns);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_seek_during_a_draw_keeps_that_picture_and_the_next_off_the_window() {
+        for at_end in [false, true] {
+            for (seek_in_draw, swaps) in [(0, 3), (1, 0), (2, 1)] {
+                let mut images = P5Images::default();
+                let mut screen = TestScreen {
+                    seek_in_draw,
+                    ..Default::default()
+                };
+                for frame in 1..=3 {
+                    let id = images.expect(frame * 40_000_000, two_scenes().0);
+                    screen.ids.push_back(id);
+                }
+                let seek = screen.seek.clone();
+                let current = move || !seek.get();
+                let result = if at_end {
+                    images.finish(&current, &mut screen)
+                } else {
+                    images.show(&current, &mut screen)
+                };
+                assert_eq!(result, Ok(()), "a seek is no fault");
+                assert_eq!(
+                    screen.swaps.len(),
+                    swaps,
+                    "end {at_end}, seek in draw {seek_in_draw}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_film_whose_only_picture_never_comes_does_not_end_as_good() {
+        let mut screen = TestScreen::default();
+        let mut images = P5Images::default();
+        assert_eq!(images.finish(&|| true, &mut screen), Ok(()), "nothing was due");
+        let id = images.expect(40_000_000, two_scenes().0);
+        assert!(images.finish(&|| true, &mut screen).is_err());
+        assert_eq!(images.finish(&|| false, &mut screen), Ok(()), "a seek is no fault");
+        // One was shown and the codec dropped the last.
+        screen.ids.push_back(id);
+        images.expect(80_000_000, two_scenes().0);
+        assert_eq!(images.finish(&|| true, &mut screen), Ok(()));
+        assert_eq!(screen.swaps, [40_000_000]);
+        // A seek starts anew.
+        images.forget();
+        images.expect(120_000_000, two_scenes().0);
+        assert!(images.finish(&|| true, &mut screen).is_err());
     }
 
     #[test]
