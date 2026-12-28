@@ -4294,10 +4294,12 @@ impl VideoSession {
     }
 
     /// Takes the profile from a keyframe that came after the decoder had opened. True when the film turns out
-    /// to be Profile 5, or not to be: the open decoder then shows wrong colours.
+    /// to be Profile 5, or not to be: the open decoder then shows wrong colours. The search ends only at a
+    /// keyframe that names a profile.
     fn settle_late_dovi_profile(&mut self, keyframe: &[u8]) -> bool {
-        use crate::headers::codec::{is_dovi_profile5, settle_dovi_record};
+        use crate::headers::codec::{is_dovi_profile5, keyframe_names_dovi_profile, settle_dovi_record};
         let mut params = (*self.params).clone();
+        self.dovi_open = !keyframe_names_dovi_profile(&params, keyframe);
         if !settle_dovi_record(&mut params, keyframe)
             || is_dovi_profile5(&params) == is_dovi_profile5(&self.params)
         {
@@ -5941,7 +5943,7 @@ fn step_video_phase(
             shared.software_video.store(!session.target_compressed && session.sw_decoder.is_some(), Ordering::SeqCst);
             let random_access = packet.flags.keyframe || metadata.container_keyframe;
             if random_access
-                && std::mem::take(&mut session.dovi_open)
+                && session.dovi_open
                 && session.settle_late_dovi_profile(&packet.data)
             {
                 if !session.target_compressed {
@@ -9001,7 +9003,7 @@ mod platform_sw_fallback_tests {
         }
     }
 
-    /// The keyframe that names Profile 5 comes after the wait for it ended.
+    /// The keyframe that names Profile 5 comes after the wait for it ended, and after one that names nothing.
     #[test]
     fn a_late_profile5_keyframe_never_reaches_a_plain_decoder() {
         use crate::headers::codec::dovi_p5_fixture;
@@ -9015,10 +9017,13 @@ mod platform_sw_fallback_tests {
             early.packet.flags.keyframe = false;
             early.packet.data = vec![0; VIDEO_MAX_BYTES];
             lane.push(early);
-            let mut named = make_keyframe_packet(40);
+            let mut unnamed = make_keyframe_packet(40);
+            unnamed.packet.data = dovi_p5_fixture::keyframe_without_rpu();
+            lane.push(unnamed);
+            let mut named = make_keyframe_packet(80);
             named.packet.data = dovi_p5_fixture::keyframe();
             lane.push(named);
-            let mut after = make_keyframe_packet(80);
+            let mut after = make_keyframe_packet(120);
             after.packet.flags.keyframe = false;
             lane.push(after);
             lane.push_eof();
@@ -9034,17 +9039,19 @@ mod platform_sw_fallback_tests {
                 move || run_video_thread(stream, Box::new(sink), lane, demux_cv, shared, false, retired)
             });
             let start = Instant::now();
-            while !pump.is_finished() && pushes.lock().len() < 3 && start.elapsed() < READY_TIMEOUT {
+            while !pump.is_finished() && pushes.lock().len() < 4 && start.elapsed() < READY_TIMEOUT {
                 std::thread::sleep(Duration::from_millis(5));
             }
             retired.store(true, Ordering::SeqCst);
             pump.join().unwrap();
 
-            assert_eq!(frames.load(Ordering::SeqCst), 0);
+            // The software decoder may show the keyframe that names nothing, and no picture after it.
+            let shown = frames.load(Ordering::SeqCst);
+            assert!(shown <= usize::from(!platform), "{shown} pictures of a plain decoder");
             assert!(!shared.failed.load(Ordering::SeqCst), "sound must play on");
             let state = shared.state.lock();
             if platform {
-                assert_eq!(*pushes.lock(), [false, true, true]);
+                assert_eq!(*pushes.lock(), [false, false, true, true]);
                 assert_eq!(state.error, None);
             } else {
                 assert!(state.video.is_none(), "the software decoder went on");
@@ -9435,6 +9442,55 @@ mod platform_sw_fallback_tests {
         assert!(state.video.is_none());
         let error = state.error.as_deref().unwrap_or_default();
         assert!(error.contains("Dolby Vision Profile 5"), "{error}");
+    }
+
+    /// The decoder takes every picture and gives nothing back for its whole time, in a film that goes on and
+    /// in one that ends.
+    #[test]
+    fn a_profile5_decoder_that_stays_silent_for_its_whole_time_is_refused() {
+        use crate::headers::codec::dovi_p5_fixture;
+        for ends in [false, true] {
+            let (mut stream, shared) = make_video_stream_and_shared(false);
+            stream.params.extradata = dovi_p5_fixture::hvcc();
+            let lane = Lane::new();
+            let cv = Arc::new(Condvar::new());
+            let _consumer = Consumer::new(&lane, &cv);
+            let mut first = make_keyframe_packet(0);
+            first.packet.data = dovi_p5_fixture::keyframe();
+            lane.push(first);
+            let mut after = make_keyframe_packet(40);
+            after.packet.flags.keyframe = false;
+            lane.push(after);
+            if ends {
+                lane.push_eof();
+            }
+            let mut sink = MockPlatformSink::new(FailurePoint::SilentTimeout, false);
+            sink.needs_dovi_profile = true;
+            let accepted = Arc::clone(&sink.pushed_packets);
+            let software_requests = Arc::clone(&sink.prefer_sw_calls);
+            let retired = Arc::new(AtomicBool::new(false));
+            let start = Instant::now();
+            let pump = std::thread::spawn({
+                let (shared, retired) = (Arc::clone(&shared), Arc::clone(&retired));
+                move || run_video_thread(stream, Box::new(sink), lane, cv, shared, false, retired)
+            });
+            while !pump.is_finished() && start.elapsed() < 3 * READY_TIMEOUT {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let took = start.elapsed();
+            retired.store(true, Ordering::SeqCst);
+            pump.join().unwrap();
+
+            assert_eq!(accepted.load(Ordering::SeqCst), 2, "ends {ends}");
+            assert_eq!(software_requests.load(Ordering::SeqCst), 0, "ends {ends}");
+            assert!(took >= READY_TIMEOUT, "ends {ends}: refused after {took:?}");
+            assert!(took < 2 * READY_TIMEOUT, "ends {ends}: refused after {took:?}");
+            assert!(!shared.failed.load(Ordering::SeqCst), "sound must play on");
+            let state = shared.state.lock();
+            assert!(state.video.is_none(), "ends {ends}");
+            let error = state.error.as_deref().unwrap_or_default();
+            assert!(error.contains("Dolby Vision Profile 5"), "ends {ends}: {error}");
+        }
     }
 
     /// This build has a software HEVC decoder, which would show the film in wrong colours.

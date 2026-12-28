@@ -1172,6 +1172,8 @@ struct CodecMeta {
     input: PictureInput,
     /// `debug.peartube.dv` was 0 when the codec opened.
     dv_off: bool,
+    /// The Dolby Vision record the codec was set up for.
+    dovi_record: Option<Vec<u8>>,
     /// The codec gave out an input buffer for a picture or end of stream
     /// since it started or was last flushed.
     needs_flush: bool,
@@ -2082,6 +2084,9 @@ fn session_can_reuse(
     if meta.mime == "video/hevc"
         && meta.p5.is_some() != crate::headers::codec::is_dovi_profile5(params)
     {
+        return false;
+    }
+    if !crate::headers::codec::codec_fits_dovi_record(meta.dovi_record.as_deref(), params) {
         return false;
     }
     if meta.output_revision != current_revision {
@@ -3178,6 +3183,7 @@ fn configure_and_start_codec(
                                 nominal_fps,
                                 input: PictureInput::default(),
                                 dv_off,
+                                dovi_record: crate::headers::codec::container_dovi_record(params),
                                 needs_flush: false,
                                 trace: open_trace(),
                                 p5: None,
@@ -3261,6 +3267,7 @@ fn configure_and_start_codec(
             nominal_fps,
             input: PictureInput::default(),
             dv_off,
+            dovi_record: crate::headers::codec::container_dovi_record(params),
             needs_flush: false,
             trace: open_trace(),
             p5: p5.map(|(_, p5)| p5),
