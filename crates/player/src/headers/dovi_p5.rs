@@ -120,6 +120,8 @@ pub struct P5Images {
     /// The id, the time to show the picture and its colours, in release order.
     released: VecDeque<(i64, i64, Arc<P5Params>)>,
     last_id: i64,
+    /// Whether the codec released a picture since the start or the last flush.
+    due: bool,
     /// Whether a picture reached the window since the start or the last flush.
     shown: bool,
 }
@@ -127,6 +129,7 @@ pub struct P5Images {
 impl P5Images {
     /// A picture to be shown at `present_ns`. Gives the time to release it with.
     pub fn expect(&mut self, present_ns: i64, params: Arc<P5Params>) -> i64 {
+        self.due = true;
         self.last_id = present_ns.max(self.last_id + 3 * MATCH_NS);
         if self.released.len() == MAX_RELEASED {
             self.released.pop_front();
@@ -142,6 +145,7 @@ impl P5Images {
     /// Drops the pictures of an old request. Ids go on from the last one, so a late image matches nothing.
     pub fn forget(&mut self) {
         self.released.clear();
+        self.due = false;
         self.shown = false;
     }
 
@@ -186,7 +190,8 @@ impl P5Images {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        if self.waiting() && !self.shown && current() {
+        // An image that matches no picture empties the queue too, so the queue does not tell.
+        if self.due && !self.shown && current() {
             return Err("no picture came out of the decoder".into());
         }
         Ok(())
@@ -965,6 +970,16 @@ mod tests {
         images.forget();
         images.expect(120_000_000, two_scenes().0);
         assert!(images.finish(&|| true, &mut screen).is_err());
+    }
+
+    #[test]
+    fn an_image_that_matches_no_picture_does_not_count_as_shown() {
+        let mut screen = TestScreen::default();
+        let mut images = P5Images::default();
+        let id = images.expect(40_000_000, two_scenes().0);
+        screen.ids.push_back(id + MATCH_NS + 1);
+        assert!(images.finish(&|| true, &mut screen).is_err());
+        assert!(screen.swaps.is_empty());
     }
 
     #[test]

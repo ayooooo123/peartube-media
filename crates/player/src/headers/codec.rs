@@ -994,6 +994,20 @@ pub(crate) fn dovi_needs_keyframe(params: &CodecParameters) -> bool {
     })
 }
 
+/// Whether a codec that was set up for the Dolby Vision record `opened_with` can also play `params`. After a late
+/// keyframe corrected the record, the format and the RPU conversion of that codec are wrong.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn codec_fits_dovi_record(opened_with: Option<&[u8]>, params: &CodecParameters) -> bool {
+    opened_with == container_dovi_record(params).as_deref()
+}
+
+/// Whether `keyframe` tells the Dolby Vision profile. One without a usable RPU, or without known headers,
+/// proves nothing: a later one can still name it.
+pub(crate) fn keyframe_names_dovi_profile(params: &CodecParameters, keyframe: &[u8]) -> bool {
+    video_config(params, keyframe).is_some()
+        && parse_hevc_rpu_profile(&extract_nals(keyframe, video_framing(params))).is_some()
+}
+
 /// Corrects the Dolby Vision record of `params` from the RPU of `keyframe`. Returns true when it changed.
 pub(crate) fn settle_dovi_record(params: &mut CodecParameters, keyframe: &[u8]) -> bool {
     let Some(mut config) = video_config(params, keyframe) else {
@@ -2669,8 +2683,12 @@ mod tests {
         for (profile7, want) in [(false, 8), (true, 7)] {
             let mut params = hevc_params(hevc_hdr10_fixture_hvcc(), Some(record5));
             assert!(dovi_needs_keyframe(&params));
+            let opened_with = container_dovi_record(&params);
+            assert!(codec_fits_dovi_record(opened_with.as_deref(), &params), "the same film uses its codec again");
             assert!(settle_dovi_record(&mut params, &rpu_keyframe(profile7)));
             assert_eq!(stored_profile(&params), Some(want));
+            assert!(!codec_fits_dovi_record(opened_with.as_deref(), &params), "the profile was corrected");
+            assert!(!codec_fits_dovi_record(None, &params), "the codec opened without a record");
 
             let mut config = video_config(&params, &[]).expect("HDR10 headers");
             let record = container_dovi_record(&params);
