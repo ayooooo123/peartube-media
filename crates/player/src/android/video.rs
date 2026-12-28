@@ -1453,19 +1453,16 @@ fn run_codec_session(
         }
 
         // A picture of a cancelled request must not reach the window. The next request drops it.
-        let current = req_opt.as_ref().is_some_and(|req| {
-            req.producer == meta.current_producer
-                && request_still_valid(
-                    backend,
-                    mailbox,
-                    req,
-                    meta.bound_surface_id,
-                    meta.codec_epoch,
-                )
-        });
-        if current
-            && let Some(p5) = &mut meta.p5
-            && let Err(e) = p5.gpu.draw_ready()
+        let (producer, surface, epoch) =
+            (meta.current_producer, meta.bound_surface_id, meta.codec_epoch);
+        let current = || {
+            req_opt.as_ref().is_some_and(|req| {
+                req.producer == producer
+                    && request_still_valid(backend, mailbox, req, surface, epoch)
+            })
+        };
+        if let Some(p5) = &mut meta.p5
+            && let Err(e) = p5.gpu.draw_ready(&current)
         {
             refuse_p5(meta, mailbox, &e);
         }
@@ -1768,6 +1765,7 @@ fn run_codec_session(
                         );
                     }
                     if is_eos {
+                        finish_p5(meta, mailbox, backend, req_opt.as_ref());
                         *accepted_in_flight = false;
                         if mailbox.is_credit_free_and_empty() {
                             mailbox.confirm_eos(producer);
@@ -1963,7 +1961,7 @@ fn finish_p5(
     let current =
         || req.is_some_and(|req| request_still_valid(backend, mailbox, req, surface, epoch));
     if let Some(p5) = &mut meta.p5
-        && let Err(e) = p5.gpu.finish(Duration::from_millis(100), current)
+        && let Err(e) = p5.gpu.finish(&current)
     {
         refuse_p5(meta, mailbox, &e);
     }
