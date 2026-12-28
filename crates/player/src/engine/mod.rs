@@ -2452,7 +2452,7 @@ fn video_decoder_failed(shared: &SharedState, params: &CodecParameters, error: o
 
 /// The platform decoder refused the stream after its last packet: no packet is left for another decoder.
 fn refused_at_end(session: &VideoSession, shared: &SharedState, stream: &StreamInfo) -> PhaseStep {
-    match make_decoder(&shared.ctx, &stream.params) {
+    match session.takeover_decoder(shared, stream) {
         Ok(_) => set_error(shared, "the video decoder refused the stream at its end".into()),
         Err(e) => video_decoder_failed(shared, &session.params, e),
     }
@@ -4287,7 +4287,11 @@ impl VideoSession {
         if let VideoTarget::Compressed { params, .. } = &mut self.request.target {
             *params = Arc::clone(&self.params);
         }
-        // The wait for this packet was the network's time, not the decoder's.
+        self.start_decoder_allowance();
+    }
+
+    /// The wait for the first keyframe was not the decoder's time.
+    fn start_decoder_allowance(&mut self) {
         if self.recovery_deadline.is_none() {
             self.deadline = self.control.active_now() + READY_TIMEOUT;
         }
@@ -4509,7 +4513,7 @@ impl VideoSession {
             return false;
         }
         self.software_rescue_used = true;
-        match make_decoder(&shared.ctx, &stream.params) {
+        match self.takeover_decoder(shared, stream) {
             Ok(d) => {
                 self.sw_decoder = Some(d);
                 self.renew_after_decoder_switch();
@@ -4521,6 +4525,19 @@ impl VideoSession {
                 true
             }
         }
+    }
+
+    /// The software decoder that takes over from the platform's. None here shows Profile 5 in its right colours,
+    /// and only `self.params` knows a Profile 5 film that the container does not name.
+    fn takeover_decoder(
+        &self,
+        shared: &SharedState,
+        stream: &StreamInfo,
+    ) -> oxideav_core::Result<Box<dyn Decoder>> {
+        if crate::headers::codec::is_dovi_profile5(&self.params) {
+            return Err(oxideav_core::Error::CodecNotFound("Dolby Vision Profile 5".into()));
+        }
+        make_decoder(&shared.ctx, &stream.params)
     }
 
     /// Arms a fallback decoder during `SinkFinish` (after `Pop::Eof`) by issuing
@@ -4551,7 +4568,7 @@ impl VideoSession {
             return Some(false);
         }
         self.software_rescue_used = true;
-        match make_decoder(&shared.ctx, &stream.params) {
+        match self.takeover_decoder(shared, stream) {
             Ok(d) => {
                 self.sw_decoder = Some(d);
                 self.target_compressed = false;
@@ -5199,6 +5216,7 @@ fn run_video_thread(
     let mut dovi_unsettled = session.target_compressed
         && sink.needs_dovi_profile()
         && crate::headers::codec::dovi_needs_keyframe(&stream.params);
+    let mut early_bytes = 0;
     let mut detach_state = DetachState::Attached;
     let mut seen_bg_epoch = shared.background_audio_epoch.load(Ordering::SeqCst);
     const BG_VIDEO_DRAIN_AHEAD: Duration = Duration::from_millis(500);
@@ -5533,19 +5551,37 @@ fn run_video_thread(
             continue;
         }
 
+        // Wait for the keyframe that names the profile, but only for the time and the bytes a start may take:
+        // the clock is held for a picture meanwhile, and a full audio lane then stops the demuxer. Past either
+        // limit the decoder opens on what the container says and gets the pictures kept here.
         if dovi_unsettled {
             let generation = session.seek_generation;
+            let ready_by = session.effective_deadline();
             let wake = || quit() || shared.video_wake.load(Ordering::SeqCst)
-                || shared.seek_gen.load(Ordering::SeqCst) != generation;
+                || shared.seek_gen.load(Ordering::SeqCst) != generation
+                || session.control.active_now() >= ready_by;
             let report = |dry| shared.pipe_starved(Pipe::Video, dry);
             match lane.pop(generation, &demux_cv, wake, &mut starved, report) {
                 Pop::Packet(q) if q.packet.flags.keyframe || q.metadata.container_keyframe => {
                     session.gop_cache.record(&q, stream.time_base);
                     session.settle_dovi_profile(&q.packet.data);
+                    session.replay_queue.clear();
                     session.retained_packet = Some(q);
                 }
-                // No decoder can start on this packet.
-                Pop::Packet(_) | Pop::Wake => continue,
+                Pop::Packet(q) => {
+                    // A seek or a lost surface empties the queue.
+                    if session.replay_queue.is_empty() {
+                        early_bytes = 0;
+                    }
+                    early_bytes += q.packet.data.len();
+                    session.replay_queue.push_back(q);
+                    if early_bytes < VIDEO_MAX_BYTES {
+                        continue;
+                    }
+                    session.start_decoder_allowance();
+                }
+                Pop::Wake if session.readiness_expired() => session.start_decoder_allowance(),
+                Pop::Wake => continue,
                 Pop::Eof => session.lane_eof = true,
             }
             dovi_unsettled = false;
@@ -5655,7 +5691,7 @@ fn run_video_thread(
                     continue;
                 }
                 if session.target_compressed {
-                    match make_decoder(&shared.ctx, &stream.params) {
+                    match session.takeover_decoder(&shared, &stream) {
                         Ok(d) => {
                             session.sw_decoder = Some(d);
                             session.renew_after_decoder_switch();
@@ -5674,7 +5710,7 @@ fn run_video_thread(
             }
             Poll::Ready(Err(VideoError::Unsupported)) => {
                 if session.target_compressed {
-                    match make_decoder(&shared.ctx, &stream.params) {
+                    match session.takeover_decoder(&shared, &stream) {
                         Ok(d) => {
                             session.sw_decoder = Some(d);
                             session.renew_after_decoder_switch();
@@ -5871,7 +5907,7 @@ fn step_video_phase(
             }
 
             if session.target_compressed && packet.pts.is_none() {
-                match make_decoder(&shared.ctx, &stream.params) {
+                match session.takeover_decoder(shared, stream) {
                     Ok(d) => {
                         session.sw_decoder = Some(d);
                         // Retain the packet through software handoff; never clone.
@@ -6037,7 +6073,7 @@ fn step_video_phase(
                             session.retained_packet =
                                 Some(QueuedPacket { packet: pkt, metadata });
                         }
-                        match make_decoder(&shared.ctx, &stream.params) {
+                        match session.takeover_decoder(shared, stream) {
                             Ok(d) => {
                                 session.sw_decoder = Some(d);
                                 session.renew_after_decoder_switch();
@@ -8898,6 +8934,49 @@ mod platform_sw_fallback_tests {
         }
     }
 
+    /// The wait for a keyframe that names the profile ends without one, and the pictures before it still play.
+    #[test]
+    fn a_film_without_a_flagged_keyframe_still_reaches_its_decoder() {
+        use crate::headers::codec::dovi_p5_fixture;
+        for end in ["time", "bytes", "end of file"] {
+            let (mut stream, shared) = make_video_stream_and_shared(false);
+            stream.params.extradata = dovi_p5_fixture::hvcc();
+            let lane = Lane::new();
+            let demux_cv = Arc::new(Condvar::new());
+            let _consumer = Consumer::new(&lane, &demux_cv);
+            let mut early = make_keyframe_packet(0);
+            early.packet.flags.keyframe = false;
+            if end == "bytes" {
+                early.packet.data = vec![0; VIDEO_MAX_BYTES];
+            }
+            lane.push(early);
+            if end == "end of file" {
+                lane.push_eof();
+            }
+
+            let mut sink = MockPlatformSink::new(FailurePoint::Healthy, false);
+            sink.needs_dovi_profile = true;
+            let pushed = Arc::clone(&sink.pushed_packets);
+            let retired = Arc::new(AtomicBool::new(false));
+            let start = Instant::now();
+            let pump = std::thread::spawn({
+                let (shared, retired) = (Arc::clone(&shared), Arc::clone(&retired));
+                move || run_video_thread(stream, Box::new(sink), lane, demux_cv, shared, false, retired)
+            });
+            let limit = if end == "time" { READY_TIMEOUT * 2 } else { READY_TIMEOUT / 2 };
+            while pushed.load(Ordering::SeqCst) == 0 && start.elapsed() < limit {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let waited = start.elapsed();
+            retired.store(true, Ordering::SeqCst);
+            pump.join().unwrap();
+
+            assert_eq!(pushed.load(Ordering::SeqCst), 1, "{end}");
+            assert_eq!(waited >= READY_TIMEOUT, end == "time", "{end}: {waited:?}");
+            assert_eq!(shared.state.lock().error, None, "{end}");
+        }
+    }
+
     #[test]
     fn unsupported_skips_platform_software_fallback_and_uses_rust_decoder() {
         for hw_behavior in [FailurePoint::TransitionUnsupported, FailurePoint::PushUnsupported] {
@@ -9200,6 +9279,53 @@ mod platform_sw_fallback_tests {
         assert!(state.video.is_none());
         let error = state.error.as_deref().unwrap_or_default();
         assert!(error.contains("Dolby Vision Profile 5"), "{error}");
+    }
+
+    /// This build has a software HEVC decoder, which would show the film in wrong colours.
+    #[test]
+    fn no_software_decoder_takes_over_a_profile5_film() {
+        use crate::headers::codec::dovi_p5_fixture;
+        for point in [
+            FailurePoint::TransitionUnsupported,
+            FailurePoint::PushUnsupported,
+            FailurePoint::TransitionFallback,
+            FailurePoint::PushFallback,
+            FailurePoint::SilentTimeout,
+            FailurePoint::RefusedOnFinish,
+        ] {
+            let (mut stream, shared) = make_video_stream_and_shared(true);
+            stream.params.extradata = dovi_p5_fixture::hvcc();
+            if matches!(point, FailurePoint::SilentTimeout) {
+                *shared.active_seek.lock() = Some(Seek {
+                    generation: 0,
+                    target: 0.0,
+                    show_from: 0.0,
+                    origin: SeekOrigin::InternalRecovery {
+                        deadline: Instant::now() - Duration::from_millis(20),
+                    },
+                });
+            }
+            let lane = Lane::new();
+            let cv = Arc::new(Condvar::new());
+            let _consumer = Consumer::new(&lane, &cv);
+            let mut first = make_keyframe_packet(0);
+            first.packet.data = dovi_p5_fixture::keyframe();
+            lane.push(first);
+            lane.push_eof();
+            let mut sink = MockPlatformSink::new(point, false);
+            sink.needs_dovi_profile = true;
+            let frames = Arc::clone(&sink.frames_transitions);
+            let retired = Arc::new(AtomicBool::new(false));
+            run_video_thread(stream, Box::new(sink), lane, cv, Arc::clone(&shared), false, retired);
+
+            assert_eq!(rust_opens(), 0, "{point:?}");
+            assert!(frames.lock().is_empty(), "{point:?}");
+            assert!(!shared.failed.load(Ordering::SeqCst), "{point:?}: sound must play on");
+            let state = shared.state.lock();
+            assert!(state.video.is_none(), "{point:?}");
+            let error = state.error.as_deref().unwrap_or_default();
+            assert!(error.contains("Dolby Vision Profile 5"), "{point:?}: {error}");
+        }
     }
 
     #[test]
