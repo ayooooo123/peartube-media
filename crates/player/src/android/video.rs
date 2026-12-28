@@ -1604,10 +1604,17 @@ fn run_codec_session(
                                 let pts_us = info.presentation_time_us().max(0) as u64;
                                 let pts = Duration::from_micros(pts_us);
                                 let eos = flags & BUFFER_FLAG_END_OF_STREAM != 0;
+                                let due = pts >= present_from && (!eos || size > 0);
+                                // A hidden picture is not ready: decoding goes on, also when paused.
+                                let hidden = due
+                                    && meta.p5.as_mut().is_some_and(|p5| p5.frames.hides(pts_us));
+                                if hidden {
+                                    refuse_lost_p5(meta, mailbox, false);
+                                }
 
                                 if eos {
                                     // Payload-bearing EOS: preserve final picture (C5).
-                                    if size > 0 && pts >= present_from {
+                                    if due && !hidden {
                                         mailbox.publish_picture_ready(meta.current_producer, pts);
                                         held_output = Some(HeldOutput {
                                             buffer: out_buf,
@@ -1625,7 +1632,7 @@ fn run_codec_session(
                                                 ))),
                                             );
                                         }
-                                        finish_p5(meta);
+                                        finish_p5(meta, mailbox);
                                         *accepted_in_flight = false;
                                         if mailbox.is_credit_free_and_empty()
                                             && held_output.is_none()
@@ -1633,8 +1640,8 @@ fn run_codec_session(
                                             mailbox.confirm_eos(meta.current_producer);
                                         }
                                     }
-                                } else if pts < present_from {
-                                    meta.trace_output(pts, "early", None);
+                                } else if !due || hidden {
+                                    meta.trace_output(pts, if hidden { "hidden" } else { "early" }, None);
                                     if let Err(e) = codec.release_output_buffer(out_buf, false) {
                                         mailbox.set_async_error(
                                             meta.current_producer,
@@ -1772,7 +1779,7 @@ fn run_codec_session(
                         ),
                     }
                     if is_eos {
-                        finish_p5(meta);
+                        finish_p5(meta, mailbox);
                         *accepted_in_flight = false;
                         if mailbox.is_credit_free_and_empty() {
                             mailbox.confirm_eos(producer);
@@ -1910,7 +1917,7 @@ fn show_at(
 ) -> Result<(), String> {
     if let Some(p5) = &mut meta.p5 {
         let Some(params) = p5.frames.take(pts.as_micros() as u64) else {
-            // No RPU yet, so its colours are not known.
+            // Its colours are not known.
             return codec
                 .release_output_buffer(buffer, false)
                 .map_err(|e| format!("{e:?}"));
@@ -1922,8 +1929,18 @@ fn show_at(
         .map_err(|e| format!("{e:?}"))
 }
 
+/// Refuses the video when the colours of its Profile 5 pictures are lost. Not a fallback: that waits for the next
+/// keyframe, and an old picture stays on screen until then.
+fn refuse_lost_p5(meta: &CodecMeta, mailbox: &VideoMailbox, ended: bool) {
+    if meta.p5.as_ref().is_some_and(|p5| p5.frames.colour_lost(ended)) {
+        video_log("dv profile=5: the stream's colour data cannot be used; refused");
+        mailbox.set_async_error(meta.current_producer, VideoError::Unsupported);
+    }
+}
+
 /// Puts the last Profile 5 pictures on screen before the end of the stream is reported.
-fn finish_p5(meta: &mut CodecMeta) {
+fn finish_p5(meta: &mut CodecMeta, mailbox: &VideoMailbox) {
+    refuse_lost_p5(meta, mailbox, true);
     if let Some(p5) = &mut meta.p5
         && let Err(e) = p5.gpu.finish(Duration::from_millis(100))
     {

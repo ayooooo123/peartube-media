@@ -2491,6 +2491,15 @@ fn video_decoder_failed(shared: &SharedState, params: &CodecParameters, error: o
     }
 }
 
+/// The platform decoder refused the stream after its last packet: no packet is left for another decoder.
+fn refused_at_end(session: &VideoSession, shared: &SharedState, stream: &StreamInfo) -> PhaseStep {
+    match make_decoder(&shared.ctx, &stream.params) {
+        Ok(_) => set_error(shared, "the video decoder refused the stream at its end".into()),
+        Err(e) => video_decoder_failed(shared, &session.params, e),
+    }
+    PhaseStep::Return
+}
+
 /// Retires only the video stream, as for unsupported audio: the warning
 /// stays in `State.error` and decodable audio plays on. Consumer/Live
 /// teardown releases its queue and readiness hold.
@@ -6220,6 +6229,9 @@ fn step_video_phase(
                         None => return PhaseStep::Return,
                     }
                 }
+                Poll::Ready(Err(VideoError::Unsupported)) if session.target_compressed => {
+                    return refused_at_end(session, shared, stream);
+                }
                 Poll::Ready(Err(e)) => {
                     set_error(shared, format!("video sink error during finish: {e}"));
                     return PhaseStep::Return;
@@ -6249,6 +6261,9 @@ fn step_video_phase(
                         }
                         None => PhaseStep::Return,
                     }
+                }
+                FinishPoll::Err(_, VideoError::Unsupported) if session.target_compressed => {
+                    refused_at_end(session, shared, stream)
                 }
                 FinishPoll::Err(_, e) => {
                     set_error(shared, format!("video sink poll_finish failed: {e}"));
@@ -8350,6 +8365,8 @@ mod platform_sw_fallback_tests {
         WhileFinishing,
         AfterFinish,
         FatalAfterFinish,
+        RefusedOnFinish,
+        RefusedWhileFinishing,
     }
 
     struct MockPlatformSink {
@@ -8444,6 +8461,10 @@ mod platform_sw_fallback_tests {
                             FailurePoint::OnSecondTransition if self.finishing => {
                                 // Allow the outer transition. Fail only inside SinkFinish.
                                 self.hw_behavior = FailurePoint::WhileFinishing;
+                            }
+                            FailurePoint::RefusedWhileFinishing if self.finishing => {
+                                // As above: the outer transition passes, the one inside SinkFinish does not.
+                                self.hw_behavior = FailurePoint::TransitionUnsupported;
                             }
                             FailurePoint::AfterInput if self.pushed_packets.load(Ordering::SeqCst) > 0 => {
                                 self.hw_behavior = FailurePoint::Healthy;
@@ -8595,7 +8616,10 @@ mod platform_sw_fallback_tests {
                 FailurePoint::OnFinish => Poll::Ready(Err(VideoError::Sink(SinkError::Fallback(
                     "decoder failed during drain".into(),
                 )))),
-                FailurePoint::WhileFinishing | FailurePoint::OnSecondTransition => Poll::Pending,
+                FailurePoint::RefusedOnFinish => Poll::Ready(Err(VideoError::Unsupported)),
+                FailurePoint::WhileFinishing
+                | FailurePoint::OnSecondTransition
+                | FailurePoint::RefusedWhileFinishing => Poll::Pending,
                 _ => Poll::Ready(Ok(())),
             }
         }
@@ -9153,6 +9177,31 @@ mod platform_sw_fallback_tests {
                 Event::Error(e) => panic!("{point:?}: {e}"),
                 Event::Changed => unreachable!(),
             }
+        }
+    }
+
+    #[test]
+    fn a_profile5_refusal_at_the_end_names_the_profile_and_keeps_the_sound() {
+        use crate::headers::codec::dovi_p5_fixture;
+        for point in [FailurePoint::RefusedOnFinish, FailurePoint::RefusedWhileFinishing] {
+            let (mut stream, shared) = make_video_stream_and_shared(false);
+            stream.params.extradata = dovi_p5_fixture::hvcc();
+            let lane = Lane::new();
+            let cv = Arc::new(Condvar::new());
+            let _consumer = Consumer::new(&lane, &cv);
+            let mut first = make_keyframe_packet(0);
+            first.packet.data = dovi_p5_fixture::keyframe();
+            lane.push(first);
+            lane.push_eof();
+            let mut sink = MockPlatformSink::new(point, false);
+            sink.needs_dovi_profile = true;
+            let retired = Arc::new(AtomicBool::new(false));
+            run_video_thread(stream, Box::new(sink), lane, cv, Arc::clone(&shared), false, retired);
+            assert!(!shared.failed.load(Ordering::SeqCst), "{point:?}: sound must play on");
+            let state = shared.state.lock();
+            assert!(state.video.is_none(), "{point:?}");
+            let error = state.error.as_deref().unwrap_or_default();
+            assert!(error.contains("Dolby Vision Profile 5"), "{point:?}: {error}");
         }
     }
 
