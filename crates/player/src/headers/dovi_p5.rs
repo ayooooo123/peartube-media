@@ -62,6 +62,9 @@ pub struct P5Curve {
     pub pieces: Vec<P5Piece>,
 }
 
+/// Hidden pictures in a row before the video is refused: one second of film.
+const MAX_UNKNOWN: u32 = 24;
+
 /// All that one frame's colour conversion needs. Matrices are row-major.
 #[derive(Clone, Debug, PartialEq)]
 pub struct P5Params {
@@ -89,21 +92,45 @@ pub struct P5Frames {
     tracker: P5Tracker,
     last: Option<Arc<P5Params>>,
     queued: BTreeMap<u64, Arc<P5Params>>,
+    /// Pictures in a row that were due and stayed hidden.
+    hidden: u32,
+    /// Whether a picture that was due had a known colour.
+    shown: bool,
 }
 
 impl P5Frames {
-    /// Takes the packet queued at `stamp`. A picture without a usable RPU gets the one before it.
+    /// Takes the packet queued at `stamp`. A picture without an RPU gets the one before it. After an RPU that
+    /// cannot be used, the one before may belong to another scene: no picture has a colour until a good RPU.
     pub(crate) fn queue(&mut self, packet: &[u8], framing: Framing, stamp: u64) {
-        let params = extract_nals(packet, framing)
+        let rpu = extract_nals(packet, framing)
             .into_iter()
-            .find(|nal| nal.first().is_some_and(|b| (b >> 1) & 0x3F == 62))
-            .and_then(|nal| self.tracker.frame_params(nal));
-        if let Some(params) = params {
-            self.last = Some(Arc::new(params));
+            .find(|nal| nal.first().is_some_and(|b| (b >> 1) & 0x3F == 62));
+        if let Some(nal) = rpu {
+            self.last = self.tracker.frame_params(nal).map(Arc::new);
         }
         if let Some(params) = &self.last {
             self.queued.insert(stamp, params.clone());
         }
+    }
+
+    /// Whether the picture that came out with `stamp`, and is due, must stay hidden: its colour is not known.
+    /// Ask once for each picture. A hidden one must not be reported as ready.
+    pub fn hides(&mut self, stamp: u64) -> bool {
+        let known = self.queued.contains_key(&stamp);
+        self.shown |= known;
+        self.hidden = if known {
+            0
+        } else {
+            self.hidden.saturating_add(1)
+        };
+        !known
+    }
+
+    /// Whether the video must be refused. Hidden pictures leave an old one on the screen while the time goes on,
+    /// so that must end: after `MAX_UNKNOWN` in a row, or at the end of a stream that showed none since its start
+    /// or the last seek.
+    pub fn colour_lost(&self, ended: bool) -> bool {
+        self.hidden >= MAX_UNKNOWN || (ended && self.hidden > 0 && !self.shown)
     }
 
     /// The parameters of the picture that came out with `stamp`. Earlier ones are gone: the decoder
@@ -126,13 +153,16 @@ pub struct P5Tracker {
 
 impl P5Tracker {
     /// Takes the frame's HEVC `NAL_UNSPEC62` in decode order. None when the frame's colour is not known.
+    /// A malformed RPU also clears the state: what it was to store is not known, so no later RPU may refer to it.
     pub fn frame_params(&mut self, nal: &[u8]) -> Option<P5Params> {
-        if nal.len() < 3 || ((nal[0] >> 1) & 0x3F) != 62 {
+        let parsed = (nal.len() >= 3 && (nal[0] >> 1) & 0x3F == 62)
+            .then(|| dovi_rpu::parse_rpu_rbsp(&dovi_rpu::unescape_rbsp(&nal[2..])))
+            .flatten();
+        let Some(parsed) = parsed else {
+            *self = Self::default();
             return None;
-        }
-        self.apply(dovi_rpu::parse_rpu_rbsp(&dovi_rpu::unescape_rbsp(
-            &nal[2..],
-        ))?)
+        };
+        self.apply(parsed)
     }
 
     fn apply(&mut self, parsed: ParsedRpu) -> Option<P5Params> {
@@ -504,6 +534,162 @@ mod tests {
         assert!(frames.take(30).is_some());
         assert_eq!(frames.queued.keys().copied().collect::<Vec<_>>(), [40]);
         assert!(frames.take(40).is_some() && frames.queued.is_empty());
+    }
+
+    fn fixture_rpu() -> ParsedRpu {
+        dovi_rpu::parse_rpu_rbsp(&dovi_rpu::unescape_rbsp(&fixture_nal()[2..]))
+            .expect("fixture parses")
+    }
+
+    fn packet(nal: &[u8]) -> Vec<u8> {
+        [&[0, 0, 0, 1][..], nal].concat()
+    }
+
+    /// The RPU of the second half of a test clip that froze on a phone. Its curves and matrices can be read and
+    /// its CRC is right, but the alignment bits before its extension blocks are not zero. FFmpeg 9 refuses it too.
+    fn malformed_nal() -> Vec<u8> {
+        let hex: String = include_str!("../../tests/fixtures/dovi-p5-bad-alignment-rpu.hex")
+            .split_whitespace()
+            .collect();
+        (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn malformed() -> Vec<u8> {
+        packet(&malformed_nal())
+    }
+
+    /// A good RPU of another scene.
+    fn other_scene() -> Vec<u8> {
+        let mut rpu = fixture_rpu();
+        let curve = dovi_rpu::ComponentCurve::identity_p81_for(&rpu.header);
+        rpu.mapping.as_mut().expect("fixture has curves").curves =
+            [curve.clone(), curve.clone(), curve];
+        packet(&rpu.encode_hevc_unspec62_nal())
+    }
+
+    const NO_RPU: [u8; 7] = [0, 0, 0, 1, 1 << 1, 1, 0x80];
+
+    /// Plays `count` pictures from `at` on. Gives how many were shown.
+    fn play(frames: &mut P5Frames, packet: &[u8], at: u64, count: u32) -> u32 {
+        (at..at + u64::from(count))
+            .filter(|&stamp| {
+                frames.queue(packet, Framing::AnnexB, stamp);
+                let hidden = frames.hides(stamp);
+                assert_eq!(frames.take(stamp).is_none(), hidden, "{stamp}");
+                !hidden
+            })
+            .count() as u32
+    }
+
+    #[test]
+    fn the_parser_refuses_only_the_alignment_of_the_malformed_rpu() {
+        let rbsp = dovi_rpu::unescape_rbsp(&malformed_nal()[2..]);
+        let crc = rbsp.len() - 5;
+        assert_eq!(rbsp[crc + 4], 0x80);
+        assert_eq!(
+            dovi_rpu::dovi_crc32(&rbsp[1..crc]).to_be_bytes(),
+            rbsp[crc..crc + 4]
+        );
+        assert!(dovi_rpu::parse_rpu_rbsp(&rbsp).is_none());
+    }
+
+    #[test]
+    fn a_malformed_rpu_never_leaves_the_colour_of_the_scene_before() {
+        let mut frames = P5Frames::default();
+        frames.queue(&packet(&fixture_nal()), Framing::AnnexB, 0);
+        frames.queue(&malformed(), Framing::AnnexB, 1);
+        frames.queue(&NO_RPU, Framing::AnnexB, 2);
+        assert_eq!(*frames.take(0).unwrap(), fixture());
+        assert!(frames.take(1).is_none(), "malformed");
+        assert!(
+            frames.take(2).is_none(),
+            "an absent RPU must not bring the old colour back"
+        );
+
+        frames.queue(&other_scene(), Framing::AnnexB, 3);
+        frames.queue(&NO_RPU, Framing::AnnexB, 4);
+        let shown = frames.take(3).expect("a good RPU ends the gap");
+        assert_ne!(*shown, fixture());
+        assert_eq!(
+            frames.take(4).expect("an absent RPU repeats a good one"),
+            shown
+        );
+    }
+
+    #[test]
+    fn a_malformed_rpu_clears_the_curves_that_a_later_rpu_would_reuse() {
+        let mut reuse = fixture_rpu();
+        reuse.mapping = None;
+        reuse.header.use_prev_vdr_rpu_flag = true;
+        reuse.header.prev_vdr_rpu_id = 0;
+        let reuse = packet(&reuse.encode_hevc_unspec62_nal());
+        let mut frames = P5Frames::default();
+        frames.queue(&packet(&fixture_nal()), Framing::AnnexB, 0);
+        frames.queue(&reuse, Framing::AnnexB, 1);
+        assert_eq!(*frames.take(1).expect("a valid reuse"), fixture());
+        frames.queue(&malformed(), Framing::AnnexB, 2);
+        frames.queue(&reuse, Framing::AnnexB, 3);
+        assert!(frames.take(3).is_none());
+    }
+
+    /// Scene A is good and scene B is malformed. A seek or a reopen starts with new state.
+    #[test]
+    fn a_scene_without_known_colour_is_refused_after_each_seek_and_at_the_cut() {
+        let (a, b) = (packet(&fixture_nal()), malformed());
+        for (start, packet, shown, lost) in [
+            ("early", &a, MAX_UNKNOWN, false),
+            ("forward", &b, 0, true),
+            ("backward", &a, MAX_UNKNOWN, false),
+            ("reopen, then forward", &b, 0, true),
+        ] {
+            let mut frames = P5Frames::default();
+            assert_eq!(play(&mut frames, packet, 0, MAX_UNKNOWN), shown, "{start}");
+            assert_eq!(frames.colour_lost(false), lost, "{start}");
+        }
+        let mut cut = P5Frames::default();
+        assert_eq!(play(&mut cut, &a, 0, 240), 240);
+        assert_eq!(play(&mut cut, &b, 240, MAX_UNKNOWN - 1), 0);
+        assert!(!cut.colour_lost(false), "too early");
+        assert_eq!(play(&mut cut, &b, 263, 1), 0);
+        assert!(cut.colour_lost(false), "across the cut");
+    }
+
+    #[test]
+    fn a_seek_that_shows_nothing_before_the_end_is_refused() {
+        let good = packet(&fixture_nal());
+        let mut frames = P5Frames::default();
+        play(&mut frames, &malformed(), 0, 3);
+        assert!(!frames.colour_lost(false) && frames.colour_lost(true));
+        // Good pictures before the target of the seek are not due, so they do not count as shown.
+        let mut frames = P5Frames::default();
+        for stamp in 0..5 {
+            frames.queue(&good, Framing::AnnexB, stamp);
+        }
+        play(&mut frames, &malformed(), 5, 3);
+        assert!(frames.colour_lost(true));
+        // Something was shown, or nothing was due.
+        let mut frames = P5Frames::default();
+        assert!(!frames.colour_lost(true));
+        play(&mut frames, &good, 0, 1);
+        play(&mut frames, &malformed(), 1, 3);
+        assert!(!frames.colour_lost(true));
+    }
+
+    #[test]
+    fn valid_streams_and_short_damage_are_never_refused() {
+        let mut frames = P5Frames::default();
+        let most = MAX_UNKNOWN - 1;
+        assert_eq!(play(&mut frames, &malformed(), 0, most), 0);
+        assert_eq!(play(&mut frames, &packet(&fixture_nal()), 23, 1), 1);
+        assert_eq!(play(&mut frames, &malformed(), 24, most), 0);
+        assert!(!frames.colour_lost(false) && !frames.colour_lost(true));
+        // One RPU and then none: each picture repeats it.
+        assert_eq!(play(&mut frames, &other_scene(), 47, 1), 1);
+        assert_eq!(play(&mut frames, &NO_RPU, 48, 200), 200);
+        assert!(!frames.colour_lost(true));
     }
 
     #[test]
