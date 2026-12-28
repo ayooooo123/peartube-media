@@ -4423,6 +4423,11 @@ impl VideoSession {
         if !self.target_compressed || self.platform_sw_rescue_used {
             return false;
         }
+        // No platform software decoder shows Profile 5 in its right colours. Waiting for one that
+        // cannot come ended in a generic timeout, which hid the reason from the app.
+        if crate::headers::codec::is_dovi_profile5(&self.params) {
+            return false;
+        }
         if !sink.prefer_software_decoder(true) {
             return false;
         }
@@ -9162,6 +9167,39 @@ mod platform_sw_fallback_tests {
             let error = state.error.as_deref().unwrap_or_default();
             assert!(error.contains("Dolby Vision Profile 5"), "{point:?}: {error}");
         }
+    }
+
+    #[test]
+    fn a_silent_profile5_decoder_is_refused_without_a_software_retry() {
+        use crate::headers::codec::dovi_p5_fixture;
+        let (mut stream, shared) = make_video_stream_and_shared(false);
+        stream.params.extradata = dovi_p5_fixture::hvcc();
+        *shared.active_seek.lock() = Some(Seek {
+            generation: 0,
+            target: 0.0,
+            show_from: 0.0,
+            origin: SeekOrigin::InternalRecovery {
+                deadline: Instant::now() - Duration::from_millis(20),
+            },
+        });
+        let lane = Lane::new();
+        let cv = Arc::new(Condvar::new());
+        let _consumer = Consumer::new(&lane, &cv);
+        let mut first = make_keyframe_packet(0);
+        first.packet.data = dovi_p5_fixture::keyframe();
+        lane.push(first);
+        lane.push_eof();
+        let mut sink = MockPlatformSink::new(FailurePoint::SilentTimeout, false);
+        sink.needs_dovi_profile = true;
+        let software_requests = Arc::clone(&sink.prefer_sw_calls);
+        let retired = Arc::new(AtomicBool::new(false));
+        run_video_thread(stream, Box::new(sink), lane, cv, Arc::clone(&shared), false, retired);
+        assert_eq!(software_requests.load(Ordering::SeqCst), 0);
+        assert!(!shared.failed.load(Ordering::SeqCst), "sound must play on");
+        let state = shared.state.lock();
+        assert!(state.video.is_none());
+        let error = state.error.as_deref().unwrap_or_default();
+        assert!(error.contains("Dolby Vision Profile 5"), "{error}");
     }
 
     #[test]
