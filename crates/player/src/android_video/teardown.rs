@@ -1,39 +1,49 @@
 //! The order in which a platform decoder and its surface are given back.
 
-/// A started decoder. Dropping it deletes it, and returns only when the
-/// decoder has let go of its surface.
+/// A started decoder. Dropping it deletes it.
 pub(crate) trait Decoder {
     type Error: std::fmt::Debug;
     fn stop(&self) -> Result<(), Self::Error>;
 }
 
-/// The right to draw into one surface. Dropping it without `release` says that
-/// the surface may still be in use, and holds it for good.
+/// The right to draw into one surface. Dropping it without `release` or
+/// `retire` holds the surface for good.
 pub(crate) trait Lease {
+    /// Nothing uses the surface any more: another decoder may take it.
     fn release(self);
+    /// The surface may still be in use: no decoder may take it again, but its
+    /// owner may replace it with a new one.
+    fn retire(self);
 }
 
-/// Stops and deletes the decoder, drops the window, then releases the surface.
+/// Stops and deletes the decoder, drops the window, then gives the surface back.
 ///
-/// A decoder that has reported an error always refuses `stop`: Android answers
-/// at once and leaves the shutdown to the delete. So a refused `stop` says
-/// nothing about the surface, and the delete is the proof. A delete that hangs
-/// or panics never reaches the release, and the surface stays held.
+/// A decoder that has reported an error refuses `stop`. Its delete is no proof
+/// that it let go of the surface: Android can finish the shutdown later, on a
+/// thread of its own, and hides that from the caller. So that surface is
+/// retired, not released. A delete that hangs or panics does neither, and the
+/// surface stays held.
 pub(crate) fn give_back<D: Decoder, W, L: Lease>(
     decoder: Option<D>,
     window: &mut Option<W>,
     lease: &mut Option<L>,
 ) {
+    let mut stopped = true;
     if let Some(decoder) = decoder {
         if let Err(e) = decoder.stop() {
-            eprintln!("[peartube-android] codec stop failed: {e:?}; deleting it");
+            eprintln!("[peartube-android] codec stop failed: {e:?}; retiring its surface");
+            stopped = false;
         }
         // The decoder can draw through `window`, so it goes first.
         drop(decoder);
     }
     drop(window.take());
     if let Some(lease) = lease.take() {
-        lease.release();
+        if stopped {
+            lease.release();
+        } else {
+            lease.retire();
+        }
     }
 }
 
@@ -75,17 +85,21 @@ mod tests {
 
     struct Surface<'a> {
         log: &'a Log,
-        released: bool,
+        given_back: bool,
     }
     impl Lease for Surface<'_> {
         fn release(mut self) {
-            self.released = true;
+            self.given_back = true;
             self.log.borrow_mut().push("surface free");
+        }
+        fn retire(mut self) {
+            self.given_back = true;
+            self.log.borrow_mut().push("surface retired");
         }
     }
     impl Drop for Surface<'_> {
         fn drop(&mut self) {
-            if !self.released {
+            if !self.given_back {
                 self.log.borrow_mut().push("surface held");
             }
         }
@@ -95,15 +109,15 @@ mod tests {
         let log = Log::default();
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let mut window = Some(Window(&log));
-            let mut lease = Some(Surface { log: &log, released: false });
+            let mut lease = Some(Surface { log: &log, given_back: false });
             give_back(Some(Codec { log: &log, failed, delete_panics }), &mut window, &mut lease);
         }));
         log.into_inner()
     }
 
     #[test]
-    fn a_failed_decoder_gives_its_surface_back_once_it_is_deleted() {
-        assert_eq!(run(true, false), ["stop", "delete", "window", "surface free"]);
+    fn a_failed_decoder_retires_its_surface_once_it_is_deleted() {
+        assert_eq!(run(true, false), ["stop", "delete", "window", "surface retired"]);
     }
 
     #[test]

@@ -630,6 +630,24 @@ impl SurfaceBindingLease {
     }
 }
 
+impl crate::android_video::teardown::Lease for SurfaceBindingLease {
+    fn release(self) {
+        self.release_healthy();
+    }
+
+    fn retire(self) {
+        {
+            let mut state = self.binding.state.lock();
+            if let BindingPhase::Active { lease_holder } = *state {
+                *state = BindingPhase::Retiring { lease_holder };
+            }
+        }
+        // The backend is not told, so a film that still wants this surface is
+        // refused at once and does not wait for another one.
+        self.release_healthy();
+    }
+}
+
 impl Drop for SurfaceBindingLease {
     fn drop(&mut self) {
         if !self.released {
@@ -648,6 +666,60 @@ impl Drop for SurfaceBindingLease {
                 cb();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod teardown_tests {
+    use super::*;
+    use crate::android_video::teardown::{give_back, Decoder};
+    use std::time::{Duration, Instant};
+
+    /// Its delete returns, and says nothing about a shutdown that still runs.
+    struct Codec {
+        stops: bool,
+    }
+    impl Decoder for Codec {
+        type Error = &'static str;
+        fn stop(&self) -> Result<(), &'static str> {
+            if self.stops { Ok(()) } else { Err("the codec already failed") }
+        }
+    }
+
+    fn binding_after(id: u64, stops: bool) -> Arc<SurfaceBinding> {
+        let registry = SurfaceRegistry::global();
+        let slot = registry.install_test_binding(SurfaceId(id)).expect("free slot");
+        let binding = registry.binding_at_slot(slot).expect("installed binding");
+        let mut lease = Some(binding.try_acquire_lease().expect("first decoder"));
+        give_back(Some(Codec { stops }), &mut Some(()), &mut lease);
+        binding
+    }
+
+    fn retires(binding: &Arc<SurfaceBinding>) -> bool {
+        let retirement = binding.retire();
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            match retirement.poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(result) => return result.is_ok(),
+                Poll::Pending if Instant::now() > end => return false,
+                Poll::Pending => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_stop_keeps_the_surface_from_a_second_decoder_and_lets_it_retire() {
+        let binding = binding_after(20_001, false);
+        assert!(binding.try_acquire_lease().is_err(), "a second decoder got the surface");
+        assert!(retires(&binding), "the app never hears that it may replace the surface");
+    }
+
+    #[test]
+    fn a_good_stop_gives_the_surface_to_the_next_decoder() {
+        let binding = binding_after(20_002, true);
+        let next = binding.try_acquire_lease().expect("the next decoder");
+        next.release_healthy();
+        assert!(retires(&binding));
     }
 }
 
@@ -1185,14 +1257,25 @@ impl SurfaceRegistry {
         for slot in &mut inner.slots {
             let free = match slot {
                 SlotState::Reserved {
-                    global_ref, pending_window, rollback, cleanup_ticket, ..
+                    #[cfg(target_os = "android")]
+                    global_ref,
+                    #[cfg(target_os = "android")]
+                    pending_window,
+                    #[cfg(target_os = "android")]
+                    rollback,
+                    cleanup_ticket,
+                    ..
                 } => {
-                    matches!(cleanup_ticket.as_ref().map(OwnerTicket::poll), Some(Poll::Ready(Ok(()))))
+                    let cleaned =
+                        matches!(cleanup_ticket.as_ref().map(OwnerTicket::poll), Some(Poll::Ready(Ok(()))));
+                    #[cfg(target_os = "android")]
+                    let cleaned = cleaned
                         && global_ref.is_none()
                         && pending_window.is_none()
                         && rollback.as_ref().is_none_or(|cell| {
                             cell.lock().as_ref().is_none_or(ReservedRollback::is_empty)
-                        })
+                        });
+                    cleaned
                 }
                 _ => false,
             };
@@ -1272,6 +1355,7 @@ pub(crate) fn owner_capacity_changed() {
     }
 
     // Retry reserved rollbacks that still own natives without a ticket.
+    #[cfg(target_os = "android")]
     {
         let mut to_arm = Vec::new();
         {
@@ -1285,33 +1369,21 @@ pub(crate) fn owner_capacity_changed() {
                     cleanup_ticket: None,
                 } = slot
                 {
-                    #[cfg(target_os = "android")]
+                    let payload_pending = rollback
+                        .as_ref()
+                        .map(|c| c.lock().is_some())
+                        .unwrap_or(false);
+                    if global_ref.is_some()
+                        || pending_window.is_some()
+                        || payload_pending
                     {
-                        let payload_pending = rollback
-                            .as_ref()
-                            .map(|c| c.lock().is_some())
-                            .unwrap_or(false);
-                        if global_ref.is_some()
-                            || pending_window.is_some()
-                            || payload_pending
-                        {
-                            to_arm.push((idx, *id));
-                        }
-                    }
-                    #[cfg(not(target_os = "android"))]
-                    {
-                        let _ = (idx, id, global_ref, pending_window, rollback);
+                        to_arm.push((idx, *id));
                     }
                 }
             }
         }
-        #[cfg(target_os = "android")]
         for (idx, id) in to_arm {
             registry.arm_reserved_rollback(idx, id);
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            let _ = to_arm;
         }
     }
 
@@ -1558,6 +1630,7 @@ pub(crate) fn yuv420p_planes_valid_for_yv12(
 /// alignment, source spans, and destination capacity up front. If the locked buffer is `YV12`
 /// with mismatched gralloc dimensions, fills neutral black `(Y=16, V=128, U=128)` before returning
 /// `false` so `unlockAndPost` never exposes uninitialized memory prior to `RGBA` fallback.
+#[cfg(target_os = "android")]
 pub(crate) fn write_yv12_locked_guard(
     guard: &mut ndk::native_window::NativeWindowBufferLockGuard<'_>,
     w: u32,

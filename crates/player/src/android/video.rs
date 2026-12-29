@@ -1206,12 +1206,6 @@ impl crate::android_video::teardown::Decoder for CodecSession {
     }
 }
 
-impl crate::android_video::teardown::Lease for SurfaceBindingLease {
-    fn release(self) {
-        self.release_healthy();
-    }
-}
-
 impl CodecSession {
     fn can_reuse(
         &self,

@@ -65,6 +65,11 @@ pub use subs_render::FontOptions;
 
 #[cfg(target_os = "android")]
 pub mod android;
+/// The surface states need no Android call, so host tests run them too.
+#[cfg(all(test, not(target_os = "android")))]
+#[allow(dead_code)]
+#[path = "android/surface.rs"]
+mod android_surface;
 #[cfg(target_os = "android")]
 pub use android::AndroidBackend;
 
