@@ -356,9 +356,10 @@ impl Stream {
         let is_set = |nal: &&[u8]| (VPS..=PPS).contains(&kind(nal));
         let is_aud = |nal: &&[u8]| kind(nal) == AUD;
         let own = nals.iter().take_while(|nal| !is_picture(nal));
-        // Two sets without a readable ID may differ.
-        let same_id = |a: &[u8], b: &[u8]| set_id(a).is_some_and(|id| set_id(b) == Some(id));
-        let same = |a: &[u8], b: &[u8]| a == b || (kind(a), kind(b)) == (AUD, AUD) || same_id(a, b);
+        // Without both IDs the picture's own NAL unit counts for the whole kind.
+        let same = |a: &[u8], b: &[u8]| {
+            kind(a) == kind(b) && set_id(a).zip(set_id(b)).is_none_or(|(a, b)| a == b)
+        };
         let pending: Vec<&[u8]> = self
             .pending
             .iter()
@@ -372,8 +373,8 @@ impl Stream {
         let header = nals.iter().take_while(|nal| is_aud(nal) || is_set(nal)).count();
         // Each set comes after the one it refers to: VPS, SPS, PPS.
         let rank = |nal: &&[u8]| if is_aud(nal) { 0 } else if is_set(nal) { kind(nal) } else { u8::MAX };
-        // A waiting set before the picture's own of that kind: the later one counts.
-        let mut first: Vec<&[u8]> = pending.into_iter().chain(nals[..header].iter().copied()).collect();
+        // The picture's own come first in each kind: the picture's shape is read from the first SPS.
+        let mut first: Vec<&[u8]> = nals[..header].iter().copied().chain(pending).collect();
         first.sort_by_key(rank);
         let mut data = Vec::new();
         for nal in first.iter().chain(&nals[header..]) {
@@ -700,7 +701,7 @@ mod tests {
         let (old_0, new_0, pps_1) = ((34, 0xC1), (34, 0xC2), (34, 0x51));
         assert_eq!(
             run(vec![(0, false, vec![(32, 1), (33, 2), old_0, pps_1]), (0, true, vec![new_0, (19, 3)])]),
-            [(0, true, vec![(32, 1), (33, 2), pps_1, new_0, (19, 3)])]
+            [(0, true, vec![(32, 1), (33, 2), new_0, pps_1, (19, 3)])]
         );
     }
 
@@ -713,12 +714,24 @@ mod tests {
         );
     }
 
-    /// The IDs of these two SPS cannot be read, so they may differ. The picture's own comes last and counts.
     #[test]
-    fn sets_without_a_readable_id_do_not_replace_each_other() {
+    fn a_waiting_sps_goes_behind_the_pictures_own() {
+        // The ID follows 12 bytes of profile and level.
+        let sps = |id: u8| [[SPS << 1, 1, 1].as_slice(), &[0xFF; 12], &[id]].concat();
+        let (own, waiting, picture) = (sps(0xFF), sps(0x5F), [19 << 1, 1, 3, 0x80]);
+        assert_eq!((set_id(&own), set_id(&waiting)), (Some((SPS, 0)), Some((SPS, 1))));
+        let mut stream = Stream::new(Framing::AnnexB);
+        stream.pending = vec![waiting.clone()];
+        let data = stream.with_pending(&[&own, &picture]).unwrap();
+        assert_eq!(extract_nals(&data, Framing::AnnexB), [&own[..], &waiting, &picture]);
+    }
+
+    /// The IDs of these two SPS cannot be read: the older one must not win.
+    #[test]
+    fn a_waiting_set_without_a_readable_id_gives_way_to_the_pictures_own() {
         assert_eq!(
             run(vec![(0, false, vec![(33, 1)]), (0, true, vec![(33, 2), (19, 3)])]),
-            [(0, true, vec![(33, 1), (33, 2), (19, 3)])]
+            [(0, true, vec![(33, 2), (19, 3)])]
         );
     }
 
