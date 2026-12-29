@@ -12,4 +12,5 @@ pub(crate) mod rate;
 pub(crate) mod release;
 pub(crate) mod stamps;
 pub(crate) mod switches;
+pub(crate) mod teardown;
 pub(crate) mod trace;
