@@ -56,11 +56,17 @@ fn seek_from_end(player: &Player, to: Duration) {
     player.play();
 }
 
-/// The pictures that the newest video output showed since its last flush.
-fn shown(backend: &Headless, from: Duration) -> Vec<String> {
+/// How many pictures have been shown so far.
+fn count(backend: &Headless) -> usize {
+    backend.capture().video.iter().map(|v| v.pts.len()).sum()
+}
+
+/// The pictures shown after the first `seen` and after the last flush. A
+/// restarted pipeline has a new output, which records no flush of its own.
+fn shown(backend: &Headless, seen: usize, from: Duration) -> Vec<String> {
     let capture = backend.capture();
-    let video = capture.video.last().expect("a video output");
-    let start = video.flushes.last().copied().unwrap_or(0);
+    let Some(video) = capture.video.last() else { return Vec::new() };
+    let start = video.flushes.last().copied().unwrap_or(0).max(seen);
     video.pts.iter().zip(&video.frame_md5).skip(start)
         .filter(|(pts, _)| **pts >= from).map(|(_, md5)| md5.clone()).collect()
 }
@@ -74,9 +80,10 @@ fn a_seek_after_the_end_plays_to_a_second_end() {
     wait_ended(&player, &rx);
     for second in [1, 0] {
         let target = Duration::from_secs(second);
+        let seen = count(&backend);
         seek_from_end(&player, target);
         wait_ended(&player, &rx);
-        assert_eq!(shown(&backend, target), full[second as usize * 25..], "from {second} s");
+        assert_eq!(shown(&backend, seen, target), full[second as usize * 25..], "from {second} s");
     }
 }
 
@@ -87,9 +94,10 @@ fn a_seek_to_the_exact_end_ends_again_and_leaves_the_player_usable() {
     wait_ended(&player, &rx);
     seek_from_end(&player, player.state().duration.expect("a duration"));
     wait_ended(&player, &rx);
+    let seen = count(&backend);
     seek_from_end(&player, Duration::ZERO);
     wait_ended(&player, &rx);
-    assert_eq!(shown(&backend, Duration::ZERO).len(), 50);
+    assert_eq!(shown(&backend, seen, Duration::ZERO).len(), 50);
 }
 
 #[test]
@@ -97,6 +105,7 @@ fn a_paused_seek_after_the_end_waits_for_play() {
     let path = make("paused", 2, 2);
     let (player, backend, rx) = open(&path, false);
     wait_ended(&player, &rx);
+    let seen = count(&backend);
     player.pause();
     player.seek(Duration::from_secs(1));
     let state = player.state();
@@ -105,7 +114,7 @@ fn a_paused_seek_after_the_end_waits_for_play() {
     assert!(!player.state().ended, "a paused playback does not end");
     player.play();
     wait_ended(&player, &rx);
-    assert_eq!(shown(&backend, Duration::from_secs(1)).len(), 25);
+    assert_eq!(shown(&backend, seen, Duration::from_secs(1)).len(), 25);
 }
 
 /// The picture ends at 1 s and its pipeline leaves; the tone plays on.
@@ -118,15 +127,11 @@ fn a_seek_during_the_audio_tail_brings_the_picture_back() {
         assert!(Instant::now() < deadline, "{:?}", player.state());
         std::thread::sleep(Duration::from_millis(5));
     }
-    let before: usize = backend.capture().video.iter().map(|v| v.pts.len()).sum();
+    let before = count(&backend);
     player.seek(Duration::ZERO);
     wait_ended(&player, &rx);
-    let after: usize = backend.capture().video.iter().map(|v| v.pts.len()).sum();
+    let after = count(&backend);
     assert!(after >= before + 20, "{before} pictures before the seek, {after} after it");
-}
-
-fn last_shown_at(backend: &Headless) -> i64 {
-    backend.capture().video.iter().flat_map(|v| v.shown_at.last().copied()).max().unwrap_or(0)
 }
 
 /// Seeks that arrive while the pipelines are leaving lose no picture.
@@ -134,25 +139,23 @@ fn last_shown_at(backend: &Headless) -> i64 {
 fn seeks_that_race_the_end_lose_nothing() {
     let path = make("race", 1, 1);
     let (player, backend, _rx) = open(&path, false);
+    let mut seen = 0;
     for round in 0..60u64 {
         let deadline = Instant::now() + Duration::from_secs(30);
         // Land around the moment the last picture is shown.
-        while shown(&backend, Duration::ZERO).len() < 25 && !player.state().ended {
+        while shown(&backend, seen, Duration::ZERO).len() < 25 && !player.state().ended {
             assert!(Instant::now() < deadline, "round {round}: {:?}", player.state());
             std::thread::yield_now();
         }
         std::thread::sleep(Duration::from_micros(round * 200));
-        let old = last_shown_at(&backend);
+        seen = count(&backend);
         player.seek(Duration::ZERO);
         while !player.state().ended {
             assert!(Instant::now() < deadline, "round {round}: {:?}", player.state());
             std::thread::yield_now();
         }
-        assert_eq!(shown(&backend, Duration::ZERO).len(), 25, "round {round}");
-        let capture = backend.capture();
-        let video = capture.video.last().unwrap();
-        let first = video.shown_at[video.flushes.last().copied().unwrap_or(0)];
-        assert!(first > old, "round {round}: only pictures from before the seek");
+        assert_eq!(shown(&backend, seen, Duration::ZERO).len(), 25, "round {round}");
+        seen = count(&backend);
         player.seek(Duration::ZERO);
     }
 }

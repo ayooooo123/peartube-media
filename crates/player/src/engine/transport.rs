@@ -105,6 +105,8 @@ pub(super) struct Transport {
     switching_audio: bool,
     #[cfg(test)]
     pub(super) tail_waiter: Option<std::sync::mpsc::Sender<()>>,
+    #[cfg(test)]
+    pub(super) hold: Hold,
     /// Playback ended or failed: the clock stops. Only a user's seek after
     /// the end starts it again.
     done: bool,
@@ -143,6 +145,8 @@ impl Transport {
             switching_audio: false,
             #[cfg(test)]
             tail_waiter: None,
+            #[cfg(test)]
+            hold: Hold::default(),
             done: false,
             running: false,
             seek_gen: 0,
@@ -229,6 +233,39 @@ impl Drop for Live {
         // The last audio sample need not change the clock's run state.
         if pipe == Pipe::Audio {
             self.shared.transport_cv.notify_all();
+        }
+    }
+}
+
+/// Where a test can hold an engine thread.
+#[cfg(test)]
+pub(super) enum At<'a> {
+    /// The video thread has played its lane and is about to leave.
+    VideoLeaves,
+    /// The demux loop is about to ask whether every pipeline has left.
+    Drained {
+        video_left: &'a dyn Fn() -> bool,
+        subtitles_left: bool,
+    },
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(super) struct Hold(pub(super) Option<Arc<dyn Fn(&SharedState, At<'_>) + Send + Sync>>);
+
+#[cfg(test)]
+impl std::fmt::Debug for Hold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hold")
+    }
+}
+
+#[cfg(test)]
+impl SharedState {
+    pub(super) fn hold(&self, at: At<'_>) {
+        let hold = self.transport.lock().hold.clone();
+        if let Some(hold) = hold.0 {
+            hold(self, at);
         }
     }
 }

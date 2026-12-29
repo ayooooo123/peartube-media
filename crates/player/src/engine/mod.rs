@@ -42,6 +42,8 @@ mod transport;
 use transport::{Due, Live, Pipe, Preroll, Transport};
 
 #[cfg(test)]
+mod seek_after_end_tests;
+#[cfg(test)]
 mod subtitle_tests;
 
 #[derive(Debug, thiserror::Error)]
@@ -1588,7 +1590,11 @@ fn spawn_video(
         }
         #[cfg(target_os = "ios")]
         crate::clock::request_qos(false);
+        #[cfg(test)]
+        let held = Arc::clone(&shared);
         run_video_thread(stream, sink, lane, demux_cv, shared, realtime, retired);
+        #[cfg(test)]
+        held.hold(transport::At::VideoLeaves);
     })
 }
 
@@ -1938,6 +1944,11 @@ fn run_demux_loop(run: &mut Run<'_>) {
             // and reopens `eof` at the top of this loop. In realtime,
             // subtitles beside video or audio do not hold the end: their
             // last state comes down when those have played (`end_playback`).
+            #[cfg(test)]
+            shared.hold(transport::At::Drained {
+                video_left: &|| run.video_thread.as_ref().is_none_or(|t| t.handle.is_finished()),
+                subtitles_left: run.sub_thread.as_ref().is_none_or(|t| t.handle.is_finished()),
+            });
             let paced = run.options.realtime && (run.video_thread.is_some() || run.audio_thread.is_some());
             let subtitles = run.sub_thread.as_ref().filter(|_| !paced);
             let drained = [run.video_thread.as_ref(), run.audio_thread.as_ref(), subtitles]
