@@ -261,11 +261,13 @@ impl Stream {
     /// The packet with every set in force, each once. `None`: it has them all, or they are not all known.
     /// `before` are its NAL units before the picture. All other bytes stay.
     fn with_sets(&self, data: &[u8], before: &[&[u8]]) -> Option<Vec<u8>> {
-        let sets = self.in_force()?;
+        let mut sets = self.in_force()?;
         let own: Vec<SetId> = before.iter().filter_map(|nal| self.codec.set_id(nal)).collect();
         if sets.iter().all(|(id, _)| own.contains(id)) {
             return None;
         }
+        // The picture's shape is read from the first SPS, so its own sets of a kind stay in front.
+        sets.sort_by_key(|(id, _)| (id.0, own.iter().position(|own| own == id).unwrap_or(usize::MAX)));
         let end = |nal: &[u8]| nal.as_ptr().addr() - data.as_ptr().addr() + nal.len();
         let (delimiters, rest) = before.split_at(before.iter().take_while(|nal| self.codec.is_delimiter(nal)).count());
         let mut from = delimiters.last().map_or(0, |nal| end(nal));
@@ -693,7 +695,7 @@ mod tests {
         assert_eq!(next(&mut *demuxer), at(8, true, &[&sets(1), &[picture(18)]]));
     }
 
-    /// Two groups of sets. The film repeats only group 1, then only one SPS.
+    /// Two groups of sets. The film repeats only group 1, then only one SPS, then both SPS the other way round.
     #[test]
     fn sets_are_kept_by_id_and_come_in_order() {
         let first = [vps(0, 1), sps(0, 1), pps(0, 1), sps(1, 1), pps(1, 1)];
@@ -701,12 +703,49 @@ mod tests {
             at(0, true, &[&first, &[picture(10)]]),
             at(1, true, &[&[vps(0, 1), sps(1, 2), pps(1, 2)], &[picture(11)]]),
             at(2, true, &[&[sps(0, 3)], &[picture(12)]]),
+            at(3, true, &[&[sps(1, 2), sps(0, 3)], &[picture(13)]]),
         ]);
         demuxer.next_packet().unwrap();
-        let second = [vps(0, 1), sps(0, 1), sps(1, 2), pps(0, 1), pps(1, 2)];
+        let second = [vps(0, 1), sps(1, 2), sps(0, 1), pps(1, 2), pps(0, 1)];
         assert_eq!(next(&mut *demuxer), at(1, true, &[&second, &[picture(11)]]));
         let third = [vps(0, 1), sps(0, 3), sps(1, 2), pps(0, 1), pps(1, 2)];
         assert_eq!(next(&mut *demuxer), at(2, true, &[&third, &[picture(12)]]));
+        let fourth = [vps(0, 1), sps(1, 2), sps(0, 3), pps(0, 1), pps(1, 2)];
+        assert_eq!(next(&mut *demuxer), at(3, true, &[&fourth, &[picture(13)]]));
+    }
+
+    /// The film starts with an SPS 0 of 4:3 pixels. A later keyframe has its own SPS 1, of square pixels.
+    #[test]
+    fn a_keyframe_keeps_the_shape_of_its_own_sps() {
+        let h264 = (
+            Codec::H264,
+            vec![vec![0x67, 0x42, 0, 0x1E, 0xDA, 5, 7, 0xEC, 0x38, 2], h264_set(8, 0, 1)],
+            vec![vec![0x67, 0x42, 0, 0x1E, 0x56, 0x81, 0x41, 0xFB, 1, 0, 0x80], h264_set(8, 1, 1)],
+            vec![0x65, 10, 0x80],
+        );
+        // One layer, Main, level 3.1.
+        let hevc_sps = |end: &[u8]| {
+            [[0x42, 1, 1, 1, 0x60, 0, 0, 3, 0, 0xB0, 0, 0, 3, 0, 0, 3, 0, 0x5D].as_slice(), end].concat()
+        };
+        let hevc = (
+            Codec::Hevc,
+            vec![vps(0, 1), hevc_sps(&[0xA0, 0x0A, 8, 0x0F, 0x16, 0x5A, 0xE4, 0x93, 8, 0xC3, 0x80, 8]), pps(0, 1)],
+            vec![hevc_sps(&[0x48, 2, 0x82, 3, 0xC5, 0x96, 0xB9, 0x24, 0xC2, 0x30, 0x10, 2]), pps(1, 1)],
+            picture(10),
+        );
+        for (codec, first, own, idr) in [h264, hevc] {
+            let idr = [idr];
+            let packets = vec![at(0, true, &[&first, &idr]), at(1, true, &[&own, &idr])];
+            let mut demuxer = start(fake(codec, empty_record(codec), packets));
+            let params = demuxer.streams()[0].params.clone();
+            for shape in [Some((4, 3)), None] {
+                let packet = demuxer.next_packet().unwrap();
+                let sps_0 = &first[first.len() - 2];
+                assert!(extract_nals(&packet.data, FOUR).contains(&&sps_0[..]), "SPS 0 is there");
+                let found = super::super::aspect::pixel_aspect(&params, &packet.data);
+                assert_eq!(found, Some(shape), "{}", params.codec_id.as_str());
+            }
+        }
     }
 
     #[test]
@@ -848,7 +887,10 @@ mod tests {
                     read[2 * group] = true;
                     let in_force: BTreeMap<SetId, Vec<u8>> =
                         (0..=2 * group).filter(|packet| read[*packet]).flat_map(|packet| parts[packet].to_vec()).collect();
-                    let in_force: Vec<_> = in_force.into_values().collect();
+                    // Those of the keyframe itself come first of their kind.
+                    let mut in_force: Vec<Part> = in_force.into_iter().collect();
+                    in_force.sort_by_key(|(id, _)| (id.0, !parts[2 * group].iter().any(|(own, _)| own == id)));
+                    let in_force = bytes(&in_force);
                     let place = format!("film {film}, order {order:?}, group {group}");
                     demuxer.seek_to(0, 2 * group as i64).unwrap();
                     assert_eq!(next(&mut *demuxer), keyframe(group, &in_force), "{place}");
@@ -1015,7 +1057,7 @@ mod tests {
         let mut demuxer = start(fake(Codec::H264, empty_record(Codec::H264), packets.clone()));
         assert_eq!(next(&mut *demuxer), packets[0]);
         assert_eq!(next(&mut *demuxer), packets[1]);
-        let want = [delimiter, set(7, 0, 1), set(7, 1, 2), set(8, 0, 1), set(8, 1, 1), vec![0x65, 12, 0x80]];
+        let want = [delimiter, set(7, 1, 2), set(7, 0, 1), set(8, 0, 1), set(8, 1, 1), vec![0x65, 12, 0x80]];
         assert_eq!(next(&mut *demuxer), at(2, true, &[&want]));
     }
 
