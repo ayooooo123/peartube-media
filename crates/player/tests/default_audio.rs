@@ -132,9 +132,23 @@ fn a_commentary_or_described_track_is_never_the_default() {
         Audio { flag: Some(0x55AC), ..audio("eng") },
         Audio { name: "Commentary with the director", ..audio("eng") },
         Audio { name: "English Audio Description", ..audio("eng") },
+        Audio { name: "English Audio-Description", ..audio("eng") },
+        Audio { name: "English (AD)", ..audio("eng") },
     ] {
         assert_eq!(plays(&[extra.clone(), film.clone()], &["en"]), Some(1), "{} {:?}", extra.name, extra.flag);
         assert_eq!(plays(&[extra, film.clone(), audio("eng")], &["en"]), Some(2));
+    }
+    for name in ["Adagio", "Radio mix", "Canada"] {
+        assert_eq!(plays(&[film.clone(), Audio { name, ..audio("eng") }], &["en"]), Some(1), "{name}");
+    }
+}
+
+#[test]
+fn a_chosen_track_that_cannot_play_gives_way_to_the_default() {
+    let unknown = Audio { codec: "A_NO_SUCH_CODEC", ..audio("eng") };
+    let film = [audio("hin"), unknown, audio("eng")];
+    for chosen in [1, 9] {
+        assert_eq!(plays_with(&film, &["en"], Some(chosen)), Some(2), "track {chosen}");
     }
 }
 
