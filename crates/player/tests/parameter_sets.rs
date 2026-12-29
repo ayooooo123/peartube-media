@@ -65,8 +65,8 @@ fn find(data: &[u8], what: &[u8]) -> Vec<usize> {
 }
 
 /// 20 seconds with a keyframe every 2 seconds. The header gets no sets, and every keyframe but the first gets
-/// filler data in place of its sets.
-fn clip(codec: Codec, name: &str) -> PathBuf {
+/// filler data in place of its sets. Returns the sets too.
+fn clip(codec: Codec, name: &str) -> (PathBuf, Vec<Vec<u8>>) {
     let path = std::env::temp_dir().join(format!("parameter_sets_{}_{name}.mkv", std::process::id()));
     let (encoder, option) = if codec == Codec::Hevc { ("libx265", "-x265-params") } else { ("libx264", "-x264-params") };
     let status = Command::new(refcheck::system_ffmpeg())
@@ -105,24 +105,24 @@ fn clip(codec: Codec, name: &str) -> PathBuf {
         }
     }
     std::fs::write(&path, data).unwrap();
-    path
+    (path, sets)
 }
 
 /// One start of a decoder: a new one, or the same one after a flush. The engine asks for both with a new producer.
 struct Start {
     revision: u64,
     /// Parameter sets in the header that the decoder is opened with.
-    header_sets: Vec<u8>,
-    /// Time, random access, and the types of the NAL units of each packet.
-    packets: Vec<(Duration, bool, Vec<u8>)>,
+    header_sets: Vec<Vec<u8>>,
+    /// Time, random access, and the parameter sets of each packet.
+    packets: Vec<(Duration, bool, Vec<Vec<u8>>)>,
 }
 
 impl Start {
     /// The parameter sets the decoder has when its first keyframe arrives, that keyframe included.
-    fn sets(&self, codec: Codec) -> Vec<u8> {
+    fn sets(&self) -> Vec<Vec<u8>> {
         let mut sets = self.header_sets.clone();
-        for (_, key, units) in &self.packets {
-            sets.extend(units.iter().filter(|t| codec.set_kinds().contains(t)));
+        for (_, key, own) in &self.packets {
+            sets.extend_from_slice(own);
             if *key {
                 break;
             }
@@ -157,14 +157,16 @@ struct Sink {
     from: Duration,
 }
 
-fn unit_types(codec: Codec, mut data: &[u8]) -> Vec<u8> {
-    let mut types = Vec::new();
+fn packet_sets(codec: Codec, mut data: &[u8]) -> Vec<Vec<u8>> {
+    let mut sets = Vec::new();
     while data.len() > 4 {
         let len = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
-        types.push(codec.kind(data[4]));
+        if codec.set_kinds().contains(&codec.kind(data[4])) {
+            sets.push(data[4..4 + len].to_vec());
+        }
         data = &data[4 + len..];
     }
-    types
+    sets
 }
 
 impl VideoSink for Sink {
@@ -179,10 +181,9 @@ impl VideoSink for Sink {
                     self.producer = Some(request.producer);
                     self.ready = Some(ready.clone());
                     self.from = *present_from;
-                    let codec = self.phone.codec;
                     self.phone.starts.lock().push(Start {
                         revision: request.output_revision,
-                        header_sets: codec.record_sets(&params.extradata).iter().map(|set| codec.kind(set[0])).collect(),
+                        header_sets: self.phone.codec.record_sets(&params.extradata),
                         packets: Vec::new(),
                     });
                 }
@@ -204,8 +205,8 @@ impl VideoSink for Sink {
             return Err(VideoError::Sink(SinkError::WouldBlock));
         }
         let data = packet.take().unwrap().data;
-        let units = unit_types(self.phone.codec, &data);
-        self.phone.starts.lock().last_mut().unwrap().packets.push((pts, random_access, units));
+        let sets = packet_sets(self.phone.codec, &data);
+        self.phone.starts.lock().last_mut().unwrap().packets.push((pts, random_access, sets));
         if pts >= self.from {
             self.ready.as_ref().unwrap().ready(pts);
         }
@@ -228,6 +229,8 @@ struct Run {
     player: Player,
     phone: Arc<Phone>,
     path: PathBuf,
+    /// The sets of the film.
+    sets: Vec<Vec<u8>>,
 }
 
 impl Drop for Run {
@@ -238,7 +241,7 @@ impl Drop for Run {
 
 impl Run {
     fn open(codec: Codec, name: &str) -> Self {
-        let path = clip(codec, name);
+        let (path, sets) = clip(codec, name);
         let phone = Arc::new(Phone {
             codec,
             audio: Headless::new(),
@@ -253,7 +256,7 @@ impl Run {
             PlayerOptions::default(),
             |_| {},
         );
-        Self { player, phone, path }
+        Self { player, phone, path, sets }
     }
 
     fn until(&self, what: &str, done: impl Fn(&[Start], &State) -> bool) {
@@ -274,7 +277,7 @@ impl Run {
         let starts = self.phone.starts.lock();
         let last = starts.last().unwrap();
         assert!(last.packets[0].1, "{name}: the first packet is not a keyframe");
-        assert_eq!(last.sets(self.phone.codec), self.phone.codec.set_kinds(), "{name}: the sets that the decoder starts with");
+        assert_eq!(last.sets(), self.sets, "{name}: the sets that the decoder starts with");
     }
 }
 

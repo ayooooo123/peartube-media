@@ -3,28 +3,45 @@
 //! Such a film sends its sets between the pictures, and some send them only once, or in the packet before the
 //! keyframe. A decoder that opens at a later keyframe (a seek, a resume, a new surface) then never gets them.
 //!
-//! A keyframe with its own sets stays as it is. Any other gets the sets in force there, in reading order. After a
-//! seek the packets in between were not read, so it gets those of the last known change before it. A change that
+//! A keyframe gets those sets in force there that it does not have itself: the last of each kind and ID. After a
+//! seek the packets in between were not read, so they are those of the last known change before it. A change that
 //! nobody has read yet cannot be known: the film's next sets correct it.
+//!
+//! What this keeps and reads ahead has fixed limits. A film that passes one of them gets no added sets.
 //!
 //! A film whose header has the sets passes through unchanged.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use oxideav_core::{
-    AttachedPicture, Attachment, Chapter, CodecParameters, Demuxer, MediaType, Packet, PacketMetadata, Result,
+    AttachedPicture, Attachment, Chapter, CodecParameters, Demuxer, Error, MediaType, Packet, PacketMetadata, Result,
     StreamInfo,
 };
 
-use crate::headers::codec::{extract_nals, push_nal, video_framing, Framing};
+use super::entry::rbsp;
+use crate::headers::codec::{extract_nals, push_nal, video_framing, BitReader, Framing};
 
-/// Packets read for the first sets when a seek comes before any.
+/// Bytes of all the sets in force at one time. Films use less than 1 KiB.
+const MAX_SET_BYTES: usize = 16 * 1024;
+
+/// Changes of the sets in one film.
+const MAX_CHANGES: usize = 256;
+
+/// Places where the sets are known. Most only confirm the sets before them, and share their memory. Past this
+/// such a place is forgotten, so seeking never uses up a limit.
+const MAX_PLACES: usize = 1024;
+
+/// What the look ahead may read, and for how long. Without sets there is no picture at all, so the wait is long;
+/// a newer seek ends it. The time is checked between packets.
 const MAX_LOOK_AHEAD: usize = 256;
+const MAX_LOOK_AHEAD_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LOOK_AHEAD_TIME: Duration = Duration::from_secs(10);
 
-/// More sets than any film uses. Damaged data must not grow the list for ever.
-const MAX_SETS: usize = 64;
-
-type Sets = Vec<Vec<u8>>;
+/// Kind and ID. In this order each set comes after the one it refers to.
+type SetId = (u8, u32);
+type Sets = BTreeMap<SetId, Arc<[u8]>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Codec {
@@ -41,10 +58,11 @@ impl Codec {
         }
     }
 
-    fn kind(self, nal: &[u8]) -> u8 {
+    /// `None` for a NAL unit of another layer: it says nothing about the base layer.
+    fn kind(self, nal: &[u8]) -> Option<u8> {
         match self {
-            Self::Hevc => (nal[0] >> 1) & 0x3F,
-            Self::H264 => nal[0] & 0x1F,
+            Self::Hevc => (nal[0] & 1 == 0 && nal.get(1)? >> 3 == 0).then_some((nal[0] >> 1) & 0x3F),
+            Self::H264 => Some(nal[0] & 0x1F),
         }
     }
 
@@ -56,24 +74,54 @@ impl Codec {
         }
     }
 
-    fn is_set(self, nal: &[u8]) -> bool {
-        self.needed().contains(&self.kind(nal))
-    }
-
     fn is_delimiter(self, nal: &[u8]) -> bool {
-        self.kind(nal) == if self == Self::Hevc { 35 } else { 9 }
+        self.kind(nal) == Some(if self == Self::Hevc { 35 } else { 9 })
     }
 
     fn is_picture(self, nal: &[u8]) -> bool {
-        match self {
-            Self::Hevc => self.kind(nal) < 32,
-            Self::H264 => (1..=5).contains(&self.kind(nal)),
-        }
+        self.kind(nal).is_some_and(|kind| match self {
+            Self::Hevc => kind < 32,
+            Self::H264 => (1..=5).contains(&kind),
+        })
     }
 
-    fn complete<'a>(self, sets: impl IntoIterator<Item = &'a [u8]>) -> bool {
-        let kinds: Vec<u8> = sets.into_iter().map(|nal| self.kind(nal)).collect();
-        self.needed().iter().all(|kind| kinds.contains(kind))
+    /// `None`: not a parameter set, or one that is cut before its ID.
+    fn set_id(self, nal: &[u8]) -> Option<SetId> {
+        let kind = self.kind(nal).filter(|kind| self.needed().contains(kind))?;
+        // The ID is within the first 96 bytes of each kind.
+        let start = nal.get(if self == Self::Hevc { 2 } else { 1 }..)?;
+        let start = rbsp(&start[..start.len().min(128)]);
+        let mut bits = BitReader::new(&start);
+        let id = match kind {
+            32 => bits.read(4)?,
+            33 => {
+                bits.skip(4)?;
+                let layers = bits.read(3)?;
+                // The nesting flag, then the general profile and level.
+                bits.skip(1 + 88 + 8)?;
+                if layers > 0 {
+                    let mut present = 0;
+                    for layer in 0..8 {
+                        let (profile, level) = (bits.read(1)?, bits.read(1)?);
+                        if layer < layers {
+                            present += 88 * profile as usize + 8 * level as usize;
+                        }
+                    }
+                    bits.skip(present)?;
+                }
+                bits.read_ue()?
+            }
+            7 => {
+                bits.skip(24)?;
+                bits.read_ue()?
+            }
+            _ => bits.read_ue()?,
+        };
+        Some((kind, id))
+    }
+
+    fn complete(self, kinds: impl Iterator<Item = u8> + Clone) -> bool {
+        self.needed().iter().all(|needed| kinds.clone().any(|kind| kind == *needed))
     }
 
     fn header_complete(self, params: &CodecParameters) -> bool {
@@ -82,7 +130,7 @@ impl Codec {
             Framing::AnnexB => extract_nals(extra, Framing::AnnexB),
             Framing::LengthPrefixed(_) => self.record_nals(extra).unwrap_or_default(),
         };
-        self.complete(nals)
+        self.complete(nals.iter().filter_map(|nal| self.kind(nal)))
     }
 
     /// The NAL units in an hvcC or avcC record. `None`: the record is cut short.
@@ -124,95 +172,144 @@ impl Codec {
 struct Stream {
     codec: Codec,
     framing: Framing,
-    /// The sets in force where the reader is. `None` after a seek, until sets or a keyframe come.
+    /// The sets in force where the reader is. `None` after a seek, until a packet comes.
     current: Option<Sets>,
-    /// The sets in force from the keyframe with this time on, where they changed.
-    changes: BTreeMap<i64, Sets>,
-    /// Complete sets came since the last seek, so `current` is not a guess.
-    confirmed: bool,
+    /// The sets in force from the keyframe with this time on.
+    changes: BTreeMap<i64, Arc<Sets>>,
+    /// Kinds of set read since the last seek. With all of them, `current` is no longer a guess.
+    seen: Vec<u8>,
+    /// `current` belongs in `changes` at the next keyframe.
+    unsaved: bool,
+    /// The film passed a limit: it gets no added sets.
+    off: bool,
     active: bool,
 }
 
 impl Stream {
     fn new(codec: Codec, framing: Framing) -> Self {
-        Self { codec, framing, current: None, changes: BTreeMap::new(), confirmed: false, active: true }
+        let (current, changes, seen) = Default::default();
+        Self { codec, framing, current, changes, seen, unsaved: false, off: false, active: true }
     }
 
     /// The reader jumped: what is in force there is no longer known.
     fn jump(&mut self) {
         self.current = None;
-        self.confirmed = false;
+        self.seen.clear();
+        self.unsaved = false;
     }
-    fn push(&mut self, packet: &mut Packet, keyframe: bool) {
-        let nals = extract_nals(&packet.data, self.framing);
-        let codec = self.codec;
-        let own: Vec<&[u8]> = nals.iter().copied().filter(|nal| codec.is_set(nal)).collect();
-        // Sets after the picture count from the next one.
-        let picture = nals.iter().position(|nal| codec.is_picture(nal));
-        let before = |nal: &&[u8]| {
-            picture.is_none_or(|at| nals[..at].iter().any(|n| std::ptr::eq(*n, *nal)))
-        };
-        let (first, after): (Vec<&[u8]>, Vec<&[u8]>) = own.into_iter().partition(before);
 
+    fn give_up(&mut self) {
+        self.jump();
+        self.changes.clear();
+        self.off = true;
+    }
+
+    fn push(&mut self, packet: &mut Packet, keyframe: bool) {
+        if self.off {
+            return;
+        }
+        let nals = extract_nals(&packet.data, self.framing);
+        let picture = nals.iter().position(|nal| self.codec.is_picture(nal)).unwrap_or(nals.len());
+        // Sets after the picture count from the next one.
+        let (before, after) = nals.split_at(picture);
         let time = packet.pts.or(packet.dts);
         if self.current.is_none() {
-            self.current = time.and_then(|t| self.changes.range(..=t).next_back()).map(|(_, sets)| sets.clone());
+            self.current = time.and_then(|t| self.changes.range(..=t).next_back()).map(|(_, sets)| Sets::clone(sets));
         }
-        let complete = codec.complete(first.iter().copied());
-        let news = complete && !self.confirmed;
-        self.confirmed |= complete;
+        self.learn(before);
         let mut data = None;
-        if keyframe && picture.is_some() {
-            if !complete {
-                if let Some(sets) = &self.current {
-                    let missing = sets.iter().map(Vec::as_slice).filter(|set| !first.contains(set));
-                    let start = nals.iter().take_while(|nal| codec.is_delimiter(nal)).count();
-                    let mut whole = Vec::with_capacity(packet.data.len() + sets.iter().map(|s| s.len() + 4).sum::<usize>());
-                    for nal in nals[..start].iter().copied().chain(missing).chain(nals[start..].iter().copied()) {
-                        push_nal(&mut whole, nal, self.framing);
-                    }
-                    data = Some(whole);
-                }
+        if keyframe && !after.is_empty() {
+            if let Some(time) = time {
+                self.save(time);
             }
-            learn(codec, &mut self.current, &first);
-            if let (Some(time), Some(sets)) = (time, &self.current)
-                && codec.complete(sets.iter().map(Vec::as_slice))
-                && (news || self.changes.range(..=time).next_back().is_none_or(|(_, known)| known != sets))
-            {
-                self.changes.insert(time, sets.clone());
-            }
-        } else {
-            learn(codec, &mut self.current, &first);
+            data = self.with_sets(&packet.data, before);
         }
-        learn(codec, &mut self.current, &after);
+        self.learn(after);
         if let Some(data) = data {
             packet.data = data;
         }
     }
+
+    fn learn(&mut self, nals: &[&[u8]]) {
+        for nal in nals {
+            let Some(id) = self.codec.set_id(nal).filter(|_| !self.off) else { continue };
+            let sets = self.current.get_or_insert_default();
+            if sets.get(&id).is_none_or(|known| **known != **nal) {
+                let others: usize = sets.iter().filter(|(other, _)| **other != id).map(|(_, set)| set.len()).sum();
+                if others + nal.len() > MAX_SET_BYTES {
+                    self.give_up();
+                    return;
+                }
+                sets.insert(id, Arc::from(*nal));
+                self.unsaved = true;
+            }
+            if !self.seen.contains(&id.0) {
+                self.seen.push(id.0);
+                // The same sets as before the seek: they hold here too, whatever is found in between.
+                self.unsaved |= self.seen.len() == self.codec.needed().len();
+            }
+        }
+    }
+
+    fn save(&mut self, time: i64) {
+        let Some(sets) = self.current.as_ref().filter(|_| self.unsaved) else { return };
+        let nearest = [self.changes.range(..=time).next_back(), self.changes.range(time..).next()];
+        let same = nearest.into_iter().flatten().map(|(_, known)| known).find(|known| ***known == *sets).cloned();
+        let sets = same.unwrap_or_else(|| Arc::new(sets.clone()));
+        self.changes.insert(time, sets);
+        self.unsaved = false;
+        let pairs = || self.changes.iter().zip(self.changes.iter().skip(1));
+        if pairs().filter(|((_, a), (_, b))| a != b).count() >= MAX_CHANGES {
+            self.give_up();
+        } else if self.changes.len() > MAX_PLACES {
+            let repeated = pairs().find(|((_, a), (_, b))| a == b).map(|(_, (time, _))| *time);
+            repeated.and_then(|time| self.changes.remove(&time));
+        }
+    }
+
+    /// The packet with every set in force, each once and after what it refers to. `None`: it has them all, or
+    /// they are not all known. `before` are its NAL units before the picture. All other bytes stay.
+    fn with_sets(&self, data: &[u8], before: &[&[u8]]) -> Option<Vec<u8>> {
+        let sets = self.current.as_ref().filter(|sets| self.codec.complete(sets.keys().map(|id| id.0)))?;
+        let own: Vec<SetId> = before.iter().filter_map(|nal| self.codec.set_id(nal)).collect();
+        if sets.keys().all(|id| own.contains(id)) {
+            return None;
+        }
+        let mut whole = Vec::with_capacity(data.len() + sets.values().map(|set| set.len() + 4).sum::<usize>());
+        let delimiters = before.iter().take_while(|nal| self.codec.is_delimiter(nal)).count();
+        // Each NAL unit goes with the start code or length in front of it.
+        let mut from = 0;
+        for (at, nal) in before.iter().enumerate() {
+            if at == delimiters {
+                sets.values().for_each(|set| push_nal(&mut whole, set, self.framing));
+            }
+            let end = nal.as_ptr().addr() - data.as_ptr().addr() + nal.len();
+            if self.codec.set_id(nal).is_none() {
+                whole.extend_from_slice(&data[from..end]);
+            }
+            from = end;
+        }
+        if delimiters == before.len() {
+            sets.values().for_each(|set| push_nal(&mut whole, set, self.framing));
+        }
+        whole.extend_from_slice(&data[from..]);
+        Some(whole)
+    }
 }
 
-/// A complete group replaces the sets. A partial one is put after them, where a decoder lets it win.
-fn learn(codec: Codec, current: &mut Option<Sets>, new: &[&[u8]]) {
-    if new.is_empty() {
-        return;
-    }
-    let sets = current.get_or_insert_default();
-    if codec.complete(new.iter().copied()) || sets.len() + new.len() > MAX_SETS {
-        sets.clear();
-    }
-    sets.retain(|set| !new.contains(&set.as_slice()));
-    sets.extend(new.iter().map(|nal| nal.to_vec()));
+/// `seeks` changes with each new seek, and when the player stops.
+pub(super) fn wrap(inner: Box<dyn Demuxer>, seeks: impl Fn() -> u64 + Send + 'static) -> Box<dyn Demuxer> {
+    wrap_with(inner, seeks, MAX_LOOK_AHEAD_TIME)
 }
 
-pub(super) fn wrap(inner: Box<dyn Demuxer>) -> Box<dyn Demuxer> {
+fn wrap_with(inner: Box<dyn Demuxer>, seeks: impl Fn() -> u64 + Send + 'static, wait: Duration) -> Box<dyn Demuxer> {
     let streams: HashMap<u32, Stream> = inner
         .streams()
         .iter()
         .filter(|s| s.params.media_type == MediaType::Video)
         .filter_map(|s| {
             let codec = Codec::of(&s.params).filter(|codec| !codec.header_complete(&s.params))?;
-            let framing = video_framing(&s.params);
-            Some((s.index, Stream::new(codec, framing)))
+            Some((s.index, Stream::new(codec, video_framing(&s.params))))
         })
         .collect();
     if streams.is_empty() {
@@ -221,6 +318,8 @@ pub(super) fn wrap(inner: Box<dyn Demuxer>) -> Box<dyn Demuxer> {
     Box::new(ParameterSets {
         inner,
         streams,
+        seeks: Box::new(seeks),
+        wait,
         ready: VecDeque::new(),
         looked_ahead: false,
         last_metadata: PacketMetadata::default(),
@@ -230,8 +329,11 @@ pub(super) fn wrap(inner: Box<dyn Demuxer>) -> Box<dyn Demuxer> {
 struct ParameterSets {
     inner: Box<dyn Demuxer>,
     streams: HashMap<u32, Stream>,
-    /// Packets that a look ahead read.
-    ready: VecDeque<(Packet, PacketMetadata)>,
+    seeks: Box<dyn Fn() -> u64 + Send>,
+    /// How long one look ahead may take.
+    wait: Duration,
+    /// What the look ahead read, an error too.
+    ready: VecDeque<Result<(Packet, PacketMetadata)>>,
     looked_ahead: bool,
     last_metadata: PacketMetadata,
 }
@@ -247,22 +349,32 @@ impl ParameterSets {
         Ok((packet, metadata))
     }
 
-    /// Reads on to the first sets, when a seek would leave before any came: a resume right after the open.
-    /// Only for a record without sets. A stream of start codes repeats them for those who join late.
-    fn look_ahead(&mut self) {
-        if std::mem::replace(&mut self.looked_ahead, true) {
-            return;
+    /// Reads on to the first sets, once, when a seek would leave before any came: a resume right after the open.
+    /// False when a newer seek stopped it. The next look ahead then goes on from the same place.
+    fn look_ahead(&mut self) -> bool {
+        if self.looked_ahead {
+            return true;
         }
-        let unknown = |stream: &Stream| {
-            stream.active && matches!(stream.framing, Framing::LengthPrefixed(_)) && stream.changes.is_empty()
-        };
-        // An error here comes again after the seek, or does not matter there.
-        while self.ready.len() < MAX_LOOK_AHEAD
-            && self.streams.values().any(unknown)
-            && let Ok(read) = self.read()
+        let (seek, start) = ((self.seeks)(), Instant::now());
+        let mut bytes: usize = self.ready.iter().flatten().map(|(packet, _)| packet.data.len()).sum();
+        while self.streams.values().any(|stream| stream.active && !stream.off && stream.changes.is_empty())
+            && self.ready.len() < MAX_LOOK_AHEAD
+            && bytes < MAX_LOOK_AHEAD_BYTES
+            && start.elapsed() < self.wait
         {
+            if (self.seeks)() != seek {
+                return false;
+            }
+            let read = self.read();
+            let failed = read.is_err();
+            bytes += read.as_ref().map_or(0, |(packet, _)| packet.data.len());
             self.ready.push_back(read);
+            if failed {
+                break;
+            }
         }
+        self.looked_ahead = true;
+        true
     }
 }
 
@@ -277,7 +389,7 @@ impl Demuxer for ParameterSets {
 
     fn next_packet(&mut self) -> Result<Packet> {
         let (packet, metadata) = match self.ready.pop_front() {
-            Some(read) => read,
+            Some(read) => read?,
             None => self.read()?,
         };
         self.last_metadata = metadata;
@@ -299,7 +411,10 @@ impl Demuxer for ParameterSets {
     }
 
     fn seek_to(&mut self, stream_index: u32, pts: i64) -> Result<i64> {
-        self.look_ahead();
+        if !self.look_ahead() {
+            // The reader must not leave before the sets came, and nobody waits for this seek any more.
+            return Err(Error::other("a newer seek came"));
+        }
         // After a failed seek the reader goes on with what the look ahead read.
         let landed = self.inner.seek_to(stream_index, pts)?;
         self.ready.clear();
@@ -334,16 +449,21 @@ impl Demuxer for ParameterSets {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxideav_core::{CodecId, Error, TimeBase};
+    use oxideav_core::{CodecId, TimeBase};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 
-    /// Time, keyframe mark, and (NAL type, payload byte).
-    type Fake = (i64, bool, Vec<(u8, u8)>);
+    /// Time, keyframe mark, and the bytes. `None`: a read error.
+    type Fake = Option<(i64, bool, Vec<u8>)>;
 
     struct FakeDemuxer {
         streams: Vec<StreamInfo>,
-        packets: Vec<(i64, bool, Vec<u8>)>,
+        packets: Vec<Fake>,
         at: usize,
         seekable: bool,
+        reads: Arc<AtomicUsize>,
+        /// A newer seek comes during this read.
+        seek_at_read: Option<usize>,
+        seeks: Arc<AtomicU64>,
     }
 
     impl Demuxer for FakeDemuxer {
@@ -356,11 +476,15 @@ mod tests {
         }
 
         fn next_packet(&mut self) -> Result<Packet> {
-            let (pts, keyframe, data) = self.packets.get(self.at).ok_or(Error::Eof)?;
+            if Some(self.reads.fetch_add(1, SeqCst) + 1) == self.seek_at_read {
+                self.seeks.fetch_add(1, SeqCst);
+            }
+            let packet = self.packets.get(self.at).ok_or(Error::Eof)?;
             self.at += 1;
-            let mut packet = Packet::new(0, TimeBase::new(1, 1_000), data.clone());
-            packet.pts = Some(*pts);
-            packet.flags.keyframe = *keyframe;
+            let (pts, keyframe, data) = packet.clone().ok_or_else(|| Error::invalid("a damaged place"))?;
+            let mut packet = Packet::new(0, TimeBase::new(1, 1_000), data);
+            packet.pts = Some(pts);
+            packet.flags.keyframe = keyframe;
             Ok(packet)
         }
 
@@ -368,34 +492,84 @@ mod tests {
             if !self.seekable {
                 return Err(Error::unsupported("no seek"));
             }
-            self.at = self.packets.iter().rposition(|p| p.1 && p.0 <= pts).unwrap();
-            Ok(self.packets[self.at].0)
+            self.at = self.packets.iter().rposition(|p| p.as_ref().is_some_and(|p| p.1 && p.0 <= pts)).unwrap();
+            Ok(self.packets[self.at].as_ref().unwrap().0)
         }
     }
 
-    fn nal(codec: Codec, (kind, payload): (u8, u8)) -> Vec<u8> {
-        match codec {
-            Codec::Hevc => vec![kind << 1, 1, payload, 0x80],
-            Codec::H264 => vec![kind, payload, 0x80],
+    const FOUR: Framing = Framing::LengthPrefixed(4);
+
+    /// `ue(id)` and then `version`, after `lead` bits of a set.
+    fn with_id(head: &[u8], lead: &str, id: u32, version: u8) -> Vec<u8> {
+        let code = format!("{:b}", id + 1);
+        let mut bits = format!("{lead}{}{code}1", "0".repeat(code.len() - 1));
+        while bits.len() % 8 != 0 {
+            bits.push('1');
         }
+        let mut nal = head.to_vec();
+        nal.extend(bits.as_bytes().chunks(8).map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 2).unwrap()));
+        nal.extend([version, 0x80]);
+        nal
     }
 
-    fn open(codec: Codec, extradata: Vec<u8>, packets: &[Fake], seekable: bool) -> Box<dyn Demuxer> {
+    fn vps(id: u8, version: u8) -> Vec<u8> {
+        vec![32 << 1, 1, id << 4 | 0xF, version, 0x80]
+    }
+
+    /// One temporal layer more than the base, with its own profile and level: the ID comes after them.
+    fn sps(id: u32, version: u8) -> Vec<u8> {
+        let lead = format!("0000{}{}{}{}{}", "001", "1", "1".repeat(96), "1100000000000000", "1".repeat(96));
+        with_id(&[33 << 1, 1], &lead, id, version)
+    }
+
+    fn pps(id: u32, version: u8) -> Vec<u8> {
+        with_id(&[34 << 1, 1], "", id, version)
+    }
+
+    fn picture(payload: u8) -> Vec<u8> {
+        vec![19 << 1, 1, payload, 0x80]
+    }
+
+    fn other(payload: u8) -> Vec<u8> {
+        vec![1 << 1, 1, payload, 0x80]
+    }
+
+    fn sets(version: u8) -> Vec<Vec<u8>> {
+        vec![vps(0, version), sps(0, version), pps(0, version)]
+    }
+
+    fn data(nals: &[Vec<u8>], framing: Framing) -> Vec<u8> {
+        let mut data = Vec::new();
+        nals.iter().for_each(|nal| push_nal(&mut data, nal, framing));
+        data
+    }
+
+    fn at(pts: i64, keyframe: bool, parts: &[&[Vec<u8>]]) -> Fake {
+        Some((pts, keyframe, data(&parts.concat(), FOUR)))
+    }
+
+    fn fake(codec: Codec, extradata: Vec<u8>, packets: Vec<Fake>) -> FakeDemuxer {
         let mut params = CodecParameters::video(CodecId::new(if codec == Codec::Hevc { "hevc" } else { "h264" }));
         params.extradata = extradata;
-        let framing = video_framing(&params);
-        let packets = packets
-            .iter()
-            .map(|(pts, keyframe, nals)| {
-                let mut data = Vec::new();
-                for &unit in nals {
-                    push_nal(&mut data, &nal(codec, unit), framing);
-                }
-                (*pts, *keyframe, data)
-            })
-            .collect();
         let stream = StreamInfo { index: 0, time_base: TimeBase::new(1, 1_000), duration: None, start_time: None, params };
-        wrap(Box::new(FakeDemuxer { streams: vec![stream], packets, at: 0, seekable }))
+        FakeDemuxer {
+            streams: vec![stream],
+            packets,
+            at: 0,
+            seekable: true,
+            reads: Arc::default(),
+            seek_at_read: None,
+            seeks: Arc::default(),
+        }
+    }
+
+    fn start(inner: FakeDemuxer) -> Box<dyn Demuxer> {
+        let seeks = inner.seeks.clone();
+        wrap(Box::new(inner), move || seeks.load(SeqCst))
+    }
+
+    fn open(packets: Vec<Fake>) -> Box<dyn Demuxer> {
+        start(fake(Codec::Hevc, empty_record(Codec::Hevc), packets))
     }
 
     /// Records with 4-byte lengths and no sets.
@@ -410,152 +584,279 @@ mod tests {
         }
     }
 
-    fn next(demuxer: &mut dyn Demuxer, codec: Codec) -> Fake {
+    fn next(demuxer: &mut dyn Demuxer) -> Fake {
         let packet = demuxer.next_packet().unwrap();
-        let framing = video_framing(&demuxer.streams()[0].params);
-        let nals = extract_nals(&packet.data, framing);
-        let payload = if codec == Codec::Hevc { 2 } else { 1 };
-        let units = nals.iter().map(|n| (codec.kind(n), n[payload])).collect();
-        (packet.pts.unwrap(), packet.flags.keyframe, units)
+        Some((packet.pts.unwrap(), packet.flags.keyframe, packet.data))
     }
 
     /// Sets 1 at the start. Sets 2 come after the picture at 3, so they count from the keyframe at 4.
     fn film() -> Vec<Fake> {
+        let delimiter = [vec![35 << 1, 1, 0x50]];
         vec![
-            (0, true, vec![(35, 0), (32, 1), (33, 1), (34, 1), (19, 10)]),
-            (1, false, vec![(1, 11)]),
-            (2, true, vec![(35, 0), (19, 12)]),
-            (3, false, vec![(1, 13), (32, 2), (33, 2), (34, 2)]),
-            (4, true, vec![(19, 14)]),
-            (5, false, vec![(1, 15)]),
-            (6, true, vec![(19, 16)]),
+            at(0, true, &[&delimiter, &sets(1), &[picture(10)]]),
+            at(1, false, &[&[other(11)]]),
+            at(2, true, &[&delimiter, &[picture(12)]]),
+            at(3, false, &[&[other(13)], &sets(2)]),
+            at(4, true, &[&[picture(14)]]),
+            at(5, false, &[&[other(15)]]),
+            at(6, true, &[&[picture(16)]]),
         ]
     }
 
     #[test]
     fn each_keyframe_gets_the_sets_in_force_there() {
-        for record in [empty_record(Codec::Hevc), Vec::new()] {
-            let mut demuxer = open(Codec::Hevc, record, &film(), true);
-            let mut want = film();
-            want[2].2 = vec![(35, 0), (32, 1), (33, 1), (34, 1), (19, 12)];
-            want[4].2 = vec![(32, 2), (33, 2), (34, 2), (19, 14)];
-            want[6].2 = vec![(32, 2), (33, 2), (34, 2), (19, 16)];
-            for packet in want {
-                assert_eq!(next(&mut *demuxer, Codec::Hevc), packet);
-            }
+        let mut demuxer = open(film());
+        let mut want = film();
+        want[2] = at(2, true, &[&[vec![35 << 1, 1, 0x50]], &sets(1), &[picture(12)]]);
+        want[4] = at(4, true, &[&sets(2), &[picture(14)]]);
+        want[6] = at(6, true, &[&sets(2), &[picture(16)]]);
+        for packet in want {
+            assert_eq!(next(&mut *demuxer), packet);
         }
     }
 
     #[test]
     fn a_seek_uses_the_last_change_before_it() {
-        let mut demuxer = open(Codec::Hevc, empty_record(Codec::Hevc), &film(), true);
+        let mut demuxer = open(film());
         for _ in film() {
             demuxer.next_packet().unwrap();
         }
-        for (to, sets) in [(2, 1), (6, 2), (4, 2), (2, 1)] {
+        for (to, version, payload) in [(4, 2, 14), (6, 2, 16), (4, 2, 14)] {
             demuxer.seek_to(0, to).unwrap();
-            let (at, _, units) = next(&mut *demuxer, Codec::Hevc);
-            assert_eq!(at, to);
-            let given: Vec<_> = units.into_iter().filter(|u| (32..=34).contains(&u.0)).collect();
-            assert_eq!(given, [(32, sets), (33, sets), (34, sets)], "keyframe at {to}");
+            assert_eq!(next(&mut *demuxer), at(to, true, &[&sets(version), &[picture(payload)]]));
         }
+        demuxer.seek_to(0, 2).unwrap();
+        assert_eq!(next(&mut *demuxer), at(2, true, &[&[vec![35 << 1, 1, 0x50]], &sets(1), &[picture(12)]]));
     }
 
     /// The film's sets at 4 were never read. The sets on hand are not known to be old, and the next change wins.
     #[test]
     fn a_change_that_was_jumped_over_is_corrected_by_the_next_sets() {
         let mut packets = film();
-        packets.push((7, true, vec![(32, 3), (33, 3), (34, 3), (19, 17)]));
-        packets.push((8, true, vec![(19, 18)]));
-        let mut demuxer = open(Codec::Hevc, empty_record(Codec::Hevc), &packets, true);
+        packets.push(at(7, true, &[&sets(3), &[picture(17)]]));
+        packets.push(at(8, true, &[&[picture(18)]]));
+        let mut demuxer = open(packets.clone());
         demuxer.next_packet().unwrap();
         demuxer.seek_to(0, 6).unwrap();
-        assert_eq!(next(&mut *demuxer, Codec::Hevc).2, [(32, 1), (33, 1), (34, 1), (19, 16)]);
-        assert_eq!(next(&mut *demuxer, Codec::Hevc), packets[7]);
-        assert_eq!(next(&mut *demuxer, Codec::Hevc).2, [(32, 3), (33, 3), (34, 3), (19, 18)]);
+        assert_eq!(next(&mut *demuxer), at(6, true, &[&sets(1), &[picture(16)]]));
+        assert_eq!(next(&mut *demuxer), packets[7]);
+        assert_eq!(next(&mut *demuxer), at(8, true, &[&sets(3), &[picture(18)]]));
     }
 
-    /// Sets 1 come back at 7. That stays known when the jump back finds sets 2 at 4.
+    /// After a jump to 6, sets 1 come again, in the packet before the keyframe at 7. That stays known when the
+    /// jump back finds sets 2 at 4.
     #[test]
     fn sets_seen_after_a_jump_are_kept_for_their_place() {
         let mut packets = film();
-        packets.push((7, true, vec![(32, 1), (33, 1), (34, 1), (19, 17)]));
-        packets.push((8, true, vec![(19, 18)]));
-        let mut demuxer = open(Codec::Hevc, empty_record(Codec::Hevc), &packets, true);
+        packets.push(at(6, false, &[&[other(20)], &sets(1)]));
+        packets.push(at(7, true, &[&[picture(17)]]));
+        packets.push(at(8, true, &[&[picture(18)]]));
+        let mut demuxer = open(packets);
         demuxer.next_packet().unwrap();
-        demuxer.seek_to(0, 7).unwrap();
-        demuxer.next_packet().unwrap();
+        demuxer.seek_to(0, 6).unwrap();
+        for _ in 0..3 {
+            demuxer.next_packet().unwrap();
+        }
         demuxer.seek_to(0, 2).unwrap();
         for _ in 2..=4 {
             demuxer.next_packet().unwrap();
         }
         demuxer.seek_to(0, 8).unwrap();
-        assert_eq!(next(&mut *demuxer, Codec::Hevc).2, [(32, 1), (33, 1), (34, 1), (19, 18)]);
+        assert_eq!(next(&mut *demuxer), at(8, true, &[&sets(1), &[picture(18)]]));
+    }
+
+    /// Two groups of sets. The film repeats only group 1, then only one SPS.
+    #[test]
+    fn sets_are_kept_by_id_and_come_in_order() {
+        let first = [vps(0, 1), sps(0, 1), pps(0, 1), sps(1, 1), pps(1, 1)];
+        let mut demuxer = open(vec![
+            at(0, true, &[&first, &[picture(10)]]),
+            at(1, true, &[&[vps(0, 1), sps(1, 2), pps(1, 2)], &[picture(11)]]),
+            at(2, true, &[&[sps(0, 3)], &[picture(12)]]),
+        ]);
+        demuxer.next_packet().unwrap();
+        let second = [vps(0, 1), sps(0, 1), sps(1, 2), pps(0, 1), pps(1, 2)];
+        assert_eq!(next(&mut *demuxer), at(1, true, &[&second, &[picture(11)]]));
+        let third = [vps(0, 1), sps(0, 3), sps(1, 2), pps(0, 1), pps(1, 2)];
+        assert_eq!(next(&mut *demuxer), at(2, true, &[&third, &[picture(12)]]));
+    }
+
+    #[test]
+    fn sets_of_a_second_layer_do_not_replace_the_base_layer() {
+        let mut upper = sets(9);
+        upper.iter_mut().for_each(|nal| nal[1] |= 1 << 3);
+        let mut demuxer = open(vec![
+            at(0, true, &[&sets(1), &upper, &[picture(10)]]),
+            at(1, true, &[&upper, &[picture(11)]]),
+        ]);
+        demuxer.next_packet().unwrap();
+        assert_eq!(next(&mut *demuxer), at(1, true, &[&sets(1), &upper, &[picture(11)]]));
     }
 
     #[test]
     fn a_resume_before_the_first_packet_has_the_sets() {
-        let mut demuxer = open(Codec::Hevc, empty_record(Codec::Hevc), &film(), true);
-        demuxer.seek_to(0, 2).unwrap();
-        assert_eq!(next(&mut *demuxer, Codec::Hevc).2, [(35, 0), (32, 1), (33, 1), (34, 1), (19, 12)]);
+        for (record, framing) in [(empty_record(Codec::Hevc), FOUR), (Vec::new(), Framing::AnnexB)] {
+            let packets = [[sets(1), vec![picture(10)]].concat(), vec![picture(12)]];
+            let packets = packets.iter().enumerate().map(|(i, nals)| Some((i as i64, true, data(nals, framing)))).collect();
+            let mut demuxer = start(fake(Codec::Hevc, record, packets));
+            demuxer.seek_to(0, 1).unwrap();
+            let want = data(&[sets(1), vec![picture(12)]].concat(), framing);
+            assert_eq!(next(&mut *demuxer), Some((1, true, want)));
+        }
     }
 
     #[test]
-    fn a_failed_seek_loses_no_packet() {
-        let mut demuxer = open(Codec::Hevc, empty_record(Codec::Hevc), &film(), false);
+    fn a_failed_seek_loses_no_packet_and_no_error() {
+        let plain = |pts| at(pts, false, &[&[other(1)]]);
+        let mut inner = fake(Codec::Hevc, empty_record(Codec::Hevc), vec![plain(0), None, plain(2)]);
+        inner.seekable = false;
+        let mut demuxer = start(inner);
         assert!(demuxer.seek_to(0, 2).is_err());
-        assert_eq!(next(&mut *demuxer, Codec::Hevc), film()[0]);
-        assert_eq!(next(&mut *demuxer, Codec::Hevc), film()[1]);
+        assert_eq!(next(&mut *demuxer), plain(0));
+        assert!(matches!(demuxer.next_packet(), Err(Error::InvalidData(_))));
+        assert_eq!(next(&mut *demuxer), plain(2));
     }
 
-    /// A new PPS alone goes after the sets on hand, so that a decoder takes it.
     #[test]
-    fn a_partial_change_is_added_to_the_sets() {
-        let packets = [
-            (0, true, vec![(32, 1), (33, 1), (34, 1), (19, 10)]),
-            (1, true, vec![(34, 2), (19, 11)]),
-            (2, true, vec![(19, 12)]),
-        ];
-        let mut demuxer = open(Codec::Hevc, empty_record(Codec::Hevc), &packets, true);
+    fn the_look_ahead_is_limited() {
+        let small = at(0, true, &[&[picture(1)]]);
+        let large = Some((0, true, data(&[vec![19 << 1; MAX_LOOK_AHEAD_BYTES / 4]], FOUR)));
+        let long = Duration::from_secs(3600);
+        for (packet, wait, want) in [(&small, long, MAX_LOOK_AHEAD), (&large, long, 4), (&small, Duration::ZERO, 0)] {
+            let inner = fake(Codec::Hevc, empty_record(Codec::Hevc), vec![packet.clone(); 2 * MAX_LOOK_AHEAD]);
+            let reads = inner.reads.clone();
+            let mut demuxer = wrap_with(Box::new(inner), || 0, wait);
+            for _ in 0..2 {
+                demuxer.seek_to(0, 0).unwrap();
+                assert_eq!(reads.load(SeqCst), want, "only the first seek reads ahead");
+            }
+            assert_eq!(next(&mut *demuxer), *packet);
+        }
+    }
+
+    /// The newer seek comes at the second packet, the sets in the third.
+    #[test]
+    fn a_newer_seek_goes_on_with_the_look_ahead() {
+        let mut inner = fake(Codec::Hevc, empty_record(Codec::Hevc), vec![
+            at(0, true, &[&[picture(10)]]),
+            at(1, false, &[&[other(11)]]),
+            at(2, false, &[&[other(12)], &sets(1)]),
+            at(3, true, &[&[picture(13)]]),
+            at(4, true, &[&[picture(14)]]),
+        ]);
+        inner.seek_at_read = Some(2);
+        let reads = inner.reads.clone();
+        let mut demuxer = start(inner);
+        assert!(demuxer.seek_to(0, 3).is_err());
+        assert_eq!(reads.load(SeqCst), 2, "the newer seek does not wait");
+        demuxer.seek_to(0, 4).unwrap();
+        assert_eq!(next(&mut *demuxer), at(4, true, &[&sets(1), &[picture(14)]]));
+    }
+
+    /// Most keyframes have sets, which change once, halfway. The two without still get the right ones.
+    #[test]
+    fn seeking_does_not_use_up_a_limit() {
+        for seeks in [300, MAX_PLACES as i64 + 10] {
+            let version = |i| if i < seeks / 2 { 1 } else { 2 };
+            let packets = (0..=seeks).map(|i| match i {
+                _ if i == 10 || i == seeks => at(i, true, &[&[picture(7)]]),
+                _ => at(i, true, &[&sets(version(i)), &[picture(7)]]),
+            });
+            let mut demuxer = open(packets.collect());
+            for to in 0..seeks {
+                demuxer.seek_to(0, to).unwrap();
+                demuxer.next_packet().unwrap();
+            }
+            for bare in [10, seeks] {
+                demuxer.seek_to(0, bare).unwrap();
+                assert_eq!(next(&mut *demuxer), at(bare, true, &[&sets(version(bare)), &[picture(7)]]), "{seeks} seeks");
+            }
+        }
+    }
+
+    /// Past a limit no sets are added, the old ones least of all.
+    #[test]
+    fn a_film_past_a_limit_gets_no_added_sets() {
+        let mut huge = pps(0, 2);
+        huge.resize(MAX_SET_BYTES, 0x55);
+        let mut demuxer = open(vec![
+            at(0, true, &[&sets(1), &[picture(10)]]),
+            at(1, true, &[&[huge.clone()], &[picture(11)]]),
+            at(2, true, &[&[picture(12)]]),
+        ]);
         demuxer.next_packet().unwrap();
-        assert_eq!(next(&mut *demuxer, Codec::Hevc).2, [(32, 1), (33, 1), (34, 1), (34, 2), (19, 11)]);
-        assert_eq!(next(&mut *demuxer, Codec::Hevc).2, [(32, 1), (33, 1), (34, 1), (34, 2), (19, 12)]);
+        assert_eq!(next(&mut *demuxer), at(1, true, &[&[huge], &[picture(11)]]));
+        assert_eq!(next(&mut *demuxer), at(2, true, &[&[picture(12)]]));
+
+        for (changes, added) in [(MAX_CHANGES, true), (MAX_CHANGES + 1, false)] {
+            let last = sets(((changes - 1) % 2) as u8);
+            let mut packets: Vec<Fake> =
+                (0..changes).map(|i| at(i as i64, true, &[&sets((i % 2) as u8), &[picture(1)]])).collect();
+            packets.push(at(changes as i64, true, &[&[picture(2)]]));
+            let mut demuxer = open(packets);
+            for _ in 0..changes {
+                demuxer.next_packet().unwrap();
+            }
+            let want: &[Vec<u8>] = if added { &last } else { &[] };
+            assert_eq!(next(&mut *demuxer), at(changes as i64, true, &[want, &[picture(2)]]), "{changes} changes");
+        }
+    }
+
+    /// A NAL unit that says it is longer than the packet: its bytes stay.
+    #[test]
+    fn a_truncated_packet_keeps_its_bytes() {
+        let mut cut = data(&[picture(11)], FOUR);
+        cut.extend([0, 0, 1, 0, 2, 1, 7]);
+        let mut demuxer = open(vec![at(0, true, &[&sets(1), &[picture(10)]]), Some((1, true, cut.clone()))]);
+        demuxer.next_packet().unwrap();
+        let want = [data(&sets(1), FOUR), cut].concat();
+        assert_eq!(next(&mut *demuxer), Some((1, true, want)));
+    }
+
+    #[test]
+    fn mixed_start_codes_stay_as_they_are() {
+        let short = |nal: &[u8]| [&[0, 0, 1], nal].concat();
+        let long = |nal: &[u8]| [&[0, 0, 0, 1], nal].concat();
+        let sei = [39 << 1, 1, 5, 0x80];
+        let first = [short(&vps(0, 1)), long(&sps(0, 1)), short(&pps(0, 1)), long(&picture(10))].concat();
+        let second = [short(&sei), long(&pps(0, 2)), short(&picture(11)), long(&other(12))].concat();
+        let packets = vec![Some((0, true, first.clone())), Some((1, true, second))];
+        let mut demuxer = start(fake(Codec::Hevc, Vec::new(), packets));
+        assert_eq!(next(&mut *demuxer), Some((0, true, first)));
+        let added = data(&[vps(0, 1), sps(0, 1), pps(0, 2)], Framing::AnnexB);
+        let want = [added, short(&sei), short(&picture(11)), long(&other(12))].concat();
+        assert_eq!(next(&mut *demuxer), Some((1, true, want)));
     }
 
     #[test]
     fn h264_keyframes_get_their_sets_too() {
-        let packets = [
-            (0, true, vec![(9, 0), (7, 1), (8, 1), (5, 10)]),
-            (1, false, vec![(1, 11)]),
-            (2, true, vec![(9, 0), (5, 12)]),
+        let set = |kind: u8, id, version| with_id(&if kind == 7 { vec![0x67, 100, 0, 40] } else { vec![0x68] }, "", id, version);
+        let (delimiter, sets) = (vec![9, 0x10], [set(7, 0, 1), set(7, 1, 1), set(8, 0, 1), set(8, 1, 1)]);
+        let packets = vec![
+            at(0, true, &[&[delimiter.clone()], &sets, &[vec![0x65, 10, 0x80]]]),
+            at(1, false, &[&[vec![0x41, 11, 0x80]]]),
+            at(2, true, &[&[delimiter.clone(), set(7, 1, 2)], &[vec![0x65, 12, 0x80]]]),
         ];
-        for record in [empty_record(Codec::H264), Vec::new()] {
-            let mut demuxer = open(Codec::H264, record, &packets, true);
-            assert_eq!(next(&mut *demuxer, Codec::H264), packets[0]);
-            assert_eq!(next(&mut *demuxer, Codec::H264), packets[1]);
-            assert_eq!(next(&mut *demuxer, Codec::H264).2, [(9, 0), (7, 1), (8, 1), (5, 12)]);
-        }
+        let mut demuxer = start(fake(Codec::H264, empty_record(Codec::H264), packets.clone()));
+        assert_eq!(next(&mut *demuxer), packets[0]);
+        assert_eq!(next(&mut *demuxer), packets[1]);
+        let want = [delimiter, set(7, 0, 1), set(7, 1, 2), set(8, 0, 1), set(8, 1, 1), vec![0x65, 12, 0x80]];
+        assert_eq!(next(&mut *demuxer), at(2, true, &[&want]));
     }
 
     #[test]
     fn a_header_with_sets_leaves_every_byte_alone() {
         let mut hvcc = empty_record(Codec::Hevc);
         hvcc[22] = 3;
-        for kind in [32, 33, 34] {
-            hvcc.extend([0x80 | kind, 0, 1, 0, 4]);
-            hvcc.extend(nal(Codec::Hevc, (kind, 1)));
+        for nal in sets(1) {
+            hvcc.extend([0x80 | nal[0] >> 1, 0, 1, 0, nal.len() as u8]);
+            hvcc.extend(nal);
         }
-        let mut avcc = vec![1, 100, 0, 40, 0xFF, 0xE1, 0, 3];
-        avcc.extend(nal(Codec::H264, (7, 1)));
-        avcc.extend([1, 0, 3]);
-        avcc.extend(nal(Codec::H264, (8, 1)));
-        for (codec, record, idr) in [(Codec::Hevc, hvcc, 19), (Codec::H264, avcc, 5)] {
-            let mut demuxer = open(codec, record, &[(0, true, vec![(idr, 1)]), (1, true, vec![(idr, 2)])], true);
-            for payload in [1, 2] {
-                let mut want = Vec::new();
-                push_nal(&mut want, &nal(codec, (idr, payload)), Framing::LengthPrefixed(4));
-                assert_eq!(demuxer.next_packet().unwrap().data, want);
-            }
+        let avcc = vec![1, 100, 0, 40, 0xFF, 0xE1, 0, 3, 0x67, 1, 0x80, 1, 0, 3, 0x68, 1, 0x80];
+        for (codec, record, idr) in [(Codec::Hevc, hvcc, 38), (Codec::H264, avcc, 5)] {
+            let packets = vec![at(0, true, &[&[vec![idr, 1, 1]]]), at(1, true, &[&[vec![idr, 1, 2]]])];
+            let mut demuxer = start(fake(codec, record, packets.clone()));
+            assert_eq!([next(&mut *demuxer), next(&mut *demuxer)].as_slice(), packets);
         }
     }
 }

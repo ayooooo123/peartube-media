@@ -1177,7 +1177,9 @@ fn run_player_pipeline(
             }
         }
     };
-    let mut demuxer = decode_order::wrap(parameter_sets::wrap(hevc_packets::wrap(timeline::wrap(demuxer))));
+    let newest = shared.clone();
+    let seeks = move || if newest.stopped.load(Ordering::SeqCst) { u64::MAX } else { newest.seek_gen.load(Ordering::SeqCst) };
+    let mut demuxer = decode_order::wrap(parameter_sets::wrap(hevc_packets::wrap(timeline::wrap(demuxer)), seeks));
 
     // 4. Streams (cap 64; drop video tracks above the size limits).
     let streams_all = demuxer.streams();
