@@ -10489,6 +10489,7 @@ mod entry_seek_tests {
             select_gen: 1,
             current_video: Some(stream.index),
             current_audio: None,
+            playable_audio: &[],
             current_subtitle: None,
             video_thread: None,
             audio_thread: None,
