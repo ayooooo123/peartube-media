@@ -3,6 +3,7 @@
 //! One test in its own program: it counts the threads of the process.
 #![cfg(target_os = "linux")]
 
+use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -27,8 +28,9 @@ fn film() -> PathBuf {
     path
 }
 
+/// Only `close` drops the player: a failed test must not hang in the drop of another one.
 struct Playback {
-    player: Player,
+    player: ManuallyDrop<Player>,
     backend: Arc<Headless>,
     events: Receiver<Event>,
 }
@@ -40,7 +42,7 @@ impl Playback {
         let player = Player::open(path.to_str().unwrap(), backend.clone(), Arc::new(codecs::context()),
             PlayerOptions { realtime: true, ..PlayerOptions::default() },
             move |event| { let _ = tx.send(event); });
-        Self { player, backend, events }
+        Self { player: ManuallyDrop::new(player), backend, events }
     }
 
     /// Plays to the end, which must have shown every picture.
@@ -64,7 +66,7 @@ impl Playback {
     fn close(self, what: &str) {
         let (tx, done) = std::sync::mpsc::channel();
         let closer = std::thread::spawn(move || {
-            drop(self.player);
+            drop(ManuallyDrop::into_inner(self.player));
             let _ = tx.send(());
         });
         assert!(done.recv_timeout(Duration::from_secs(5)).is_ok(), "{what}: the player did not close in 5 s");
@@ -108,6 +110,8 @@ fn a_player_that_waits_at_the_end_closes_and_the_next_film_starts() {
     for round in 0..3 {
         // The next film starts while the first one still waits at its end.
         let first = Playback::to_end(&path);
+        // A player that leaves at its end is gone by then.
+        std::thread::sleep(Duration::from_millis(300));
         assert!(threads().iter().any(|name| name.starts_with("peartube-playe")), "the player does not wait at its end");
         let next = Playback::to_end(&path);
         first.close(&format!("round {round}, first film"));
