@@ -17,7 +17,7 @@ python3 scripts/upstream-status.py [--merge]        # check fork divergence from
 
 Release builds use `lto = "fat"`, `codegen-units = 1`, and `strip = true`:
 
-- `opt-level = 3`: hot decoders (`oxideav-h264`, `oxideav-h265`, `oxideav-av1`, `oxideav-vp9`, `oxideav-mpeg12video`, `oxideav-mpeg4video`, `codec-mlp`) and `perf`.
+- `opt-level = 3`: hot decoders (`oxideav-h264`, `oxideav-h265`, `oxideav-av1`, `oxideav-vp9`, `oxideav-mpeg12video`, `oxideav-mpeg4video`, `codec-mlp`), `codec-dav1d`'s frame copy, and `perf`. dav1d itself is C, built by [`build-dav1d.sh`](../scripts/build-dav1d.sh) with meson's `release` build type.
 - `opt-level = 2`: `oxideav-core`.
 - `opt-level = "s"`: `oxideav-pixfmt`, `oxideav-mkv`, `oxideav-mp4`, and the workspace default, which applies to `e2e` and `check-*`.
 - `opt-level = "z"`: all other workspace crates and external dependencies.

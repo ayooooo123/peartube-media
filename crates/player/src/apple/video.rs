@@ -108,6 +108,7 @@ use crate::apple::util::{
     annex_b_to_length_prefixed, create_block_buffer_from_bytes, find_atom, parse_avcc,
     parse_hvcc, SendSync,
 };
+use crate::apple::trace::{self, ptrace};
 use crate::backend::{
     Clock, PictureReady, ProducerId, SinkError, VideoControl, VideoError, VideoMode,
     VideoOutput, VideoRequest, VideoSink, VideoTarget,
@@ -1011,9 +1012,11 @@ unsafe impl objc2::RefEncode for OpaqueFigVideoQueue {
 /// `PhotosensitiveMitigation = 1` plist never washes lightning or HDR scenes into `#262626` grey.
 unsafe fn disable_pse_mitigation_on_layer(layer: &AVSampleBufferDisplayLayer) -> bool {
     let Some(syms) = PSE_SYMS.as_ref() else {
+        ptrace!(None, "pse_skip reason=no_private_symbols");
         return true;
     };
     if renderer_path(layer) != RendererPath::Modern {
+        ptrace!(None, "pse_skip reason=legacy_renderer");
         return true;
     }
     objc2::exception::catch(std::panic::AssertUnwindSafe(|| unsafe {
@@ -1021,11 +1024,13 @@ unsafe fn disable_pse_mitigation_on_layer(layer: &AVSampleBufferDisplayLayer) ->
         let sel = objc2::sel!(_copyVideoQueue);
         let responds: bool = objc2::msg_send![&*renderer, respondsToSelector: sel];
         if !responds {
+            ptrace!(None, "pse_skip reason=no_copyVideoQueue");
             return true;
         }
         let vq_raw: *const OpaqueFigVideoQueue = objc2::msg_send![&*renderer, _copyVideoQueue];
         let vq = vq_raw.cast::<CFType>();
         if vq.is_null() {
+            ptrace!(None, "pse_attempt result=no_video_queue");
             return false;
         }
         let mut done = false;
@@ -1062,6 +1067,7 @@ unsafe fn disable_pse_mitigation_on_layer(layer: &AVSampleBufferDisplayLayer) ->
                                             ptr::from_ref(no).cast(),
                                         );
                                         CFRelease(arr);
+                                        ptrace!(None, "pse_attempt result=set_status st={st}");
                                         done = st == 0;
                                     }
                                 }
@@ -1073,9 +1079,15 @@ unsafe fn disable_pse_mitigation_on_layer(layer: &AVSampleBufferDisplayLayer) ->
             }
         }
         CFRelease(vq);
+        if !done {
+            ptrace!(None, "pse_attempt result=not_disabled");
+        }
         done
     }))
-    .unwrap_or(true)
+    .unwrap_or_else(|_| {
+        ptrace!(None, "pse_skip reason=objc_exception");
+        true
+    })
 }
 
 /// Materializes `layer`'s `FigImageQueue` with a 16x16 non-`IOSurface` `DoNotDisplay` prime
@@ -1343,6 +1355,10 @@ impl NativeDecoder {
         if status == 0 {
             Ok(())
         } else {
+            ptrace!(
+                trace::cm_pts(unsafe { sample.presentation_time_stamp() }),
+                "vt_decode_error status={status}"
+            );
             Err(SinkError::Fallback(format!(
                 "VTDecompressionSessionDecodeFrame: {status}"
             )))
@@ -1352,6 +1368,7 @@ impl NativeDecoder {
     fn finish(&self) -> Result<(), SinkError> {
         let status = unsafe { VTDecompressionSessionWaitForAsynchronousFrames(&*self.session) };
         if status != 0 {
+            ptrace!(None, "vt_finish_error status={status}");
             return Err(SinkError::Fallback(format!(
                 "VTDecompressionSessionWaitForAsynchronousFrames: {status}"
             )));
@@ -1363,6 +1380,7 @@ impl NativeDecoder {
     fn retire(mut self) -> Result<(), String> {
         let status = unsafe { VTDecompressionSessionWaitForAsynchronousFrames(&*self.session) };
         unsafe { VTDecompressionSessionInvalidate(&*self.session) };
+        ptrace!(None, "vt_invalidate via=retire wait_status={status}");
         self.retired = true;
         if status != 0 {
             return Err(format!(
@@ -1384,8 +1402,9 @@ impl Drop for NativeDecoder {
         }
         // Best-effort last resort; not proof of successful cleanup.
         unsafe {
-            let _ = VTDecompressionSessionWaitForAsynchronousFrames(&*self.session);
+            let status = VTDecompressionSessionWaitForAsynchronousFrames(&*self.session);
             VTDecompressionSessionInvalidate(&*self.session);
+            ptrace!(None, "vt_invalidate via=drop wait_status={status}");
         }
     }
 }
@@ -1457,6 +1476,7 @@ impl DecodedOutput {
     }
 
     fn publish_failure(&self, msg: String) {
+        ptrace!(None, "decode_failure msg={msg:?}");
         *self.failed.lock() = Some(msg.clone());
         let producer = ProducerId(self.producer.load(Ordering::Acquire));
         let control = self.control.lock().clone();
@@ -1492,6 +1512,7 @@ unsafe extern "C" fn decoded_picture(
     }
     if status != 0 {
         drop(current);
+        ptrace!(trace::cm_pts(timestamp), "vt_callback_error status={status}");
         output.publish_failure(format!("VideoToolbox decoded-picture callback: {status}"));
         return;
     }
@@ -1702,7 +1723,9 @@ impl AppleMain {
     }
 
     pub(crate) fn set_stream_edr(&self, enabled: bool) {
-        self.stream_edr.store(enabled, Ordering::Release);
+        if self.stream_edr.swap(enabled, Ordering::AcqRel) != enabled {
+            ptrace!(None, "stream_edr on={}", u8::from(enabled));
+        }
     }
 
     pub(crate) fn is_renderer_ready(&self) -> bool {
@@ -2064,6 +2087,7 @@ impl AppleMain {
                 return;
             }
             this.pse_disabled.store(false, Ordering::Release);
+            ptrace!(None, "layer_flush remove_image={}", u8::from(remove_displayed_image));
             let res = objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
             let disarm_ready = this.media_ready_armed.swap(false, Ordering::AcqRel);
             this.renderer_ready.store(true, Ordering::Release);
@@ -2217,6 +2241,9 @@ impl AppleMain {
                             }));
                         }
                         this_ready.renderer_ready.store(true, Ordering::Release);
+                        // Serialize with the owner's ready check under the mailbox lock so
+                        // this wake cannot land between that check and its condvar wait.
+                        drop(mailbox_ready.lock());
                         mailbox_ready.condvar.notify_all();
                         control_ready.wake();
                     });
@@ -2236,10 +2263,30 @@ impl AppleMain {
             }
             this.renderer_ready.store(true, Ordering::Release);
 
-            let want_edr =
-                this.stream_edr.load(Ordering::Acquire) || unsafe { sample_needs_edr(&sample) };
+            let tracing = trace::enabled();
+            let stream_edr = this.stream_edr.load(Ordering::Acquire);
+            let want_edr = stream_edr || unsafe { sample_needs_edr(&sample) };
             if this.edr_applied.swap(want_edr, Ordering::AcqRel) != want_edr {
                 unsafe { super::set_layer_edr(&layer_for_enqueue.0, want_edr) };
+                if tracing {
+                    // Recomputed only here so the untraced path keeps its short-circuit.
+                    let sample_edr = unsafe { sample_needs_edr(&sample) };
+                    let cause = match (stream_edr, sample_edr) {
+                        (true, true) => "stream+sample",
+                        (true, false) => "stream",
+                        (false, true) => "sample",
+                        (false, false) => "neither",
+                    };
+                    trace::emit(
+                        Some(pts),
+                        format_args!(
+                            "edr_set on={} cause={cause} stream_edr={} sample_edr={}",
+                            u8::from(want_edr),
+                            u8::from(stream_edr),
+                            u8::from(sample_edr)
+                        ),
+                    );
+                }
             }
 
             if !this.pse_disabled.load(Ordering::Acquire) {
@@ -2251,6 +2298,12 @@ impl AppleMain {
                         prime_and_disable_pse_mitigation_on_layer(&layer_for_enqueue.0)
                     }
                 };
+                ptrace!(
+                    Some(pts),
+                    "pse_result ok={} stage={}",
+                    u8::from(ok),
+                    if already_enqueued { "pre_enqueue" } else { "prime" }
+                );
                 if ok {
                     this.pse_disabled.store(true, Ordering::Release);
                 }
@@ -2263,10 +2316,16 @@ impl AppleMain {
             }));
 
             if enqueued.is_ok() {
-                if !this.pse_disabled.load(Ordering::Acquire)
-                    && unsafe { disable_pse_mitigation_on_layer(&layer_for_enqueue.0) }
-                {
-                    this.pse_disabled.store(true, Ordering::Release);
+                if tracing {
+                    trace::note_enqueued(pts);
+                    trace::heartbeat(pts, want_edr, stream_edr);
+                }
+                if !this.pse_disabled.load(Ordering::Acquire) {
+                    let ok = unsafe { disable_pse_mitigation_on_layer(&layer_for_enqueue.0) };
+                    ptrace!(Some(pts), "pse_result ok={} stage=post_enqueue", u8::from(ok));
+                    if ok {
+                        this.pse_disabled.store(true, Ordering::Release);
+                    }
                 }
                 {
                     let mut state = mailbox_cb.lock();
@@ -2367,6 +2426,7 @@ impl AppleMain {
         }
 
         self.layer_lease.lock().start_unbind(self.sink_id);
+        ptrace!(None, "unbind_start sink={}", self.sink_id);
         let ticket = self.acquire_cleanup_slot();
 
         let layer_for_unbind = SendSync(self.layer.0.clone());
@@ -2387,9 +2447,16 @@ impl AppleMain {
             this.renderer_ready.store(true, Ordering::Release);
             let res = objc2::exception::catch(std::panic::AssertUnwindSafe(|| unsafe {
                 this.pse_disabled.store(false, Ordering::Release);
-                if this.edr_applied.swap(false, Ordering::AcqRel) {
+                let edr_was = this.edr_applied.swap(false, Ordering::AcqRel);
+                if edr_was {
                     super::set_layer_edr(&layer_for_unbind.0, false);
                 }
+                ptrace!(
+                    None,
+                    "unbind_layer sink={} edr_was={} edr=0",
+                    this.sink_id,
+                    u8::from(edr_was)
+                );
                 if let Some(obs) = observer {
                     NSNotificationCenter::defaultCenter().removeObserver(obs.0.as_ref());
                 }
@@ -2442,6 +2509,7 @@ impl AppleMain {
                 }
             }));
             if res.is_err() {
+                ptrace!(None, "unbind_error sink={} reason=objc_exception", this.sink_id);
                 this.layer_lease.lock().finish_unbind(this.sink_id, false);
                 this.complete_ticket(ticket, Err("Obj-C exception during unbind".into()));
             }
@@ -2888,6 +2956,10 @@ fn owner_loop(
     let mut pending_replacement: Option<VideoRequest> = None;
     // Bounded held output while renderer is not ready.
     let mut held_output: Option<HeldSample> = None;
+    // Lost-callback fallback: a held sample normally waits for the armed
+    // `requestMediaDataWhenReady` block; this only bounds a callback that never fires.
+    const HELD_FORCED_RETRY: Duration = Duration::from_millis(250);
+    let mut held_forced_retry_at: Option<Instant> = None;
     // Drain completed locally for producer (mailbox also records it).
     let mut local_drain_done: Option<ProducerId> = None;
     // VT finish() completed once per producer (separate from tail delivery).
@@ -2909,20 +2981,27 @@ fn owner_loop(
 
         let (setup, drain, retired, control_snap) = {
             let mut state = mailbox.lock();
+            let renderer_ready = main_bridge.is_renderer_ready();
+            let held_blocked = held_output.is_some() && !renderer_ready;
+            if !held_blocked {
+                held_forced_retry_at = None;
+            }
             if !Mailbox::owner_wait_predicate(
                 &state,
                 applied_control_revision,
-                held_output.is_some() && main_bridge.is_renderer_ready(),
+                held_output.is_some() && renderer_ready,
             ) {
                 // Timed wait so VT failure cells or fallback polling still progress cleanly.
-                let timeout = if held_output.is_some() {
-                    Duration::from_millis(8)
-                } else {
-                    Duration::from_millis(50)
-                };
-                mailbox.condvar.wait_for(&mut state, timeout);
-                if held_output.is_some() {
-                    main_bridge.renderer_ready.store(true, Ordering::Release);
+                // Renderer capacity arrives through the armed ready block, which
+                // notifies this condvar; no short poll is needed while it is armed.
+                mailbox.condvar.wait_for(&mut state, Duration::from_millis(50));
+                if held_blocked && !main_bridge.is_renderer_ready() {
+                    let now = Instant::now();
+                    let due = *held_forced_retry_at.get_or_insert(now + HELD_FORCED_RETRY);
+                    if now >= due {
+                        held_forced_retry_at = None;
+                        main_bridge.renderer_ready.store(true, Ordering::Release);
+                    }
                 }
             }
             if state.retired {
@@ -3421,6 +3500,7 @@ fn owner_loop(
                     if held.input_credit {
                         mailbox.release_input_credit();
                     }
+                    req.control.wake();
                 } else {
                     let returned = Arc::new(Mutex::new(None));
                     let input_credit = held.input_credit;
@@ -3477,6 +3557,7 @@ fn owner_loop(
                                 });
                             } else if input_credit {
                                 mailbox.release_input_credit();
+                                req.control.wake();
                             }
                         }
                         Err(e) => {
@@ -4960,13 +5041,11 @@ pub(crate) fn pack_yuv420p_to_nv12(
         {
             continue;
         }
-        let u_row = &u_src[u_start..u_start + chroma_w];
-        let v_row = &v_src[v_start..v_start + chroma_w];
-        let uv_row = &mut uv_dst[uv_start..uv_start + chroma_w * 2];
-        for c in 0..chroma_w {
-            uv_row[c * 2] = u_row[c];
-            uv_row[c * 2 + 1] = v_row[c];
-        }
+        crate::pixpack::interleave_u8(
+            &u_src[u_start..u_start + chroma_w],
+            &v_src[v_start..v_start + chroma_w],
+            &mut uv_dst[uv_start..uv_start + chroma_w * 2],
+        );
     }
 }
 
@@ -5375,13 +5454,12 @@ pub(crate) fn pack_yuv420p10le_to_p010(
         if src_start + width * 2 > y_src.len() || dst_start + width * 2 > y_dst.len() {
             continue;
         }
-        let src_row = &y_src[src_start..src_start + width * 2];
-        let dst_row = &mut y_dst[dst_start..dst_start + width * 2];
-        for c in 0..width {
-            let sample = u16::from_le_bytes([src_row[c * 2], src_row[c * 2 + 1]]);
-            let shifted = sample << 6;
-            dst_row[c * 2..c * 2 + 2].copy_from_slice(&shifted.to_ne_bytes());
-        }
+        crate::pixpack::shift_u16(
+            &y_src[src_start..src_start + width * 2],
+            &mut y_dst[dst_start..dst_start + width * 2],
+            6,
+            0xFFFF,
+        );
     }
 
     let chroma_h = height.div_ceil(2);
@@ -5396,17 +5474,13 @@ pub(crate) fn pack_yuv420p10le_to_p010(
         {
             continue;
         }
-        let u_row = &u_src[u_start..u_start + chroma_w * 2];
-        let v_row = &v_src[v_start..v_start + chroma_w * 2];
-        let uv_row = &mut uv_dst[uv_start..uv_start + chroma_w * 4];
-        for c in 0..chroma_w {
-            let u_sample = u16::from_le_bytes([u_row[c * 2], u_row[c * 2 + 1]]);
-            let v_sample = u16::from_le_bytes([v_row[c * 2], v_row[c * 2 + 1]]);
-            let u_shifted = u_sample << 6;
-            let v_shifted = v_sample << 6;
-            uv_row[c * 4..c * 4 + 2].copy_from_slice(&u_shifted.to_ne_bytes());
-            uv_row[c * 4 + 2..c * 4 + 4].copy_from_slice(&v_shifted.to_ne_bytes());
-        }
+        crate::pixpack::interleave_shift_u16(
+            &u_src[u_start..u_start + chroma_w * 2],
+            &v_src[v_start..v_start + chroma_w * 2],
+            &mut uv_dst[uv_start..uv_start + chroma_w * 4],
+            6,
+            0xFFFF,
+        );
     }
 }
 
@@ -5639,55 +5713,48 @@ unsafe fn try_pack_direct_planar_into_pixel_buffer(
                 }
             }
             for r in 0..ch {
-                let su = r * up.stride;
-                let sv = r * vp.stride;
+                let u = up.data.get(r * up.stride..).unwrap_or_default();
+                let v = vp.data.get(r * vp.stride..).unwrap_or_default();
                 let d = r * uv_stride;
-                let pairs = cw.min(up.stride).min(vp.stride).min(uv_stride / 2);
-                for x in 0..pairs {
-                    if su + x < up.data.len() && sv + x < vp.data.len() {
-                        uv_dst[d + x * 2] = up.data[su + x];
-                        uv_dst[d + x * 2 + 1] = vp.data[sv + x];
-                    }
-                }
+                let pairs = cw
+                    .min(up.stride)
+                    .min(vp.stride)
+                    .min(uv_stride / 2)
+                    .min(u.len())
+                    .min(v.len());
+                crate::pixpack::interleave_u8(u, v, &mut uv_dst[d..d + pairs * 2]);
             }
-        } else if dst_bits == 16 {
-            // CoreVideo `ptv0` / `ptf0` preserves all 12/16 active bits in MSB-aligned `u16` without truncation.
-            let map_16 = |raw: u16| -> u16 { if src_bits == 12 { raw << 4 } else { raw } };
+        } else if dst_bits == 16 || src_bits == 10 {
+            // CoreVideo `ptv0` / `ptf0` preserves all 12/16 active bits in MSB-aligned `u16` without
+            // truncation; `x420` / `x422` / `x444` place 10 active bits in bits 15..6.
+            let shift = match (dst_bits, src_bits) {
+                (16, 12) => 4,
+                (16, _) => 0,
+                _ => 6,
+            };
             for r in 0..y_h {
-                let s = r * yp.stride;
+                let src = yp.data.get(r * yp.stride..).unwrap_or_default();
                 let d = r * y_stride;
-                let cols = width.min(yp.stride / 2).min(y_stride / 2);
-                for x in 0..cols {
-                    let so = s + x * 2;
-                    if so + 2 <= yp.data.len() {
-                        let v = map_16(u16::from_le_bytes([yp.data[so], yp.data[so + 1]]));
-                        y_dst[d + x * 2..d + x * 2 + 2].copy_from_slice(&v.to_le_bytes());
-                    }
-                }
+                let cols = width.min(yp.stride / 2).min(y_stride / 2).min(src.len() / 2);
+                crate::pixpack::shift_u16(src, &mut y_dst[d..d + cols * 2], shift, 0xFFFF);
             }
             for r in 0..ch {
-                let su = r * up.stride;
-                let sv = r * vp.stride;
+                let u = up.data.get(r * up.stride..).unwrap_or_default();
+                let v = vp.data.get(r * vp.stride..).unwrap_or_default();
                 let d = r * uv_stride;
-                let cols = cw.min(up.stride / 2).min(vp.stride / 2).min(uv_stride / 4);
-                for x in 0..cols {
-                    let uo = su + x * 2;
-                    let vo = sv + x * 2;
-                    if uo + 2 <= up.data.len() && vo + 2 <= vp.data.len() {
-                        let u = map_16(u16::from_le_bytes([up.data[uo], up.data[uo + 1]]));
-                        let v = map_16(u16::from_le_bytes([vp.data[vo], vp.data[vo + 1]]));
-                        uv_dst[d + x * 4..d + x * 4 + 2].copy_from_slice(&u.to_le_bytes());
-                        uv_dst[d + x * 4 + 2..d + x * 4 + 4].copy_from_slice(&v.to_le_bytes());
-                    }
-                }
+                let cols = cw
+                    .min(up.stride / 2)
+                    .min(vp.stride / 2)
+                    .min(uv_stride / 4)
+                    .min(u.len() / 2)
+                    .min(v.len() / 2);
+                crate::pixpack::interleave_shift_u16(u, v, &mut uv_dst[d..d + cols * 4], shift, 0xFFFF);
             }
         } else {
-            // CoreVideo `x420` / `x422` / `x444` places 10 active bits in bits 15..6 (`<< 6` from 10-bit).
-            // When narrowing 12-bit FEL or 16-bit sources onto a 10-bit pool, apply deterministic
+            // Narrowing 12-bit FEL or 16-bit sources onto a 10-bit pool: apply deterministic
             // spatial TPDF dithering over the discarded 6 LSBs (`[0..63]`) so PQ gradients never band.
             let map_u16 = |raw: u16, x: usize, r: usize| -> u16 {
                 match src_bits {
-                    10 => raw << 6,
                     12 => {
                         let msb16 = raw << 4;
                         let h = ((x as u32).wrapping_mul(0x9E37_79B9) ^ (r as u32).wrapping_mul(0x85EB_CA6B)).rotate_right(11);

@@ -49,7 +49,9 @@ Inputs come primarily from host-provided [`ByteSource`](../crates/player/src/sou
 Implement `ByteSource` (`size() -> Option<u64>`, `read_at(offset, buf)`, `cancel()`, optional `extension_hint()`) and pass it to `Player::open_source`.
 
 - `size() == Some(_)` enables random-access seeking. `None` streams unbounded or live input.
-- `Player` registers its `SourceMonitor` before it starts the pipeline thread. `Drop` can therefore call `ByteSource::cancel()` immediately, which unblocks in-flight IPC reads and lets the read-ahead worker join cleanly.
+- `read_at` returning `Ok(0)` before `size()` ends the stream there until the next seek. A seek asks again, so a source still receiving bytes is read on once it has them.
+- `read_at` calls come one at a time from one thread. Return `true` from `concurrent_reads()` only if `read_at` returns the right bytes when several calls at different offsets run at once, and `cancel()` unblocks all of them. The player then keeps up to four requests in flight, which saves round trips on a high-latency link.
+- `Player` registers its `SourceMonitor` before it starts the pipeline thread. `Drop` can therefore call `ByteSource::cancel()` immediately, which unblocks in-flight IPC reads and lets the read-ahead workers join cleanly.
 
 ## Native views
 
@@ -63,6 +65,7 @@ On `player`:
 - Default builds support `ByteSource`, local paths, `file://` and plain `http://`. They leave out `rustls` and `ring` to save binary size.
 - `https` enables `oxideav-http/tls` for `https://` URLs.
 - `probe` enables the Android NDK probe examples (`android_probe`, `android_sync`).
+- `dav1d` (off, no app enables it) decodes AV1 in software on macOS and iOS with stock dav1d 1.5.5, a C library with hand-written assembly, instead of oxideav-av1. VideoToolbox's hardware decoder stays first, oxideav-av1 takes over when dav1d fails to open or to decode, and other targets ignore the feature. Build the library for the target first: `eval "$(scripts/build-dav1d.sh <target> <prefix>)"`. `player::apple::dav1d::set_settings` sets dav1d's threads and frame delay; on iOS the frame delay defaults to 2 to bound memory. Ship dav1d's notice, [`LICENSE-dav1d`](../crates/codec-dav1d/LICENSE-dav1d) (BSD-2-Clause), with any build that turns it on.
 
 On `codecs`:
 

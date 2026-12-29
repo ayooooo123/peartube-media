@@ -36,6 +36,10 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python3 -B -m unittest -v scripts/ci/test_audit_gates.py
+      - name: Run deckard-bench report control tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -B -m unittest -v crates/deckard-bench/test_bench.py
 
   model-trailers:
     name: "G12: Model trailers"

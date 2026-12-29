@@ -25,6 +25,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run target-agnostic suspend_scope, subtitle lease, and resume_paused tests
         run: cargo test -p player --lib -- suspend_scope
+      - name: Run software frame pack kernel tests
+        run: |
+          cargo test -p player --lib -- pixpack 2>&1 | tee /dev/stderr | grep -E '^test result: ok\. [1-9][0-9]* passed'
       - name: Check first-byte deadlines and HTTP recovery
         run: cargo test -p player --lib -- source::tests::peer_wait_ source::tests::read_ahead_recovers_across_stalled_http_socket source::tests::http_source_config
       # `cargo test` passes when a filter matches no test. The two steps below
@@ -32,6 +35,10 @@ jobs:
       - name: Check HTTP length probes and end queries
         run: |
           cargo test -p player --lib -- source::tests::http_length_probe source::tests::http_end_query 2>&1 | tee /dev/stderr | grep -E '^test result: ok\. [1-9][0-9]* passed'
+      - name: Check ByteSource block read-ahead
+        run: |
+          set -o pipefail
+          cargo test -p player --lib -- source::tests::byte_source_ 2>&1 | tee /dev/stderr | grep -E '^test result: ok\. [1-9][0-9]* passed'
       - name: Run target-agnostic Android audio passthrough policy tests
         run: cargo test -p player --lib -- android_audio_policy
       - name: Run Android paused-frame surface policy tests

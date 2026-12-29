@@ -1,0 +1,2 @@
+{"linux-x86_64": {"pt": 17546376, "deckard": 15633144, "stock": 15674096}, "android-arm64": {"pt": 13467944, "deckard": 9341464},
+      "android-arm64, app's Android set": {"pt": 7992784, "deckard": 9341464, "note": "PearTube without software AV1/HEVC (MediaCodec); FFmpeg keeps dav1d + hevc"}}
