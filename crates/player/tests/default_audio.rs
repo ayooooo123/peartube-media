@@ -2,9 +2,10 @@
 //! several PCM tracks.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use player::source::ByteSource;
-use player::{Headless, Player, PlayerOptions};
+use player::{Headless, Player, PlayerOptions, State};
 
 struct Bytes(Vec<u8>);
 
@@ -149,6 +150,36 @@ fn a_chosen_track_that_cannot_play_gives_way_to_the_default() {
     let film = [audio("hin"), unknown, audio("eng")];
     for chosen in [1, 9] {
         assert_eq!(plays_with(&film, &["en"], Some(chosen)), Some(2), "track {chosen}");
+    }
+}
+
+/// The app restores a remembered choice after `open`, so it can come as a switch.
+#[test]
+fn a_switch_to_a_track_that_cannot_play_keeps_the_sound() {
+    let unknown = Audio { codec: "A_NO_SUCH_CODEC", ..audio("eng") };
+    let film = mkv(&[audio("hin"), unknown, audio("eng")]);
+    for (chosen, playing) in [(Some(1), Some(2)), (Some(9), Some(2)), (Some(0), Some(0)), (None, None)] {
+        let options = PlayerOptions { audio_languages: vec!["en".into()], ..PlayerOptions::default() };
+        let source = Arc::new(Bytes(film.clone()));
+        let player = Player::open_source(source, Headless::new(), Arc::new(codecs::context()), options, |_| {});
+        player.pause();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let wait_for = |what: &str, done: &dyn Fn(&State) -> bool| {
+            while !done(&player.state()) {
+                assert!(Instant::now() < deadline, "{what}: {:?}", player.state());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for("no tracks", &|state| !state.tracks.is_empty());
+        assert_eq!(player.state().audio, Some(2));
+        player.select_audio(chosen);
+        // Both selections are applied together, so this one tells when the first was.
+        player.select_subtitle(Some(77));
+        wait_for("no switch", &|state| state.subtitle == Some(77));
+        assert_eq!(player.state().audio, playing, "after a switch to {chosen:?}");
+        player.play();
+        let state = player.wait();
+        assert_eq!((state.audio, state.error), (playing, None), "at the end, after a switch to {chosen:?}");
     }
 }
 
