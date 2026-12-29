@@ -714,38 +714,50 @@ mod tests {
         assert_eq!(next(&mut *demuxer), at(3, true, &[&fourth, &[picture(13)]]));
     }
 
-    /// The film starts with an SPS 0 of 4:3 pixels. A later keyframe has its own SPS 1, of square pixels.
+    /// One keyframe has two PPS 0. The last one counts, there and at the next keyframe.
     #[test]
-    fn a_keyframe_keeps_the_shape_of_its_own_sps() {
-        let h264 = (
-            Codec::H264,
-            vec![vec![0x67, 0x42, 0, 0x1E, 0xDA, 5, 7, 0xEC, 0x38, 2], h264_set(8, 0, 1)],
-            vec![vec![0x67, 0x42, 0, 0x1E, 0x56, 0x81, 0x41, 0xFB, 1, 0, 0x80], h264_set(8, 1, 1)],
-            vec![0x65, 10, 0x80],
-        );
+    fn the_last_of_two_sets_with_one_id_counts() {
+        let mut demuxer = open(vec![
+            at(0, true, &[&sets(1), &[picture(10)]]),
+            at(1, true, &[&[pps(0, 2), pps(0, 3)], &[picture(11)]]),
+            at(2, true, &[&[picture(12)]]),
+        ]);
+        demuxer.next_packet().unwrap();
+        let last = [vps(0, 1), sps(0, 1), pps(0, 3)];
+        assert_eq!(next(&mut *demuxer), at(1, true, &[&last, &[picture(11)]]));
+        assert_eq!(next(&mut *demuxer), at(2, true, &[&last, &[picture(12)]]));
+    }
+
+    /// The film starts with an SPS 0 of 4:3 pixels. A later keyframe has its own SPS 1, of square pixels.
+    fn keeps_the_shape_of_its_own_sps(codec: Codec, first: &[Vec<u8>], own: &[Vec<u8>], idr: Vec<u8>) {
+        let idr = [idr];
+        let packets = vec![at(0, true, &[first, &idr]), at(1, true, &[own, &idr])];
+        let mut demuxer = start(fake(codec, empty_record(codec), packets));
+        let params = demuxer.streams()[0].params.clone();
+        for shape in [Some((4, 3)), None] {
+            let packet = demuxer.next_packet().unwrap();
+            let sps_0 = &first[first.len() - 2];
+            assert!(extract_nals(&packet.data, FOUR).contains(&&sps_0[..]), "SPS 0 is there");
+            assert_eq!(super::super::aspect::pixel_aspect(&params, &packet.data), Some(shape));
+        }
+    }
+
+    #[test]
+    fn an_h264_keyframe_keeps_the_shape_of_its_own_sps() {
+        let first = [vec![0x67, 0x42, 0, 0x1E, 0xDA, 5, 7, 0xEC, 0x38, 2], h264_set(8, 0, 1)];
+        let own = [vec![0x67, 0x42, 0, 0x1E, 0x56, 0x81, 0x41, 0xFB, 1, 0, 0x80], h264_set(8, 1, 1)];
+        keeps_the_shape_of_its_own_sps(Codec::H264, &first, &own, vec![0x65, 10, 0x80]);
+    }
+
+    #[test]
+    fn an_hevc_keyframe_keeps_the_shape_of_its_own_sps() {
         // One layer, Main, level 3.1.
         let hevc_sps = |end: &[u8]| {
             [[0x42, 1, 1, 1, 0x60, 0, 0, 3, 0, 0xB0, 0, 0, 3, 0, 0, 3, 0, 0x5D].as_slice(), end].concat()
         };
-        let hevc = (
-            Codec::Hevc,
-            vec![vps(0, 1), hevc_sps(&[0xA0, 0x0A, 8, 0x0F, 0x16, 0x5A, 0xE4, 0x93, 8, 0xC3, 0x80, 8]), pps(0, 1)],
-            vec![hevc_sps(&[0x48, 2, 0x82, 3, 0xC5, 0x96, 0xB9, 0x24, 0xC2, 0x30, 0x10, 2]), pps(1, 1)],
-            picture(10),
-        );
-        for (codec, first, own, idr) in [h264, hevc] {
-            let idr = [idr];
-            let packets = vec![at(0, true, &[&first, &idr]), at(1, true, &[&own, &idr])];
-            let mut demuxer = start(fake(codec, empty_record(codec), packets));
-            let params = demuxer.streams()[0].params.clone();
-            for shape in [Some((4, 3)), None] {
-                let packet = demuxer.next_packet().unwrap();
-                let sps_0 = &first[first.len() - 2];
-                assert!(extract_nals(&packet.data, FOUR).contains(&&sps_0[..]), "SPS 0 is there");
-                let found = super::super::aspect::pixel_aspect(&params, &packet.data);
-                assert_eq!(found, Some(shape), "{}", params.codec_id.as_str());
-            }
-        }
+        let sps_0 = hevc_sps(&[0xA0, 0x0A, 8, 0x0F, 0x16, 0x5A, 0xE4, 0x93, 8, 0xC3, 0x80, 8]);
+        let sps_1 = hevc_sps(&[0x48, 2, 0x82, 3, 0xC5, 0x96, 0xB9, 0x24, 0xC2, 0x30, 0x10, 2]);
+        keeps_the_shape_of_its_own_sps(Codec::Hevc, &[vps(0, 1), sps_0, pps(0, 1)], &[sps_1, pps(1, 1)], picture(10));
     }
 
     #[test]
