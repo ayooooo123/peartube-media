@@ -19,6 +19,7 @@ mod aspect;
 mod captions;
 mod entry;
 mod decode_order;
+mod parameter_sets;
 mod default_audio;
 mod timeline;
 pub mod mkv_meta;
@@ -1241,7 +1242,15 @@ fn run_player_pipeline(
             }
         }
     };
-    let mut demuxer = decode_order::wrap(hevc_packets::wrap(timeline::wrap(demuxer)));
+    let state = shared.clone();
+    let interrupted = move || {
+        if state.stopped.load(Ordering::SeqCst) {
+            return Some(parameter_sets::Interrupt::Stop);
+        }
+        let applied = (*state.active_seek.lock()).map_or(0, |seek| seek.generation);
+        (state.seek_gen.load(Ordering::SeqCst) != applied).then_some(parameter_sets::Interrupt::Seek)
+    };
+    let mut demuxer = decode_order::wrap(parameter_sets::wrap(hevc_packets::wrap(timeline::wrap(demuxer)), interrupted));
 
     // 4. Streams (cap 64; drop video tracks above the size limits).
     let streams_all = demuxer.streams();
