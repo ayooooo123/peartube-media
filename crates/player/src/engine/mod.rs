@@ -247,7 +247,7 @@ pub(crate) struct Lane {
     consumed: AtomicBool,
     /// The seek generation whose end marker the consumer took last, or
     /// `NO_END`; changed only with `queue` locked.
-    ended_gen: AtomicU64,
+    pub(crate) ended_gen: AtomicU64,
     // VecDeque avoids O(N) memmove on 1200 Hz TrueHD packet pops.
 }
 
@@ -1954,6 +1954,15 @@ fn run_demux_loop(run: &mut Run<'_>) {
             let drained = [run.video_thread.as_ref(), run.audio_thread.as_ref(), subtitles]
                 .into_iter().flatten().all(|thread| thread.handle.is_finished());
             if drained {
+                // A pipeline may have left since the check at the top of this
+                // loop, with the end of an earlier seek: it has not played
+                // this one.
+                if let Some(target) = pending
+                    && restart_ended(run, latest)
+                {
+                    shared.request_audio_recovery_seek(target.target, latest);
+                    continue;
+                }
                 if end_playback(run) {
                     continue;
                 }

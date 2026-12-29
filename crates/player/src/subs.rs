@@ -625,6 +625,7 @@ impl SubtitlePipeline {
             match q.front() {
                 Some(p) if p.packet.stream_index == u32::MAX => {
                     q.pop_front();
+                    self.lane.ended_gen.store(seen_seek, Ordering::SeqCst);
                     return Woke::Eof;
                 }
                 Some(_) => {
