@@ -1210,6 +1210,7 @@ impl CodecMeta {
     }
 }
 
+/// Fields drop in this order: the codec draws into `meta.p5`, and that draws into the window.
 struct CodecSession {
     codec: MediaCodec,
     meta: CodecMeta,
