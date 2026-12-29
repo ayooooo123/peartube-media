@@ -19,6 +19,7 @@ mod aspect;
 mod captions;
 mod entry;
 mod decode_order;
+mod default_audio;
 mod timeline;
 pub mod mkv_meta;
 pub use captions::{CAPTIONS_608, CAPTIONS_708};
@@ -1144,16 +1145,29 @@ fn run_player_pipeline(
     let count = streams_all.len().min(64);
     let mut streams: Vec<StreamInfo> = streams_all[..count].to_vec();
 
+    // What `mkv_meta` adds to the container's metadata for an audio track.
+    let label = |stream: u32, field: &str| {
+        let key = format!("track:{stream}:{field}");
+        demuxer.metadata().iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str())
+    };
     let mut tracks = Vec::new();
-    let mut first_audio = None;
+    let mut audio_tracks = Vec::new();
     let mut first_video = None;
     let mut first_subtitle = None;
     for s in &streams {
         let kind = match s.params.media_type {
             MediaType::Audio => {
-                if first_audio.is_none() {
-                    first_audio = Some(s.index);
-                }
+                audio_tracks.push(default_audio::Candidate {
+                    stream: s.index,
+                    playable: ctx.codecs.has_decoder(&s.params.codec_id),
+                    side: label(s.index, "side").is_some(),
+                    name: label(s.index, "name"),
+                    // MP4's `elng` box is only among the options.
+                    language: (s.params.language.as_deref())
+                        .or_else(|| s.params.options.get("language"))
+                        .or_else(|| label(s.index, "language")),
+                    default: label(s.index, "default").is_some(),
+                });
                 TrackKind::Audio
             }
             MediaType::Video => {
@@ -1185,6 +1199,8 @@ fn run_player_pipeline(
         });
     }
 
+    let default_audio = default_audio::pick(&audio_tracks, &options.audio_languages);
+
     let duration = demuxer
         .duration_micros()
         .map(|us| Duration::from_micros(us.max(0) as u64))
@@ -1215,7 +1231,7 @@ fn run_player_pipeline(
     let options_video = *shared.wanted_video.lock();
     let current_video = options_video.or(first_video);
     let current_audio = match *shared.wanted_audio.lock() {
-        AudioChoice::Default => first_audio,
+        AudioChoice::Default => default_audio,
         AudioChoice::Chosen(stream) => stream,
     };
     let current_subtitle = *shared.wanted_subtitle.lock();

@@ -191,8 +191,38 @@ fn extract_mkv_chapters(dmx: &MkvDemuxer, duration: Option<Duration>) -> Vec<Cha
     out
 }
 
+/// The container's metadata, plus what the choice of a default audio track reads: for stream `n`,
+/// `track:n:name`, `track:n:default`, `track:n:side` (a commentary or description for the visually
+/// impaired) and, for a track that names no language, `track:n:language`.
+fn label_audio_tracks(dmx: &MkvDemuxer) -> Vec<(String, String)> {
+    let mut metadata = dmx.metadata().to_vec();
+    for s in dmx.streams().iter().filter(|s| s.params.media_type == oxideav_core::MediaType::Audio) {
+        let mut add = |field: &str, value: &str| metadata.push((format!("track:{}:{field}", s.index), value.into()));
+        if let Some(identity) = dmx.track_identity(s.index) {
+            if let Some(name) = identity.name() {
+                add("name", name);
+            }
+            if identity.default() {
+                add("default", "1");
+            }
+            if identity.language().is_none() {
+                // RFC 9559 §5.1.4.1.19: `Language` is English unless the file says otherwise.
+                add("language", "eng");
+            }
+        }
+        if dmx
+            .track_audience_flags(s.index)
+            .is_some_and(|flags| flags.commentary() == Some(true) || flags.visual_impaired() == Some(true))
+        {
+            add("side", "1");
+        }
+    }
+    metadata
+}
+
 struct MkvRichDemuxer {
     inner: MkvDemuxer,
+    metadata: Vec<(String, String)>,
     streams: Vec<StreamInfo>,
     /// Per-stream BlockAddID carrying ITU-T T.35 (HDR10+) dynamic metadata, if any.
     t35_add_ids: Vec<Option<u64>>,
@@ -403,7 +433,7 @@ impl Demuxer for MkvRichDemuxer {
     }
 
     fn metadata(&self) -> &[(String, String)] {
-        self.inner.metadata()
+        &self.metadata
     }
 
     fn packet_metadata(&self) -> PacketMetadata {
@@ -514,6 +544,7 @@ fn open_mkv_enriched_inner(
 
     Ok((
         MkvRichDemuxer {
+            metadata: label_audio_tracks(&inner),
             inner,
             streams,
             t35_add_ids,
