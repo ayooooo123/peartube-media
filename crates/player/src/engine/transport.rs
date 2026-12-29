@@ -105,7 +105,8 @@ pub(super) struct Transport {
     switching_audio: bool,
     #[cfg(test)]
     pub(super) tail_waiter: Option<std::sync::mpsc::Sender<()>>,
-    /// Playback ended or failed: the clock stops for good.
+    /// Playback ended or failed: the clock stops. Only a user's seek after
+    /// the end starts it again.
     done: bool,
     /// The clock runs (not paused, not buffering, not done): the free clock
     /// plays, and the audio pipeline plays its output.
@@ -394,6 +395,12 @@ impl SharedState {
     /// the audio plays from `to`.
     pub(super) fn seek_clock(&self, to: Duration) {
         self.update(|t| {
+            if t.done && !self.failed.load(Ordering::SeqCst) {
+                t.done = false;
+                let mut state = self.state.lock();
+                state.ended = false;
+                state.playing = !t.paused;
+            }
             let mut target = self.seek_target.lock();
             t.seek_gen = t.seek_gen.wrapping_add(1);
             self.master.seek(to, t.seek_gen);
@@ -503,9 +510,29 @@ impl SharedState {
         self.update(|t| t.done = true);
     }
 
-    /// `finish` ran: the playback ended or failed.
-    pub(super) fn finished(&self) -> bool {
-        self.transport.lock().done
+    /// Everything has played: the clock stops and `State` says so. False
+    /// when a newer seek waits for the demuxer, or the playback failed.
+    pub(super) fn end(&self) -> bool {
+        let mut ended = false;
+        self.update(|t| {
+            if t.done || t.seek_gen != t.demux_gen {
+                return;
+            }
+            t.done = true;
+            let mut state = self.state.lock();
+            state.ended = true;
+            state.playing = false;
+            ended = true;
+        });
+        ended
+    }
+
+    /// Waits after `end` for a seek, or for the player to be dropped.
+    pub(super) fn wait_after_end(&self) {
+        let mut t = self.transport.lock();
+        while t.done && !self.stopped.load(Ordering::SeqCst) {
+            self.transport_cv.wait(&mut t);
+        }
     }
 
     /// The player is being dropped (`stopped` is set): wake every waiter.
