@@ -1177,9 +1177,12 @@ fn run_player_pipeline(
             }
         }
     };
-    let newest = shared.clone();
-    let seeks = move || if newest.stopped.load(Ordering::SeqCst) { u64::MAX } else { newest.seek_gen.load(Ordering::SeqCst) };
-    let mut demuxer = decode_order::wrap(parameter_sets::wrap(hevc_packets::wrap(timeline::wrap(demuxer)), seeks));
+    let state = shared.clone();
+    let interrupted = move || {
+        let applied = (*state.active_seek.lock()).map_or(0, |seek| seek.generation);
+        state.stopped.load(Ordering::SeqCst) || state.seek_gen.load(Ordering::SeqCst) != applied
+    };
+    let mut demuxer = decode_order::wrap(parameter_sets::wrap(hevc_packets::wrap(timeline::wrap(demuxer)), interrupted));
 
     // 4. Streams (cap 64; drop video tracks above the size limits).
     let streams_all = demuxer.streams();

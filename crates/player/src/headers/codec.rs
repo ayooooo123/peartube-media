@@ -1692,17 +1692,17 @@ impl BitWriter {
     }
 }
 
-pub(crate) struct BitReader<'a> {
+struct BitReader<'a> {
     data: &'a [u8],
     bit_pos: usize,
 }
 
 impl<'a> BitReader<'a> {
-    pub(crate) fn new(data: &'a [u8]) -> Self {
+    fn new(data: &'a [u8]) -> Self {
         Self { data, bit_pos: 0 }
     }
 
-    pub(crate) fn read(&mut self, count: usize) -> Option<u32> {
+    fn read(&mut self, count: usize) -> Option<u32> {
         if self.bit_pos + count > self.data.len() * 8 {
             return None;
         }
@@ -1717,14 +1717,14 @@ impl<'a> BitReader<'a> {
         Some(val)
     }
 
-    pub(crate) fn skip(&mut self, count: usize) -> Option<()> {
+    fn skip(&mut self, count: usize) -> Option<()> {
         if self.bit_pos + count > self.data.len() * 8 {
             return None;
         }
         self.bit_pos += count;
         Some(())
     }
-    pub(crate) fn read_ue(&mut self) -> Option<u32> {
+    fn read_ue(&mut self) -> Option<u32> {
         let mut leading_zeros = 0;
         while self.read(1)? == 0 {
             leading_zeros += 1;
