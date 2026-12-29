@@ -1199,6 +1199,13 @@ struct CodecSession {
     meta: CodecMeta,
 }
 
+impl crate::android_video::teardown::Decoder for CodecSession {
+    type Error = ndk::media_error::MediaError;
+    fn stop(&self) -> Result<(), Self::Error> {
+        self.codec.stop()
+    }
+}
+
 impl CodecSession {
     fn can_reuse(
         &self,
@@ -1990,40 +1997,18 @@ fn session_can_reuse(
 }
 
 /// Stop/delete codec and drop window BEFORE healthy lease release (C2).
-/// Failures quarantine the lease (drop without release_healthy).
 ///
 /// A codec being thrown away is not a playback failure. Some decoders answer
 /// `ErrorUnknown` from `stop()` once they have erred or been stopped elsewhere;
 /// measured on LineageOS Android TV (Pi 4), turning that into a fatal sink
-/// error killed a playback that had already given the codec up. The surface is
-/// still quarantined, because nothing about it can be trusted after a codec
-/// failed on it, but the playback keeps its life.
+/// error killed a playback that had already given the codec up.
 fn teardown_codec_resources(
     session: Option<CodecSession>,
     window: &mut Option<NativeWindow>,
     lease: &mut Option<SurfaceBindingLease>,
-    quarantine_on_error: bool,
 ) -> Result<(), String> {
-    if let Some(session) = session {
-        let CodecSession { codec, .. } = session;
-        if let Err(e) = codec.stop() {
-            eprintln!("[peartube-android] codec stop failed: {e:?}; quarantining its surface");
-            drop(codec);
-            drop(window.take());
-            let _ = lease.take();
-            return Ok(());
-        }
-        // MediaCodec Drop may panic; catch via owner catch_unwind at pool level.
-        drop(codec);
-    }
-    drop(window.take());
-    if let Some(l) = lease.take() {
-        if quarantine_on_error {
-            drop(l);
-        } else {
-            l.release_healthy();
-        }
-    }
+    // MediaCodec Drop may panic; catch via owner catch_unwind at pool level.
+    crate::android_video::teardown::give_back(session, window, lease);
     Ok(())
 }
 
@@ -2127,12 +2112,7 @@ fn run_video_owner(
 
     loop {
         if mailbox.state.lock().retire_requested {
-            teardown_codec_resources(
-                active_codec.take(),
-                &mut current_window,
-                &mut active_lease,
-                false,
-            )?;
+            teardown_codec_resources(active_codec.take(), &mut current_window, &mut active_lease)?;
             drop(current_binding.take());
             return Ok(());
         }
@@ -2148,7 +2128,7 @@ fn run_video_owner(
                     })
             })
         {
-            teardown_codec_resources(None, &mut current_window, &mut active_lease, false)?;
+            teardown_codec_resources(None, &mut current_window, &mut active_lease)?;
             drop(current_binding.take());
             sw_frame_info = None;
             applied_sw_geometry = None;
@@ -2172,12 +2152,7 @@ fn run_video_owner(
                 &mut painted,
             ) {
                 SessionOutcome::Retire => {
-                    teardown_codec_resources(
-                        active_codec.take(),
-                        &mut current_window,
-                        &mut active_lease,
-                        false,
-                    )?;
+                    teardown_codec_resources(active_codec.take(), &mut current_window, &mut active_lease)?;
                     drop(current_binding.take());
                     return Ok(());
                 }
@@ -2195,12 +2170,7 @@ fn run_video_owner(
                         accepted_in_flight = false;
                         continue;
                     }
-                    teardown_codec_resources(
-                        active_codec.take(),
-                        &mut current_window,
-                        &mut active_lease,
-                        false,
-                    )?;
+                    teardown_codec_resources(active_codec.take(), &mut current_window, &mut active_lease)?;
                     drop(current_binding.take());
                     sw_frame_info = None;
                     applied_sw_geometry = None;
@@ -2211,12 +2181,7 @@ fn run_video_owner(
                     continue;
                 }
                 SessionOutcome::Reconfigure | SessionOutcome::SurfaceLost => {
-                    if let Err(e) = teardown_codec_resources(
-                        active_codec.take(),
-                        &mut current_window,
-                        &mut active_lease,
-                        false,
-                    ) {
+                    if let Err(e) = teardown_codec_resources(active_codec.take(), &mut current_window, &mut active_lease) {
                         // Quarantine already applied inside on stop failure.
                         return Err(e);
                     }
@@ -2242,12 +2207,7 @@ fn run_video_owner(
         };
 
         if retire_req {
-            teardown_codec_resources(
-                None,
-                &mut current_window,
-                &mut active_lease,
-                false,
-            )?;
+            teardown_codec_resources(None, &mut current_window, &mut active_lease)?;
             drop(current_binding.take());
             return Ok(());
         }
@@ -2282,12 +2242,7 @@ fn run_video_owner(
                         VideoTarget::Compressed { params, .. } => {
                             // Retire software resources before replacement acquisition (C10).
                             if sw_frame_info.is_some() || current_window.is_some() {
-                                if let Err(e) = teardown_codec_resources(
-                                    None,
-                                    &mut current_window,
-                                    &mut active_lease,
-                                    false,
-                                ) {
+                                if let Err(e) = teardown_codec_resources(None, &mut current_window, &mut active_lease) {
                                     mailbox.set_transition_result(
                                         req.producer,
                                         Err(VideoError::Sink(SinkError::Fatal(e))),
@@ -2344,12 +2299,7 @@ fn run_video_owner(
                                                         if let Some(error) = admission_error {
                                                             let mut w = Some(window);
                                                             let mut l = Some(lease);
-                                                            teardown_codec_resources(
-                                                                Some(session),
-                                                                &mut w,
-                                                                &mut l,
-                                                                false,
-                                                            )?;
+                                                            teardown_codec_resources(Some(session), &mut w, &mut l)?;
                                                             mailbox.set_transition_result(
                                                                 req.producer,
                                                                 Err(error),
@@ -2416,12 +2366,7 @@ fn run_video_owner(
                             if *reset {
                                 // reset=true: full reopen after quiescing prior software work.
                                 if active_lease.is_some() || current_window.is_some() {
-                                    if let Err(e) = teardown_codec_resources(
-                                        None,
-                                        &mut current_window,
-                                        &mut active_lease,
-                                        false,
-                                    ) {
+                                    if let Err(e) = teardown_codec_resources(None, &mut current_window, &mut active_lease) {
                                         mailbox.set_transition_result(
                                             req.producer,
                                             Err(VideoError::Sink(SinkError::Fatal(e))),
