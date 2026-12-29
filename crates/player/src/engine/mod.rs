@@ -78,6 +78,9 @@ pub struct PlayerOptions {
     /// Uses the 128-tap 4-term Blackman-Harris 64-bit `f64` linear-phase ultrasonic DSD
     /// filter (`>95 dB` stopband attenuation above 28 kHz) instead of 48-tap `dsd2pcm`.
     pub steep_dsd_filter: bool,
+    /// The languages the person reads, best first (`en-US`, `hi`): the audio track that plays when
+    /// `audio` names none.
+    pub audio_languages: Vec<String>,
 }
 
 impl Default for PlayerOptions {
@@ -94,6 +97,7 @@ impl Default for PlayerOptions {
             frame_rate_mode: FrameRateMode::Seamless,
             prefer_fel_12bit: false,
             steep_dsd_filter: false,
+            audio_languages: Vec::new(),
         }
     }
 }
