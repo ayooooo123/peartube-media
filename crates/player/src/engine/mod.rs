@@ -19,6 +19,7 @@ mod aspect;
 mod captions;
 mod entry;
 mod decode_order;
+mod default_audio;
 mod timeline;
 pub mod mkv_meta;
 pub use captions::{CAPTIONS_608, CAPTIONS_708};
@@ -78,6 +79,9 @@ pub struct PlayerOptions {
     /// Uses the 128-tap 4-term Blackman-Harris 64-bit `f64` linear-phase ultrasonic DSD
     /// filter (`>95 dB` stopband attenuation above 28 kHz) instead of 48-tap `dsd2pcm`.
     pub steep_dsd_filter: bool,
+    /// The languages the person reads, best first (`en-US`, `hi`): the audio track that plays when
+    /// `audio` names none.
+    pub audio_languages: Vec<String>,
 }
 
 impl Default for PlayerOptions {
@@ -94,6 +98,7 @@ impl Default for PlayerOptions {
             frame_rate_mode: FrameRateMode::Seamless,
             prefer_fel_12bit: false,
             steep_dsd_filter: false,
+            audio_languages: Vec::new(),
         }
     }
 }
@@ -668,6 +673,21 @@ enum AudioChoice {
     Chosen(Option<u32>),
 }
 
+impl AudioChoice {
+    /// The track to play: the chosen one, or `otherwise` when the file has no such track or nothing decodes it.
+    /// Such a choice is dropped: the next switch of any track would apply it again.
+    fn resolve(&mut self, playable: &[u32], otherwise: Option<u32>) -> Option<u32> {
+        match *self {
+            AudioChoice::Chosen(None) => None,
+            AudioChoice::Chosen(Some(stream)) if playable.contains(&stream) => Some(stream),
+            _ => {
+                *self = AudioChoice::Default;
+                otherwise
+            }
+        }
+    }
+}
+
 impl SharedState {
     /// The clock every sink of this playback follows: the audio output's
     /// clock while audio plays, else the free-running clock; either stands
@@ -1163,16 +1183,29 @@ fn run_player_pipeline(
     let count = streams_all.len().min(64);
     let mut streams: Vec<StreamInfo> = streams_all[..count].to_vec();
 
+    // What `mkv_meta` adds to the container's metadata for an audio track.
+    let label = |stream: u32, field: &str| {
+        let key = format!("track:{stream}:{field}");
+        demuxer.metadata().iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str())
+    };
     let mut tracks = Vec::new();
-    let mut first_audio = None;
+    let mut audio_tracks = Vec::new();
     let mut first_video = None;
     let mut first_subtitle = None;
     for s in &streams {
         let kind = match s.params.media_type {
             MediaType::Audio => {
-                if first_audio.is_none() {
-                    first_audio = Some(s.index);
-                }
+                audio_tracks.push(default_audio::Candidate {
+                    stream: s.index,
+                    playable: ctx.codecs.has_decoder(&s.params.codec_id),
+                    side: label(s.index, "side").is_some(),
+                    name: label(s.index, "name"),
+                    // MP4's `elng` box is only among the options.
+                    language: (s.params.language.as_deref())
+                        .or_else(|| s.params.options.get("language"))
+                        .or_else(|| label(s.index, "language")),
+                    default: label(s.index, "default").is_some(),
+                });
                 TrackKind::Audio
             }
             MediaType::Video => {
@@ -1204,6 +1237,9 @@ fn run_player_pipeline(
         });
     }
 
+    let default_audio = default_audio::pick(&audio_tracks, &options.audio_languages);
+    let playable_audio: Vec<u32> = audio_tracks.iter().filter(|t| t.playable).map(|t| t.stream).collect();
+
     let duration = demuxer
         .duration_micros()
         .map(|us| Duration::from_micros(us.max(0) as u64))
@@ -1233,10 +1269,7 @@ fn run_player_pipeline(
     let select_gen = shared.select_gen.load(Ordering::SeqCst);
     let options_video = *shared.wanted_video.lock();
     let current_video = options_video.or(first_video);
-    let current_audio = match *shared.wanted_audio.lock() {
-        AudioChoice::Default => first_audio,
-        AudioChoice::Chosen(stream) => stream,
-    };
+    let current_audio = shared.wanted_audio.lock().resolve(&playable_audio, default_audio);
     let current_subtitle = *shared.wanted_subtitle.lock();
 
     {
@@ -1356,6 +1389,7 @@ fn run_player_pipeline(
         select_gen,
         current_video,
         current_audio,
+        playable_audio: &playable_audio,
         current_subtitle,
         video_thread: None,
         audio_thread: None,
@@ -1710,6 +1744,7 @@ struct Run<'a> {
     select_gen: u64,
     current_video: Option<u32>,
     current_audio: Option<u32>,
+    playable_audio: &'a [u32],
     current_subtitle: Option<u32>,
     video_thread: Option<PipelineThread>,
     audio_thread: Option<PipelineThread>,
@@ -2303,11 +2338,8 @@ fn read_to_recovery(run: &mut Run<'_>, video: u32, params: &CodecParameters) -> 
 fn apply_selection_switch(run: &mut Run<'_>, active: &mut Vec<u32>) {
     let shared = run.shared;
 
-    // The default audio track stays whatever else changes.
-    let wanted_audio = match *shared.wanted_audio.lock() {
-        AudioChoice::Default => run.current_audio,
-        AudioChoice::Chosen(stream) => stream,
-    };
+    // The track that plays stays unless another one that can play was chosen.
+    let wanted_audio = shared.wanted_audio.lock().resolve(run.playable_audio, run.current_audio);
     let wanted_subtitle = *shared.wanted_subtitle.lock();
     let audio_changed = wanted_audio != run.current_audio;
     let sub_changed = wanted_subtitle != run.current_subtitle;
@@ -9113,7 +9145,7 @@ mod platform_sw_fallback_tests {
             options: &PlayerOptions::default(), video_lane: &Lane::new(),
             audio_lane: &lane, sub_lane: &Lane::new(), demux_cv: &cv,
             video_tb: tb, audio_tb: tb, sub_tb: tb, select_gen: 1,
-            current_video: Some(0), current_audio: Some(1), current_subtitle: None,
+            current_video: Some(0), current_audio: Some(1), playable_audio: &[1, 2], current_subtitle: None,
             video_thread: None, audio_thread: Some(old), sub_thread: None,
             replay: VecDeque::new(), subtitle_read_ahead: Vec::new(),
             last_non_audio: None, refresh_until: None,
@@ -10457,6 +10489,7 @@ mod entry_seek_tests {
             select_gen: 1,
             current_video: Some(stream.index),
             current_audio: None,
+            playable_audio: &[],
             current_subtitle: None,
             video_thread: None,
             audio_thread: None,
