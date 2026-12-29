@@ -47,6 +47,15 @@ fn wait_ended(player: &Player, rx: &Receiver<Event>) {
     assert!(state.ended && !state.playing && state.error.is_none(), "{state:?}");
 }
 
+/// Seeks a playback that has ended. The pause keeps a short film from ending again before the check.
+fn seek_from_end(player: &Player, to: Duration) {
+    player.pause();
+    player.seek(to);
+    let state = player.state();
+    assert!(!state.ended, "the seek did not leave the end: {state:?}");
+    player.play();
+}
+
 /// The pictures that the newest video output showed since its last flush.
 fn shown(backend: &Headless, from: Duration) -> Vec<String> {
     let capture = backend.capture();
@@ -65,7 +74,7 @@ fn a_seek_after_the_end_plays_to_a_second_end() {
     wait_ended(&player, &rx);
     for second in [1, 0] {
         let target = Duration::from_secs(second);
-        player.seek(target);
+        seek_from_end(&player, target);
         wait_ended(&player, &rx);
         assert_eq!(shown(&backend, target), full[second as usize * 25..], "from {second} s");
     }
@@ -76,9 +85,9 @@ fn a_seek_to_the_exact_end_ends_again_and_leaves_the_player_usable() {
     let path = make("exact", 2, 2);
     let (player, backend, rx) = open(&path, false);
     wait_ended(&player, &rx);
-    player.seek(player.state().duration.expect("a duration"));
+    seek_from_end(&player, player.state().duration.expect("a duration"));
     wait_ended(&player, &rx);
-    player.seek(Duration::ZERO);
+    seek_from_end(&player, Duration::ZERO);
     wait_ended(&player, &rx);
     assert_eq!(shown(&backend, Duration::ZERO).len(), 50);
 }
