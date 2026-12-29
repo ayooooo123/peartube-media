@@ -1179,8 +1179,11 @@ fn run_player_pipeline(
     };
     let state = shared.clone();
     let interrupted = move || {
+        if state.stopped.load(Ordering::SeqCst) {
+            return Some(parameter_sets::Interrupt::Stop);
+        }
         let applied = (*state.active_seek.lock()).map_or(0, |seek| seek.generation);
-        state.stopped.load(Ordering::SeqCst) || state.seek_gen.load(Ordering::SeqCst) != applied
+        (state.seek_gen.load(Ordering::SeqCst) != applied).then_some(parameter_sets::Interrupt::Seek)
     };
     let mut demuxer = decode_order::wrap(parameter_sets::wrap(hevc_packets::wrap(timeline::wrap(demuxer)), interrupted));
 

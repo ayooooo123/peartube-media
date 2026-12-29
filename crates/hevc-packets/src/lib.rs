@@ -350,17 +350,20 @@ impl Stream {
     }
 
     /// The picture `nals` with the pending NAL units before its first slice.
-    /// Its own parameter sets replace pending ones of the same kind and ID.
+    /// Its own parameter sets before that slice replace pending ones of the same kind and ID.
     /// `None`: nothing to add, so it stays as it is.
     fn with_pending(&self, nals: &[&[u8]]) -> Option<Vec<u8>> {
         let is_set = |nal: &&[u8]| (VPS..=PPS).contains(&kind(nal));
         let is_aud = |nal: &&[u8]| kind(nal) == AUD;
-        let has_own = |nal: &[u8]| nals.iter().any(|own| kind(own) == kind(nal) && set_id(own) == set_id(nal));
+        let own = nals.iter().take_while(|nal| !is_picture(nal));
+        // Two sets without a readable ID may differ.
+        let same_id = |a: &[u8], b: &[u8]| set_id(a).is_some_and(|id| set_id(b) == Some(id));
+        let same = |a: &[u8], b: &[u8]| a == b || (kind(a), kind(b)) == (AUD, AUD) || same_id(a, b);
         let pending: Vec<&[u8]> = self
             .pending
             .iter()
             .map(Vec::as_slice)
-            .filter(|nal| !((is_set(nal) || is_aud(nal)) && has_own(nal)))
+            .filter(|nal| !((is_set(nal) || is_aud(nal)) && own.clone().any(|own| same(own, nal))))
             .collect();
         if pending.is_empty() {
             return None;
@@ -369,7 +372,8 @@ impl Stream {
         let header = nals.iter().take_while(|nal| is_aud(nal) || is_set(nal)).count();
         // Each set comes after the one it refers to: VPS, SPS, PPS.
         let rank = |nal: &&[u8]| if is_aud(nal) { 0 } else if is_set(nal) { kind(nal) } else { u8::MAX };
-        let mut first: Vec<&[u8]> = nals[..header].iter().copied().chain(pending).collect();
+        // A waiting set before the picture's own of that kind: the later one counts.
+        let mut first: Vec<&[u8]> = pending.into_iter().chain(nals[..header].iter().copied()).collect();
         first.sort_by_key(rank);
         let mut data = Vec::new();
         for nal in first.iter().chain(&nals[header..]) {
@@ -696,7 +700,25 @@ mod tests {
         let (old_0, new_0, pps_1) = ((34, 0xC1), (34, 0xC2), (34, 0x51));
         assert_eq!(
             run(vec![(0, false, vec![(32, 1), (33, 2), old_0, pps_1]), (0, true, vec![new_0, (19, 3)])]),
-            [(0, true, vec![(32, 1), (33, 2), new_0, pps_1, (19, 3)])]
+            [(0, true, vec![(32, 1), (33, 2), pps_1, new_0, (19, 3)])]
+        );
+    }
+
+    /// A set behind the picture counts from the next one, so it does not replace the one that waits.
+    #[test]
+    fn a_set_behind_the_picture_does_not_replace_one_that_waited() {
+        assert_eq!(
+            run(vec![(0, false, vec![(34, 0xC1)]), (0, true, vec![(19, 3), (34, 0xC2)])]),
+            [(0, true, vec![(34, 0xC1), (19, 3), (34, 0xC2)])]
+        );
+    }
+
+    /// The IDs of these two SPS cannot be read, so they may differ. The picture's own comes last and counts.
+    #[test]
+    fn sets_without_a_readable_id_do_not_replace_each_other() {
+        assert_eq!(
+            run(vec![(0, false, vec![(33, 1)]), (0, true, vec![(33, 2), (19, 3)])]),
+            [(0, true, vec![(33, 1), (33, 2), (19, 3)])]
         );
     }
 
