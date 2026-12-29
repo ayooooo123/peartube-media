@@ -104,6 +104,7 @@ fn framing_of(extradata: &[u8]) -> Framing {
 }
 
 const VPS: u8 = 32;
+const SPS: u8 = 33;
 const PPS: u8 = 34;
 const AUD: u8 = 35;
 const SUFFIX_SEI: u8 = 40;
@@ -155,6 +156,97 @@ fn is_picture(nal: &[u8]) -> bool {
 /// What comes behind the slices of a picture, in the same access unit.
 fn is_trailing(nal: &[u8]) -> bool {
     matches!(kind(nal), SUFFIX_SEI | RPU | ENHANCEMENT_LAYER) || is_enhancement(nal)
+}
+
+/// Reads the start of a NAL unit's payload, without its emulation prevention bytes.
+pub struct Bits {
+    data: Vec<u8>,
+    at: usize,
+}
+
+impl Bits {
+    pub fn new(payload: &[u8]) -> Self {
+        let (mut data, mut zeros) = (Vec::new(), 0);
+        // The IDs of all parameter sets are well within this.
+        for &byte in payload.iter().take(160) {
+            if zeros >= 2 && byte == 3 {
+                zeros = 0;
+                continue;
+            }
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+            data.push(byte);
+        }
+        Self { data, at: 0 }
+    }
+
+    /// At most 32 bits.
+    pub fn read(&mut self, count: usize) -> Option<u32> {
+        let mut value = 0;
+        for _ in 0..count {
+            let byte = self.data.get(self.at / 8)?;
+            value = value << 1 | u32::from(byte >> (7 - self.at % 8) & 1);
+            self.at += 1;
+        }
+        Some(value)
+    }
+
+    pub fn skip(&mut self, count: usize) -> Option<()> {
+        self.at += count;
+        (self.at <= self.data.len() * 8).then_some(())
+    }
+
+    /// An Exp-Golomb `ue(v)`.
+    pub fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.read(1)? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        Some((1 << zeros) - 1 + self.read(zeros)?)
+    }
+}
+
+/// The kind and ID of a parameter set of the base layer. `None` for all else, and for a set that is cut or
+/// damaged before its ID.
+pub fn set_id(nal: &[u8]) -> Option<(u8, u32)> {
+    let kind = kind(nal);
+    if is_enhancement(nal) || !(VPS..=PPS).contains(&kind) {
+        return None;
+    }
+    let mut bits = Bits::new(nal.get(2..)?);
+    let (id, max) = match kind {
+        VPS => (bits.read(4)?, 15),
+        SPS => {
+            bits.skip(4)?;
+            let layers = bits.read(3)?;
+            if layers > 6 {
+                return None;
+            }
+            // The nesting flag, then the general profile and level.
+            bits.skip(1 + 88 + 8)?;
+            if layers > 0 {
+                let mut present = 0;
+                for layer in 0..8 {
+                    let (profile, level) = (bits.read(1)?, bits.read(1)?);
+                    if layer < layers {
+                        present += 88 * profile as usize + 8 * level as usize;
+                    }
+                }
+                bits.skip(present)?;
+            }
+            (bits.ue()?, 15)
+        }
+        _ => {
+            let id = bits.ue()?;
+            if bits.ue()? > 15 {
+                return None;
+            }
+            (id, 63)
+        }
+    };
+    (id <= max).then_some((kind, id))
 }
 
 type Queued = (Packet, PacketMetadata);
@@ -258,24 +350,25 @@ impl Stream {
     }
 
     /// The picture `nals` with the pending NAL units before its first slice.
-    /// `None`: the picture has its own, so it stays as it is.
+    /// Its own parameter sets replace pending ones of the same kind and ID.
+    /// `None`: nothing to add, so it stays as it is.
     fn with_pending(&self, nals: &[&[u8]]) -> Option<Vec<u8>> {
         let is_set = |nal: &&[u8]| (VPS..=PPS).contains(&kind(nal));
         let is_aud = |nal: &&[u8]| kind(nal) == AUD;
-        let own_sets = nals.iter().any(is_set);
-        let own_aud = nals.iter().any(is_aud);
+        let has_own = |nal: &[u8]| nals.iter().any(|own| kind(own) == kind(nal) && set_id(own) == set_id(nal));
         let pending: Vec<&[u8]> = self
             .pending
             .iter()
             .map(Vec::as_slice)
-            .filter(|nal| !(own_sets && is_set(nal)) && !(own_aud && is_aud(nal)))
+            .filter(|nal| !((is_set(nal) || is_aud(nal)) && has_own(nal)))
             .collect();
         if pending.is_empty() {
             return None;
         }
         // Order of an access unit: delimiter, parameter sets, SEI, slices.
         let header = nals.iter().take_while(|nal| is_aud(nal) || is_set(nal)).count();
-        let rank = |nal: &&[u8]| if is_aud(nal) { 0 } else if is_set(nal) { 1 } else { 2 };
+        // Each set comes after the one it refers to: VPS, SPS, PPS.
+        let rank = |nal: &&[u8]| if is_aud(nal) { 0 } else if is_set(nal) { kind(nal) } else { u8::MAX };
         let mut first: Vec<&[u8]> = nals[..header].iter().copied().chain(pending).collect();
         first.sort_by_key(rank);
         let mut data = Vec::new();
@@ -595,6 +688,29 @@ mod tests {
                 [first.clone(), (42, false, vec![(1, 4), (63, 5), (62, 6)])]
             );
         }
+    }
+
+    /// The picture has only a new PPS 0. The VPS, the SPS and PPS 1 that came before it still count.
+    #[test]
+    fn a_picture_with_some_sets_gets_the_others_that_waited() {
+        let (old_0, new_0, pps_1) = ((34, 0xC1), (34, 0xC2), (34, 0x51));
+        assert_eq!(
+            run(vec![(0, false, vec![(32, 1), (33, 2), old_0, pps_1]), (0, true, vec![new_0, (19, 3)])]),
+            [(0, true, vec![(32, 1), (33, 2), new_0, pps_1, (19, 3)])]
+        );
+    }
+
+    #[test]
+    fn a_set_with_a_number_out_of_range_has_no_id() {
+        let sps = |layers: u8| [[SPS << 1, 1, layers << 1 | 1].as_slice(), &[0xFF; 100]].concat();
+        assert_eq!(set_id(&sps(6)), Some((SPS, 0)));
+        assert_eq!(set_id(&sps(7)), None);
+        assert_eq!(set_id(&[PPS << 1, 1, 0x02, 0x06]), Some((PPS, 63)));
+        assert_eq!(set_id(&[PPS << 1, 1, 0x02, 0x0E]), None, "PPS 64");
+        assert_eq!(set_id(&[PPS << 1, 1, 0x84, 0x20]), Some((PPS, 0)), "of SPS 15");
+        assert_eq!(set_id(&[PPS << 1, 1, 0x84, 0x60]), None, "of SPS 16");
+        assert_eq!(set_id(&[PPS << 1, 1 | 1 << 3, 0xC0]), None, "of the second layer");
+        assert_eq!(set_id(&[SPS << 1, 1, 1, 0xFF]), None, "cut");
     }
 
     /// Without its own, the next picture needs the parameter sets, in access
