@@ -652,6 +652,21 @@ enum AudioChoice {
     Chosen(Option<u32>),
 }
 
+impl AudioChoice {
+    /// The track to play: the chosen one, or `otherwise` when the file has no such track or nothing decodes it.
+    /// Such a choice is dropped: the next switch of any track would apply it again.
+    fn resolve(&mut self, playable: &[u32], otherwise: Option<u32>) -> Option<u32> {
+        match *self {
+            AudioChoice::Chosen(None) => None,
+            AudioChoice::Chosen(Some(stream)) if playable.contains(&stream) => Some(stream),
+            _ => {
+                *self = AudioChoice::Default;
+                otherwise
+            }
+        }
+    }
+}
+
 impl SharedState {
     /// The clock every sink of this playback follows: the audio output's
     /// clock while audio plays, else the free-running clock; either stands
@@ -1231,19 +1246,7 @@ fn run_player_pipeline(
     let select_gen = shared.select_gen.load(Ordering::SeqCst);
     let options_video = *shared.wanted_video.lock();
     let current_video = options_video.or(first_video);
-    let current_audio = {
-        let mut wanted = shared.wanted_audio.lock();
-        match *wanted {
-            AudioChoice::Chosen(None) => None,
-            AudioChoice::Chosen(Some(stream)) if playable_audio.contains(&stream) => Some(stream),
-            // A remembered choice that is not a track of this file, or cannot play, is dropped: a later
-            // switch of another track would apply it again.
-            _ => {
-                *wanted = AudioChoice::Default;
-                default_audio
-            }
-        }
-    };
+    let current_audio = shared.wanted_audio.lock().resolve(&playable_audio, default_audio);
     let current_subtitle = *shared.wanted_subtitle.lock();
 
     {
@@ -1363,6 +1366,7 @@ fn run_player_pipeline(
         select_gen,
         current_video,
         current_audio,
+        playable_audio: &playable_audio,
         current_subtitle,
         video_thread: None,
         audio_thread: None,
@@ -1706,6 +1710,7 @@ struct Run<'a> {
     select_gen: u64,
     current_video: Option<u32>,
     current_audio: Option<u32>,
+    playable_audio: &'a [u32],
     current_subtitle: Option<u32>,
     video_thread: Option<PipelineThread>,
     audio_thread: Option<PipelineThread>,
@@ -2229,11 +2234,8 @@ fn read_to_recovery(run: &mut Run<'_>, video: u32, params: &CodecParameters) -> 
 fn apply_selection_switch(run: &mut Run<'_>, active: &mut Vec<u32>) {
     let shared = run.shared;
 
-    // The default audio track stays whatever else changes.
-    let wanted_audio = match *shared.wanted_audio.lock() {
-        AudioChoice::Default => run.current_audio,
-        AudioChoice::Chosen(stream) => stream,
-    };
+    // The track that plays stays unless another one that can play was chosen.
+    let wanted_audio = shared.wanted_audio.lock().resolve(run.playable_audio, run.current_audio);
     let wanted_subtitle = *shared.wanted_subtitle.lock();
     let audio_changed = wanted_audio != run.current_audio;
     let sub_changed = wanted_subtitle != run.current_subtitle;
@@ -9019,7 +9021,7 @@ mod platform_sw_fallback_tests {
             options: &PlayerOptions::default(), video_lane: &Lane::new(),
             audio_lane: &lane, sub_lane: &Lane::new(), demux_cv: &cv,
             video_tb: tb, audio_tb: tb, sub_tb: tb, select_gen: 1,
-            current_video: Some(0), current_audio: Some(1), current_subtitle: None,
+            current_video: Some(0), current_audio: Some(1), playable_audio: &[1, 2], current_subtitle: None,
             video_thread: None, audio_thread: Some(old), sub_thread: None,
             replay: VecDeque::new(), subtitle_read_ahead: Vec::new(),
             last_non_audio: None, refresh_until: None,
