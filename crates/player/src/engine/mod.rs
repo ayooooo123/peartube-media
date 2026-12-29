@@ -1200,6 +1200,7 @@ fn run_player_pipeline(
     }
 
     let default_audio = default_audio::pick(&audio_tracks, &options.audio_languages);
+    let playable_audio: Vec<u32> = audio_tracks.iter().filter(|t| t.playable).map(|t| t.stream).collect();
 
     let duration = demuxer
         .duration_micros()
@@ -1230,9 +1231,18 @@ fn run_player_pipeline(
     let select_gen = shared.select_gen.load(Ordering::SeqCst);
     let options_video = *shared.wanted_video.lock();
     let current_video = options_video.or(first_video);
-    let current_audio = match *shared.wanted_audio.lock() {
-        AudioChoice::Default => default_audio,
-        AudioChoice::Chosen(stream) => stream,
+    let current_audio = {
+        let mut wanted = shared.wanted_audio.lock();
+        match *wanted {
+            AudioChoice::Chosen(None) => None,
+            AudioChoice::Chosen(Some(stream)) if playable_audio.contains(&stream) => Some(stream),
+            // A remembered choice that is not a track of this file, or cannot play, is dropped: a later
+            // switch of another track would apply it again.
+            _ => {
+                *wanted = AudioChoice::Default;
+                default_audio
+            }
+        }
     };
     let current_subtitle = *shared.wanted_subtitle.lock();
 

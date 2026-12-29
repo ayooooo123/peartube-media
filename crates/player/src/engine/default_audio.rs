@@ -27,10 +27,12 @@ pub(super) fn pick(tracks: &[Candidate], languages: &[String]) -> Option<u32> {
 
 /// Many files set no flag on these tracks and only name them.
 fn names_side_track(name: &str) -> bool {
-    let name = name.to_lowercase();
+    let name = name.to_lowercase().replace('-', " ");
     ["comment", "kommentar", "comentari", "audio descri", "audiodescri", "audiodeskri", "descriptive", "described"]
         .iter()
         .any(|word| name.contains(word))
+        // "AD" alone, not the letters inside "Adagio" or "Canada".
+        || name.split(|c: char| !c.is_alphanumeric()).any(|word| word == "ad")
 }
 
 /// The language of a tag, without its region or script, in one form: `ger`, `deu` and `de-AT` give `de`.
