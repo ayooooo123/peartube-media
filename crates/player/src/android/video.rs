@@ -1680,6 +1680,7 @@ fn run_codec_session(
                     Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => break,
                     Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {
                         meta.has_seen_output = true;
+                        log_output_colour(&codec.output_format());
                         continue;
                     }
                     Ok(DequeuedOutputBufferInfoResult::OutputBuffersChanged) => continue,
@@ -3309,6 +3310,12 @@ fn extract_csd(mime: &str, extradata: &[u8]) -> (Vec<u8>, Vec<u8>, usize, bool) 
 /// The buffer trace of a codec that just opened, when the switch is on.
 fn open_trace() -> Option<Trace> {
     trace_on(&super::audio::system_property(c"debug.peartube.video")).then(Trace::default)
+}
+
+/// The colours that the decoder says it gives, as `MediaFormat` numbers. They can differ from the ones it was asked for.
+fn log_output_colour(format: &MediaFormat) {
+    let [standard, transfer, range] = ["color-standard", "color-transfer", "color-range"].map(|key| format.i32(key));
+    video_log(&format!("output format: color-standard={standard:?} color-transfer={transfer:?} color-range={range:?}"));
 }
 
 fn video_log(msg: &str) {
