@@ -87,6 +87,8 @@ unsafe extern "C" {
     fn glBindTexture(target: u32, texture: u32);
     fn glTexParameteri(target: u32, name: u32, value: i32);
     fn glViewport(x: i32, y: i32, w: i32, h: i32);
+    fn glClearColor(r: f32, g: f32, b: f32, a: f32);
+    fn glClear(mask: u32);
     fn glDrawArrays(mode: u32, first: i32, n: i32);
     fn glFinish();
     fn glGetError() -> u32;
@@ -397,6 +399,53 @@ impl Drop for P5Gpu {
         self.detach();
         // SAFETY: the context is ours and no longer current. It owns the program and the texture.
         unsafe { eglDestroyContext(self.display, self.context) };
+    }
+}
+
+/// Covers the last picture on a window that no decoder uses any more, and disconnects from it. A CPU lock would
+/// stay connected for the life of the Surface, and Android then refuses the next codec on it.
+pub fn post_black(window: &NativeWindow) -> Result<(), String> {
+    let none = std::ptr::null_mut();
+    // The compositor scales the small buffer to the view.
+    window.set_buffers_geometry(16, 16, None).map_err(|e| format!("window size: {e:?}"))?;
+    // SAFETY: plain EGL calls with terminated attribute lists. The caller holds `window`. The display stays
+    // initialized: the app's UI draws on it too. The surface and the context are ours and end here.
+    unsafe {
+        let display = eglGetDisplay(none);
+        if eglInitialize(display, std::ptr::null_mut(), std::ptr::null_mut()) == 0 {
+            return Err(egl_error("eglInitialize"));
+        }
+        let want = [
+            0x3033, 4, // window
+            0x3040, 4, // OpenGL ES 2
+            EGL_RED_SIZE, 8, 0x3023, 8, 0x3022, 8, EGL_NONE,
+        ];
+        let (mut config, mut n) = (none, 0);
+        if eglChooseConfig(display, want.as_ptr(), &mut config, 1, &mut n) == 0 || n < 1 {
+            return Err(egl_error("eglChooseConfig"));
+        }
+        let version = [0x3098, 2, EGL_NONE];
+        let context = eglCreateContext(display, config, none, version.as_ptr());
+        if context.is_null() {
+            return Err(egl_error("eglCreateContext"));
+        }
+        let surface = eglCreateWindowSurface(display, config, window.ptr().as_ptr().cast(), [EGL_NONE].as_ptr());
+        let result = if surface.is_null() {
+            Err(egl_error("eglCreateWindowSurface"))
+        } else if eglMakeCurrent(display, surface, surface, context) == 0 {
+            Err(egl_error("eglMakeCurrent"))
+        } else {
+            glClearColor(0.0, 0.0, 0.0, 1.0);
+            glClear(0x4000);
+            if eglSwapBuffers(display, surface) == 0 { Err(egl_error("eglSwapBuffers")) } else { Ok(()) }
+        };
+        // A surface that is still current would keep its connection.
+        eglMakeCurrent(display, none, none, none);
+        if !surface.is_null() {
+            eglDestroySurface(display, surface);
+        }
+        eglDestroyContext(display, context);
+        result
     }
 }
 

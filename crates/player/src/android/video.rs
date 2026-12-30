@@ -68,9 +68,16 @@ fn post_black_rgba(mut guard: ndk::native_window::NativeWindowBufferLockGuard<'_
     }
 }
 
-/// Covers the last picture on a window that no decoder uses any more.
-fn blacken_window(window: &NativeWindow) {
-    // The compositor scales the small buffer to the view.
+/// Covers the last picture on a window that no decoder uses any more. `software`: the CPU drew the pictures, so
+/// it is connected to the window already, and EGL may be refused.
+fn blacken_window(window: &NativeWindow, software: bool) {
+    let Err(e) = super::dovi_p5_gl::post_black(window) else {
+        return;
+    };
+    if !software {
+        video_log(&format!("refused video: no black picture: {e}"));
+        return;
+    }
     let ready = window.set_buffers_geometry(16, 16, Some(HardwareBufferFormat::R8G8B8A8_UNORM)).is_ok()
         && window.set_buffers_data_space(DataSpace::Srgb).is_ok();
     match window.lock(None) {
@@ -2162,6 +2169,7 @@ fn retire_output(
     if !mailbox.state.lock().refused {
         return teardown_codec_resources(session, window, lease);
     }
+    let software = session.is_none() && window.is_some();
     // A decoder that could not open has given the surface back, with the picture of the one before it.
     if lease.is_none()
         && let Some(binding) = backend.video_surface_binding()
@@ -2177,7 +2185,8 @@ fn retire_output(
     }
     let on_screen = !backend.is_suspended()
         && lease.as_ref().is_some_and(|lease| backend.current_surface_id() == Some(lease.binding_id()));
-    let blacken: Option<&dyn Fn(&NativeWindow)> = if on_screen { Some(&blacken_window) } else { None };
+    let blacken = |window: &NativeWindow| blacken_window(window, software);
+    let blacken: Option<&dyn Fn(&NativeWindow)> = if on_screen { Some(&blacken) } else { None };
     crate::android_video::teardown::give_back(session, window, lease, blacken);
     Ok(())
 }
