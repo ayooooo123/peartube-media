@@ -13,7 +13,7 @@ use crate::android_preview::{Intake, PreviewLane, QueuedPreview, SinkNow, SwPict
 use crate::android_video::access_unit::{InputPlan, PictureInput, RpuRule};
 use crate::android_video::dovi::{android_profile, profile_level_keys};
 use crate::android_video::rate::{FormatNumber, open_with_rate, rate_keys};
-use crate::android_video::release::{Release, failed_release, release};
+use crate::android_video::release::{Release, failed_release, record_error, release};
 use crate::android_video::switches::{dolby_vision_off, trace_on};
 use crate::android_video::trace::Trace;
 use crate::backend::{
@@ -665,7 +665,7 @@ impl VideoMailbox {
     pub fn set_async_error(&self, producer: ProducerId, err: VideoError) {
         {
             let mut state = self.state.lock();
-            state.async_error = Some((producer, err));
+            record_error(&mut state.async_error, producer, err);
         }
         self.wake_frontend_outside();
     }

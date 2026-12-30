@@ -1,6 +1,6 @@
 //! When a decoded hardware picture goes to the display.
 
-use crate::backend::{SinkError, VideoError};
+use crate::backend::{ProducerId, SinkError, VideoError};
 
 /// What a picture that the codec could not release means for the video. Another decoder can take over, but none
 /// shows Profile 5 in its right colours.
@@ -10,6 +10,11 @@ pub(crate) fn failed_release(profile5: bool, why: String) -> VideoError {
     } else {
         VideoError::Sink(SinkError::Fallback(why))
     }
+}
+
+/// Puts an error of the decoder where the engine reads it.
+pub(crate) fn record_error(slot: &mut Option<(ProducerId, VideoError)>, producer: ProducerId, err: VideoError) {
+    *slot = Some((producer, err));
 }
 
 /// A picture this far behind the clock is not shown.
@@ -48,6 +53,25 @@ mod tests {
         let other = failed_release(false, "release buffer".into());
         assert!(matches!(other, VideoError::Sink(SinkError::Fallback(why)) if why == "release buffer"));
         assert!(matches!(failed_release(true, "release buffer".into()), VideoError::Unsupported));
+    }
+
+    /// The buffer of a refused picture is released after the refusal, and that can fail too.
+    #[test]
+    fn a_later_error_does_not_hide_a_refusal() {
+        let fallback = || VideoError::Sink(SinkError::Fallback("release".into()));
+        let (film, next) = (ProducerId(1), ProducerId(2));
+        let mut slot = None;
+        record_error(&mut slot, film, fallback());
+        record_error(&mut slot, film, VideoError::Unsupported);
+        assert!(matches!(slot, Some((p, VideoError::Unsupported)) if p == film));
+        record_error(&mut slot, film, fallback());
+        assert!(matches!(slot, Some((p, VideoError::Unsupported)) if p == film), "{slot:?}");
+        record_error(&mut slot, next, fallback());
+        assert!(matches!(slot, Some((p, VideoError::Sink(_))) if p == next), "{slot:?}");
+        // A new request clears the slot.
+        slot = None;
+        record_error(&mut slot, film, fallback());
+        assert!(matches!(slot, Some((p, VideoError::Sink(_))) if p == film), "{slot:?}");
     }
 
     #[test]
