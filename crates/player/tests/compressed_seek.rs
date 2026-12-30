@@ -399,6 +399,24 @@ fn ended(player: &Player, rx: &std::sync::mpsc::Receiver<Event>, timeout: Durati
 }
 
 #[test]
+fn a_seek_after_the_end_starts_the_platform_decoder_again() {
+    let path = fixture::tmp("compressed_seek_after_end.mkv");
+    fixture::encode(&["-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25:duration=2",
+        "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=2", "-c:v", "libx264", "-g", "25",
+        "-c:a", "pcm_s16le", "-f", "matroska"], &path);
+    let backend = Platform::new(true, false, 4);
+    let (player, rx) = open(&path, backend.clone());
+    ended(&player, &rx, Duration::from_secs(20));
+    backend.observed.0.lock().shown.clear();
+    player.seek(Duration::from_secs(1));
+    assert!(!player.state().ended, "{:?}", player.state());
+    ended(&player, &rx, Duration::from_secs(20));
+    let seen = backend.observed.0.lock();
+    assert!(seen.shown.len() >= 24, "{} of 25 pictures after the seek", seen.shown.len());
+    assert!(seen.shown.iter().all(|(_, pts, _)| *pts >= Duration::from_secs(1)), "{:?}", seen.shown);
+}
+
+#[test]
 fn clock_waits_for_decoded_target_not_for_compressed_input() {
     let path = fixture::tmp("compressed_seek_audio.mkv");
     fixture::encode(&["-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25:duration=8",
