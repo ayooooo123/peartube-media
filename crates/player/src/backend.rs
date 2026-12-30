@@ -444,9 +444,6 @@ pub trait VideoSink: Send {
     fn needs_dovi_profile(&self) -> bool {
         false
     }
-    /// The engine gives this video up for good and plays on without it. The last picture must not stay on
-    /// screen once the sink is dropped.
-    fn refused(&mut self) {}
     /// Continues to expose producer-tagged failures after configuration, even
     /// after the last input. Pending is not unsupported or a fallback request.
     /// A retired result requires cleanup and owner exit/reaping, not a stop flag.

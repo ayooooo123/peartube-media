@@ -2492,19 +2492,13 @@ fn audio_failed(shared: &SharedState, message: String) {
 /// Pi 4 TV refuses 7680x4320 HEVC, for example) and the build has no software
 /// decoder for its codec. The message names the codec and the frame size, so
 /// a viewer can tell "this TV can't play 8K" from a missing codec.
-fn video_decoder_failed(
-    sink: &mut dyn VideoSink,
-    shared: &SharedState,
-    params: &CodecParameters,
-    error: oxideav_core::Error,
-) {
+fn video_decoder_failed(shared: &SharedState, params: &CodecParameters, error: oxideav_core::Error) {
     if matches!(error, oxideav_core::Error::CodecNotFound(_)) {
         let size = match (params.width, params.height) {
             (Some(w), Some(h)) => format!(" at {w}x{h}"),
             _ => String::new(),
         };
         let message = if crate::headers::codec::is_dovi_profile5(params) {
-            sink.refused();
             format!("unsupported video: this device can't show Dolby Vision Profile 5{size} with the right colours")
         } else {
             let codec = params.codec_id.as_str();
@@ -2517,15 +2511,10 @@ fn video_decoder_failed(
 }
 
 /// The platform decoder refused the stream after its last packet: no packet is left for another decoder.
-fn refused_at_end(
-    session: &VideoSession,
-    sink: &mut dyn VideoSink,
-    shared: &SharedState,
-    stream: &StreamInfo,
-) -> PhaseStep {
+fn refused_at_end(session: &VideoSession, shared: &SharedState, stream: &StreamInfo) -> PhaseStep {
     match session.takeover_decoder(shared, stream) {
         Ok(_) => set_error(shared, "the video decoder refused the stream at its end".into()),
-        Err(e) => video_decoder_failed(sink, shared, &session.params, e),
+        Err(e) => video_decoder_failed(shared, &session.params, e),
     }
     PhaseStep::Return
 }
@@ -4614,7 +4603,7 @@ impl VideoSession {
                 true
             }
             Err(e) => {
-                video_decoder_failed(sink, shared, &self.params, e);
+                video_decoder_failed(shared, &self.params, e);
                 true
             }
         }
@@ -4674,7 +4663,7 @@ impl VideoSession {
                 Some(true)
             }
             Err(e) => {
-                video_decoder_failed(sink, shared, &self.params, e);
+                video_decoder_failed(shared, &self.params, e);
                 None
             }
         }
@@ -5818,7 +5807,7 @@ fn run_video_thread(
                             continue;
                         }
                         Err(e) => {
-                            video_decoder_failed(&mut *sink, &shared, &session.params, e);
+                            video_decoder_failed(&shared, &session.params, e);
                             return;
                         }
                     }
@@ -5837,7 +5826,7 @@ fn run_video_thread(
                             continue;
                         }
                         Err(e) => {
-                            video_decoder_failed(&mut *sink, &shared, &session.params, e);
+                            video_decoder_failed(&shared, &session.params, e);
                             return;
                         }
                     }
@@ -6026,7 +6015,7 @@ fn step_video_phase(
             {
                 if !session.target_compressed {
                     let error = oxideav_core::Error::CodecNotFound("Dolby Vision Profile 5".into());
-                    video_decoder_failed(sink, shared, &session.params, error);
+                    video_decoder_failed(shared, &session.params, error);
                     return PhaseStep::Return;
                 }
                 // The pictures after this one may already wait to be replayed.
@@ -6053,7 +6042,7 @@ fn step_video_phase(
                         return PhaseStep::Continue(VideoPhase::feeding());
                     }
                     Err(e) => {
-                        video_decoder_failed(sink, shared, &session.params, e);
+                        video_decoder_failed(shared, &session.params, e);
                         return PhaseStep::Return;
                     }
                 }
@@ -6217,7 +6206,7 @@ fn step_video_phase(
                                 return PhaseStep::Continue(VideoPhase::feeding());
                             }
                             Err(e) => {
-                                video_decoder_failed(sink, shared, &session.params, e);
+                                video_decoder_failed(shared, &session.params, e);
                                 return PhaseStep::Return;
                             }
                         }
@@ -6366,7 +6355,7 @@ fn step_video_phase(
                     }
                 }
                 Poll::Ready(Err(VideoError::Unsupported)) if session.target_compressed => {
-                    return refused_at_end(session, sink, shared, stream);
+                    return refused_at_end(session, shared, stream);
                 }
                 Poll::Ready(Err(e)) => {
                     set_error(shared, format!("video sink error during finish: {e}"));
@@ -6399,7 +6388,7 @@ fn step_video_phase(
                     }
                 }
                 FinishPoll::Err(_, VideoError::Unsupported) if session.target_compressed => {
-                    refused_at_end(session, sink, shared, stream)
+                    refused_at_end(session, shared, stream)
                 }
                 FinishPoll::Err(_, e) => {
                     set_error(shared, format!("video sink poll_finish failed: {e}"));
@@ -8531,8 +8520,6 @@ mod platform_sw_fallback_tests {
         first_allowance: Arc<Mutex<Option<Duration>>>,
         /// The time of each packet a decoder got.
         pushed_at: Arc<Mutex<Vec<Duration>>>,
-        /// How often the engine said that it gives the video up.
-        refusals: Arc<AtomicUsize>,
     }
 
     impl MockPlatformSink {
@@ -8557,7 +8544,6 @@ mod platform_sw_fallback_tests {
                 profile5_pushes: Arc::new(Mutex::new(Vec::new())),
                 first_allowance: Arc::new(Mutex::new(None)),
                 pushed_at: Arc::new(Mutex::new(Vec::new())),
-                refusals: Arc::new(AtomicUsize::new(0)),
             }
         }
     }
@@ -8589,10 +8575,6 @@ mod platform_sw_fallback_tests {
 
         fn needs_dovi_profile(&self) -> bool {
             self.needs_dovi_profile
-        }
-
-        fn refused(&mut self) {
-            self.refusals.fetch_add(1, Ordering::SeqCst);
         }
 
         fn poll_transition(
@@ -9083,11 +9065,9 @@ mod platform_sw_fallback_tests {
             let mut sink = MockPlatformSink::new(FailurePoint::TransitionUnsupported, true);
             sink.needs_dovi_profile = true;
             let requests = Arc::clone(&sink.profile5_requests);
-            let refusals = Arc::clone(&sink.refusals);
             let retired = Arc::new(AtomicBool::new(false));
             run_video_thread(stream, Box::new(sink), lane, demux_cv, Arc::clone(&shared), false, retired);
 
-            assert_eq!(refusals.load(Ordering::SeqCst), usize::from(profile5), "only Profile 5 leaves a picture");
             let requests = requests.lock();
             assert!(!requests.is_empty());
             assert!(requests.iter().all(|named| *named == profile5), "{requests:?}");
@@ -9131,7 +9111,6 @@ mod platform_sw_fallback_tests {
             let mut sink = MockPlatformSink::new(point, false);
             sink.needs_dovi_profile = true;
             let pushes = Arc::clone(&sink.profile5_pushes);
-            let refusals = Arc::clone(&sink.refusals);
             let expected: &[bool] = if waited_out { &[false, false, true, true] } else { &[false, true, true] };
             let frames = Arc::clone(&sink.pushed_frames);
             let retired = Arc::new(AtomicBool::new(false));
@@ -9149,7 +9128,6 @@ mod platform_sw_fallback_tests {
             // The software decoder may show the keyframe that names nothing, and no picture after it.
             let shown = frames.load(Ordering::SeqCst);
             assert!(shown <= usize::from(!platform), "{shown} pictures of a plain decoder");
-            assert_eq!(refusals.load(Ordering::SeqCst), usize::from(!platform));
             assert!(!shared.failed.load(Ordering::SeqCst), "sound must play on");
             let state = shared.state.lock();
             if platform {
@@ -9590,10 +9568,8 @@ mod platform_sw_fallback_tests {
             lane.push_eof();
             let mut sink = MockPlatformSink::new(point, false);
             sink.needs_dovi_profile = true;
-            let refusals = Arc::clone(&sink.refusals);
             let retired = Arc::new(AtomicBool::new(false));
             run_video_thread(stream, Box::new(sink), lane, cv, Arc::clone(&shared), false, retired);
-            assert_eq!(refusals.load(Ordering::SeqCst), 1, "{point:?}: the last picture stays");
             assert!(!shared.failed.load(Ordering::SeqCst), "{point:?}: sound must play on");
             let state = shared.state.lock();
             assert!(state.video.is_none(), "{point:?}");
@@ -9625,11 +9601,9 @@ mod platform_sw_fallback_tests {
         let mut sink = MockPlatformSink::new(FailurePoint::SilentTimeout, false);
         sink.needs_dovi_profile = true;
         let software_requests = Arc::clone(&sink.prefer_sw_calls);
-        let refusals = Arc::clone(&sink.refusals);
         let retired = Arc::new(AtomicBool::new(false));
         run_video_thread(stream, Box::new(sink), lane, cv, Arc::clone(&shared), false, retired);
         assert_eq!(software_requests.load(Ordering::SeqCst), 0);
-        assert_eq!(refusals.load(Ordering::SeqCst), 1, "the last picture stays");
         assert!(!shared.failed.load(Ordering::SeqCst), "sound must play on");
         let state = shared.state.lock();
         assert!(state.video.is_none());

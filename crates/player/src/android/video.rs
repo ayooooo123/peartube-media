@@ -68,27 +68,6 @@ fn post_black_rgba(mut guard: ndk::native_window::NativeWindowBufferLockGuard<'_
     }
 }
 
-/// Covers the last picture on a window that no decoder uses any more. `software`: the CPU drew the pictures, so
-/// it is connected to the window already, and EGL may be refused.
-fn blacken_window(window: &NativeWindow, software: bool) {
-    let Err(e) = super::dovi_p5_gl::post_black(window) else {
-        return;
-    };
-    if !software {
-        video_log(&format!("refused video: no black picture: {e}"));
-        return;
-    }
-    // A locked buffer is posted when its guard drops, so nothing is locked that cannot be painted.
-    let painted = window
-        .set_buffers_geometry(16, 16, Some(HardwareBufferFormat::R8G8B8A8_UNORM))
-        .and_then(|()| window.set_buffers_data_space(DataSpace::Srgb))
-        .map_err(|e| format!("{e:?}"))
-        .and_then(|()| window.lock(None).map(post_black_rgba).map_err(|e| format!("{e:?}")));
-    if let Err(e) = painted {
-        video_log(&format!("refused video: no black picture: {e}"));
-    }
-}
-
 /// Android `ADataSpace` for a software P010 or YV12 surface.
 fn sw_data_space(color: &SwColor) -> DataSpace {
     let standard = match color.standard {
@@ -172,8 +151,6 @@ pub(crate) struct MailboxState {
     /// Invalidates accepted software input on any intervening reset.
     pub frame_epoch: u64,
     pub retire_requested: bool,
-    /// The video was refused for good: its last picture must leave the screen.
-    pub refused: bool,
     pub configured: bool,
     /// The preview of a seek, outside the input credit.
     pub preview: PreviewLane,
@@ -248,7 +225,6 @@ impl VideoMailbox {
                 codec_epoch: 0,
                 frame_epoch: 0,
                 retire_requested: false,
-                refused: false,
                 configured: false,
                 preview: PreviewLane::default(),
             }),
@@ -950,10 +926,6 @@ impl VideoSink for AndroidVideoSink {
 
     fn needs_dovi_profile(&self) -> bool {
         true
-    }
-
-    fn refused(&mut self) {
-        self.mailbox.state.lock().refused = true;
     }
 
     fn poll_transition(
@@ -2145,29 +2117,7 @@ fn teardown_codec_resources(
     lease: &mut Option<SurfaceBindingLease>,
 ) -> Result<(), String> {
     // MediaCodec Drop may panic; catch via owner catch_unwind at pool level.
-    crate::android_video::teardown::give_back(session, window, lease, None);
-    Ok(())
-}
-
-/// The last teardown of an owner. A refused video leaves a black window if this owner still holds the surface and
-/// it is the one on screen. A decoder that could not open has given the surface back already: taking it again could
-/// keep the next film's decoder from it.
-fn retire_output(
-    mailbox: &VideoMailbox,
-    backend: &BackendView,
-    session: Option<CodecSession>,
-    window: &mut Option<NativeWindow>,
-    lease: &mut Option<SurfaceBindingLease>,
-) -> Result<(), String> {
-    if !mailbox.state.lock().refused {
-        return teardown_codec_resources(session, window, lease);
-    }
-    let software = session.is_none() && window.is_some();
-    let on_screen = !backend.is_suspended()
-        && lease.as_ref().is_some_and(|lease| backend.current_surface_id() == Some(lease.binding_id()));
-    let blacken = |window: &NativeWindow| blacken_window(window, software);
-    let blacken: Option<&dyn Fn(&NativeWindow)> = if on_screen { Some(&blacken) } else { None };
-    crate::android_video::teardown::give_back(session, window, lease, blacken);
+    crate::android_video::teardown::give_back(session, window, lease);
     Ok(())
 }
 
@@ -2278,7 +2228,7 @@ fn run_video_owner(
 
     loop {
         if mailbox.state.lock().retire_requested {
-            retire_output(&mailbox, &backend, active_codec.take(), &mut current_window, &mut active_lease)?;
+            teardown_codec_resources(active_codec.take(), &mut current_window, &mut active_lease)?;
             drop(current_binding.take());
             return Ok(());
         }
@@ -2318,7 +2268,7 @@ fn run_video_owner(
                 &mut painted,
             ) {
                 SessionOutcome::Retire => {
-                    retire_output(&mailbox, &backend, active_codec.take(), &mut current_window, &mut active_lease)?;
+                    teardown_codec_resources(active_codec.take(), &mut current_window, &mut active_lease)?;
                     drop(current_binding.take());
                     return Ok(());
                 }
@@ -2373,7 +2323,7 @@ fn run_video_owner(
         };
 
         if retire_req {
-            retire_output(&mailbox, &backend, None, &mut current_window, &mut active_lease)?;
+            teardown_codec_resources(None, &mut current_window, &mut active_lease)?;
             drop(current_binding.take());
             return Ok(());
         }
