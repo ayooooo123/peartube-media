@@ -1,5 +1,12 @@
 //! When a decoded hardware picture goes to the display.
 
+use crate::backend::{SinkError, VideoError};
+
+/// What a picture that the codec could not release means for the video.
+pub(crate) fn failed_release(_profile5: bool, why: String) -> VideoError {
+    VideoError::Sink(SinkError::Fallback(why))
+}
+
 /// A picture this far behind the clock is not shown.
 const LATE_NS: i64 = 65_000_000;
 
@@ -28,6 +35,15 @@ pub(crate) fn release(target: i64, now: i64, lead: i64) -> Release {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fallback near the end of a film counts as its end. No other decoder shows Profile 5 right, so there the
+    /// picture would be missing without a word.
+    #[test]
+    fn a_failed_release_refuses_profile5_and_leaves_other_films_their_fallback() {
+        let other = failed_release(false, "release buffer".into());
+        assert!(matches!(other, VideoError::Sink(SinkError::Fallback(why)) if why == "release buffer"));
+        assert!(matches!(failed_release(true, "release buffer".into()), VideoError::Unsupported));
+    }
 
     #[test]
     fn only_a_picture_past_the_limit_is_late() {

@@ -8466,6 +8466,8 @@ mod platform_sw_fallback_tests {
         FatalAfterFinish,
         RefusedOnFinish,
         RefusedWhileFinishing,
+        /// A picture was ready, and then the video was refused.
+        RefusedAfterInput,
     }
 
     struct MockPlatformSink {
@@ -8490,6 +8492,10 @@ mod platform_sw_fallback_tests {
         profile5_pushes: Arc<Mutex<Vec<bool>>>,
         /// The time the first compressed request leaves for a decoder.
         first_allowance: Arc<Mutex<Option<Duration>>>,
+        /// The time of each packet a decoder got.
+        pushed_at: Arc<Mutex<Vec<Duration>>>,
+        /// How often the engine said that it gives the video up.
+        refusals: Arc<AtomicUsize>,
     }
 
     impl MockPlatformSink {
@@ -8513,6 +8519,8 @@ mod platform_sw_fallback_tests {
                 profile5_requests: Arc::new(Mutex::new(Vec::new())),
                 profile5_pushes: Arc::new(Mutex::new(Vec::new())),
                 first_allowance: Arc::new(Mutex::new(None)),
+                pushed_at: Arc::new(Mutex::new(Vec::new())),
+                refusals: Arc::new(AtomicUsize::new(0)),
             }
         }
     }
@@ -8544,6 +8552,10 @@ mod platform_sw_fallback_tests {
 
         fn needs_dovi_profile(&self) -> bool {
             self.needs_dovi_profile
+        }
+
+        fn refused(&mut self) {
+            self.refusals.fetch_add(1, Ordering::SeqCst);
         }
 
         fn poll_transition(
@@ -8596,6 +8608,9 @@ mod platform_sw_fallback_tests {
                                 ))));
                             }
                             FailurePoint::TransitionUnsupported => {
+                                return Poll::Ready(Err(VideoError::Unsupported));
+                            }
+                            FailurePoint::RefusedAfterInput if self.pushed_packets.load(Ordering::SeqCst) > 0 => {
                                 return Poll::Ready(Err(VideoError::Unsupported));
                             }
                             _ => {}
@@ -8657,6 +8672,7 @@ mod platform_sw_fallback_tests {
             self.pushed_packets.fetch_add(1, Ordering::SeqCst);
             let profile5 = self.profile5_requests.lock().last().copied();
             self.profile5_pushes.lock().extend(profile5);
+            self.pushed_at.lock().push(pts);
             if let Some(ready) = &self.ready_cb {
                 ready.ready(pts);
             }
@@ -9030,9 +9046,11 @@ mod platform_sw_fallback_tests {
             let mut sink = MockPlatformSink::new(FailurePoint::TransitionUnsupported, true);
             sink.needs_dovi_profile = true;
             let requests = Arc::clone(&sink.profile5_requests);
+            let refusals = Arc::clone(&sink.refusals);
             let retired = Arc::new(AtomicBool::new(false));
             run_video_thread(stream, Box::new(sink), lane, demux_cv, Arc::clone(&shared), false, retired);
 
+            assert_eq!(refusals.load(Ordering::SeqCst), usize::from(profile5), "only Profile 5 leaves a picture");
             let requests = requests.lock();
             assert!(!requests.is_empty());
             assert!(requests.iter().all(|named| *named == profile5), "{requests:?}");
@@ -9044,11 +9062,12 @@ mod platform_sw_fallback_tests {
         }
     }
 
-    /// The keyframe that names Profile 5 comes after the wait for it ended, and after one that names nothing.
+    /// The keyframe that names Profile 5 comes after one that names nothing. That one ends the wait, or the wait
+    /// was over before it came.
     #[test]
     fn a_late_profile5_keyframe_never_reaches_a_plain_decoder() {
         use crate::headers::codec::dovi_p5_fixture;
-        for platform in [true, false] {
+        for (platform, waited_out) in [(true, true), (false, true), (true, false), (false, false)] {
             let (mut stream, shared) = make_video_stream_and_shared(true);
             stream.params.extradata = dovi_p5_fixture::hvcc();
             let lane = Lane::new();
@@ -9057,7 +9076,9 @@ mod platform_sw_fallback_tests {
             let mut early = make_keyframe_packet(0);
             early.packet.flags.keyframe = false;
             early.packet.data = vec![0; VIDEO_MAX_BYTES];
-            lane.push(early);
+            if waited_out {
+                lane.push(early);
+            }
             let mut unnamed = make_keyframe_packet(40);
             unnamed.packet.data = dovi_p5_fixture::keyframe_without_rpu();
             lane.push(unnamed);
@@ -9073,6 +9094,8 @@ mod platform_sw_fallback_tests {
             let mut sink = MockPlatformSink::new(point, false);
             sink.needs_dovi_profile = true;
             let pushes = Arc::clone(&sink.profile5_pushes);
+            let refusals = Arc::clone(&sink.refusals);
+            let expected: &[bool] = if waited_out { &[false, false, true, true] } else { &[false, true, true] };
             let frames = Arc::clone(&sink.pushed_frames);
             let retired = Arc::new(AtomicBool::new(false));
             let pump = std::thread::spawn({
@@ -9080,7 +9103,7 @@ mod platform_sw_fallback_tests {
                 move || run_video_thread(stream, Box::new(sink), lane, demux_cv, shared, false, retired)
             });
             let start = Instant::now();
-            while !pump.is_finished() && pushes.lock().len() < 4 && start.elapsed() < READY_TIMEOUT {
+            while !pump.is_finished() && pushes.lock().len() < expected.len() && start.elapsed() < READY_TIMEOUT {
                 std::thread::sleep(Duration::from_millis(5));
             }
             retired.store(true, Ordering::SeqCst);
@@ -9089,10 +9112,11 @@ mod platform_sw_fallback_tests {
             // The software decoder may show the keyframe that names nothing, and no picture after it.
             let shown = frames.load(Ordering::SeqCst);
             assert!(shown <= usize::from(!platform), "{shown} pictures of a plain decoder");
+            assert_eq!(refusals.load(Ordering::SeqCst), usize::from(!platform));
             assert!(!shared.failed.load(Ordering::SeqCst), "sound must play on");
             let state = shared.state.lock();
             if platform {
-                assert_eq!(*pushes.lock(), [false, false, true, true]);
+                assert_eq!(*pushes.lock(), expected);
                 assert_eq!(state.error, None);
             } else {
                 assert!(state.video.is_none(), "the software decoder went on");
@@ -9100,6 +9124,89 @@ mod platform_sw_fallback_tests {
                 assert!(error.contains("Dolby Vision Profile 5"), "{error}");
             }
         }
+    }
+
+    /// The pictures before the first flagged keyframe play in an ordinary film, with or without the wait for a
+    /// keyframe. In a Profile 5 film no decoder can start at them.
+    #[test]
+    fn an_opening_group_without_the_flag_plays_unless_the_film_is_profile5() {
+        use crate::headers::codec::dovi_p5_fixture;
+        let ordinary = dovi_p5_fixture::keyframe_without_rpu();
+        for (waits, keyframe, expected) in [
+            (false, ordinary.clone(), &[0, 40, 80][..]),
+            (true, ordinary, &[0, 40, 80]),
+            (true, dovi_p5_fixture::keyframe(), &[40, 80]),
+        ] {
+            let (mut stream, shared) = make_video_stream_and_shared(true);
+            stream.params.extradata = dovi_p5_fixture::hvcc();
+            let lane = Lane::new();
+            let demux_cv = Arc::new(Condvar::new());
+            let _consumer = Consumer::new(&lane, &demux_cv);
+            let mut opening = make_keyframe_packet(0);
+            opening.packet.flags.keyframe = false;
+            lane.push(opening);
+            let mut flagged = make_keyframe_packet(40);
+            flagged.packet.data = keyframe;
+            lane.push(flagged);
+            let mut after = make_keyframe_packet(80);
+            after.packet.flags.keyframe = false;
+            lane.push(after);
+            lane.push_eof();
+
+            let mut sink = MockPlatformSink::new(FailurePoint::Healthy, false);
+            sink.needs_dovi_profile = waits;
+            let pushed_at = Arc::clone(&sink.pushed_at);
+            let retired = Arc::new(AtomicBool::new(false));
+            let pump = std::thread::spawn({
+                let (shared, retired) = (Arc::clone(&shared), Arc::clone(&retired));
+                move || run_video_thread(stream, Box::new(sink), lane, demux_cv, shared, false, retired)
+            });
+            let start = Instant::now();
+            // The last packet is the same in each case.
+            while pushed_at.lock().last() != Some(&Duration::from_millis(80)) && start.elapsed() < READY_TIMEOUT {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            retired.store(true, Ordering::SeqCst);
+            pump.join().unwrap();
+            let expected: Vec<_> = expected.iter().map(|&ms| Duration::from_millis(ms)).collect();
+            assert_eq!(*pushed_at.lock(), expected, "waits: {waits}");
+            assert_eq!(shared.state.lock().error, None);
+        }
+    }
+
+    /// An ordinary film whose hardware decoder is refused after the wait keeps its keyframe for the next decoder.
+    #[test]
+    fn the_keyframe_that_ended_the_wait_reaches_the_software_decoder() {
+        use crate::headers::codec::dovi_p5_fixture;
+        let (mut stream, shared) = make_video_stream_and_shared(true);
+        stream.params.extradata = dovi_p5_fixture::hvcc();
+        let lane = Lane::new();
+        let demux_cv = Arc::new(Condvar::new());
+        let _consumer = Consumer::new(&lane, &demux_cv);
+        let mut opening = make_keyframe_packet(0);
+        opening.packet.flags.keyframe = false;
+        lane.push(opening);
+        let mut flagged = make_keyframe_packet(40);
+        flagged.packet.data = dovi_p5_fixture::keyframe_without_rpu();
+        lane.push(flagged);
+        lane.push_eof();
+
+        let mut sink = MockPlatformSink::new(FailurePoint::TransitionUnsupported, false);
+        sink.needs_dovi_profile = true;
+        let frames = Arc::clone(&sink.pushed_frames);
+        let retired = Arc::new(AtomicBool::new(false));
+        let pump = std::thread::spawn({
+            let (shared, retired) = (Arc::clone(&shared), Arc::clone(&retired));
+            move || run_video_thread(stream, Box::new(sink), lane, demux_cv, shared, false, retired)
+        });
+        let start = Instant::now();
+        while !pump.is_finished() && frames.load(Ordering::SeqCst) == 0 && start.elapsed() < READY_TIMEOUT {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        retired.store(true, Ordering::SeqCst);
+        pump.join().unwrap();
+        assert_eq!(frames.load(Ordering::SeqCst), 1);
+        assert_eq!(shared.state.lock().error, None);
     }
 
     /// The film ends while the wait for a keyframe still runs. The decoder gets its whole time from then on.
@@ -9430,7 +9537,11 @@ mod platform_sw_fallback_tests {
     #[test]
     fn a_profile5_refusal_at_the_end_names_the_profile_and_keeps_the_sound() {
         use crate::headers::codec::dovi_p5_fixture;
-        for point in [FailurePoint::RefusedOnFinish, FailurePoint::RefusedWhileFinishing] {
+        for point in [
+            FailurePoint::RefusedOnFinish,
+            FailurePoint::RefusedWhileFinishing,
+            FailurePoint::RefusedAfterInput,
+        ] {
             let (mut stream, shared) = make_video_stream_and_shared(false);
             stream.params.extradata = dovi_p5_fixture::hvcc();
             let lane = Lane::new();
@@ -9442,8 +9553,10 @@ mod platform_sw_fallback_tests {
             lane.push_eof();
             let mut sink = MockPlatformSink::new(point, false);
             sink.needs_dovi_profile = true;
+            let refusals = Arc::clone(&sink.refusals);
             let retired = Arc::new(AtomicBool::new(false));
             run_video_thread(stream, Box::new(sink), lane, cv, Arc::clone(&shared), false, retired);
+            assert_eq!(refusals.load(Ordering::SeqCst), 1, "{point:?}: the last picture stays");
             assert!(!shared.failed.load(Ordering::SeqCst), "{point:?}: sound must play on");
             let state = shared.state.lock();
             assert!(state.video.is_none(), "{point:?}");
@@ -9475,9 +9588,11 @@ mod platform_sw_fallback_tests {
         let mut sink = MockPlatformSink::new(FailurePoint::SilentTimeout, false);
         sink.needs_dovi_profile = true;
         let software_requests = Arc::clone(&sink.prefer_sw_calls);
+        let refusals = Arc::clone(&sink.refusals);
         let retired = Arc::new(AtomicBool::new(false));
         run_video_thread(stream, Box::new(sink), lane, cv, Arc::clone(&shared), false, retired);
         assert_eq!(software_requests.load(Ordering::SeqCst), 0);
+        assert_eq!(refusals.load(Ordering::SeqCst), 1, "the last picture stays");
         assert!(!shared.failed.load(Ordering::SeqCst), "sound must play on");
         let state = shared.state.lock();
         assert!(state.video.is_none());

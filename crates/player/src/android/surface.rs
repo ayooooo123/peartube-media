@@ -691,7 +691,7 @@ mod teardown_tests {
         let slot = registry.install_test_binding(SurfaceId(id)).expect("free slot");
         let binding = registry.binding_at_slot(slot).expect("installed binding");
         let mut lease = Some(binding.try_acquire_lease().expect("first decoder"));
-        give_back(Some(Codec { stops }), &mut Some(()), &mut lease);
+        give_back(Some(Codec { stops }), &mut Some(()), &mut lease, None);
         binding
     }
 

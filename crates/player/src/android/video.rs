@@ -2129,7 +2129,7 @@ fn teardown_codec_resources(
     lease: &mut Option<SurfaceBindingLease>,
 ) -> Result<(), String> {
     // MediaCodec Drop may panic; catch via owner catch_unwind at pool level.
-    crate::android_video::teardown::give_back(session, window, lease);
+    crate::android_video::teardown::give_back(session, window, lease, None);
     Ok(())
 }
 

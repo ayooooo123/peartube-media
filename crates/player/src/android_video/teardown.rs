@@ -23,10 +23,13 @@ pub(crate) trait Lease {
 /// thread of its own, and hides that from the caller. So that surface is
 /// retired, not released. A delete that hangs or panics does neither, and the
 /// surface stays held.
+///
+/// `blacken` takes a refused video's last picture off the window.
 pub(crate) fn give_back<D: Decoder, W, L: Lease>(
     decoder: Option<D>,
     window: &mut Option<W>,
     lease: &mut Option<L>,
+    blacken: Option<&dyn Fn(&W)>,
 ) {
     let mut stopped = true;
     if let Some(decoder) = decoder {
@@ -105,28 +108,38 @@ mod tests {
         }
     }
 
-    fn run(failed: bool, delete_panics: bool) -> Vec<&'static str> {
+    fn run(failed: bool, delete_panics: bool, refused: bool) -> Vec<&'static str> {
         let log = Log::default();
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let mut window = Some(Window(&log));
             let mut lease = Some(Surface { log: &log, given_back: false });
-            give_back(Some(Codec { log: &log, failed, delete_panics }), &mut window, &mut lease);
+            let blacken = |window: &Window| window.0.borrow_mut().push("black");
+            let blacken: Option<&dyn Fn(&Window)> = if refused { Some(&blacken) } else { None };
+            give_back(Some(Codec { log: &log, failed, delete_panics }), &mut window, &mut lease, blacken);
         }));
         log.into_inner()
     }
 
     #[test]
     fn a_failed_decoder_retires_its_surface_once_it_is_deleted() {
-        assert_eq!(run(true, false), ["stop", "delete", "window", "surface retired"]);
+        assert_eq!(run(true, false, false), ["stop", "delete", "window", "surface retired"]);
     }
 
     #[test]
     fn a_healthy_decoder_gives_its_surface_back_in_the_same_order() {
-        assert_eq!(run(false, false), ["stop", "delete", "window", "surface free"]);
+        assert_eq!(run(false, false, false), ["stop", "delete", "window", "surface free"]);
+    }
+
+    /// The decoder and its GPU output let go of the window first. The next video gets the surface after.
+    #[test]
+    fn a_refused_video_leaves_a_black_window() {
+        assert_eq!(run(false, false, true), ["stop", "delete", "black", "window", "surface free"]);
+        assert_eq!(run(true, false, true), ["stop", "delete", "black", "window", "surface retired"]);
+        assert_eq!(run(true, true, true), ["stop", "surface held", "window"]);
     }
 
     #[test]
     fn a_decoder_that_cannot_be_deleted_keeps_its_surface_held() {
-        assert_eq!(run(true, true), ["stop", "surface held", "window"]);
+        assert_eq!(run(true, true, false), ["stop", "surface held", "window"]);
     }
 }
