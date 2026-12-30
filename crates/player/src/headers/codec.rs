@@ -958,14 +958,117 @@ pub(crate) fn container_clli(params: &CodecParameters) -> Option<[u8; 4]> {
 }
 
 /// Reads a container-level 24-byte `DOVIDecoderConfigurationRecord` (`dvcC`/`dvvC` box or MKV `BlockAdditionMapping`).
+/// The option comes first: `settle_dovi_record` puts the record there that the picture proved.
 pub(crate) fn container_dovi_record(params: &CodecParameters) -> Option<Vec<u8>> {
-    if let Some(b) = find_dovi_box(&params.extradata) {
-        return Some(b.to_vec());
-    }
     params
         .options
         .get(crate::engine::mkv_meta::OPT_CONTAINER_DOVI)
         .and_then(crate::engine::mkv_meta::hex_decode)
+        .or_else(|| find_dovi_box(&params.extradata).map(<[u8]>::to_vec))
+}
+
+/// Whether the stream is Dolby Vision Profile 5. Its HEVC picture holds IPT-C2 codes, not
+/// BT.2020 colour: only a decoder that applies the RPU shows it with the right colours.
+pub(crate) fn is_dovi_profile5(params: &CodecParameters) -> bool {
+    matches!(params.codec_id.as_str(), "h265" | "hevc")
+        && container_dovi_record(params)
+            .and_then(|record| parse_dovi_record(&record))
+            .is_some_and(|(profile, ..)| profile == 5)
+}
+
+/// Whether only the first keyframe can tell if the stream is Dolby Vision Profile 5: the
+/// container names no profile and the colour is unknown, or it says 5 over a BT.2020 PQ or HLG picture.
+pub(crate) fn dovi_needs_keyframe(params: &CodecParameters) -> bool {
+    if !matches!(params.codec_id.as_str(), "h265" | "hevc") {
+        return false;
+    }
+    let config = video_config(params, &[]);
+    if container_dovi_record(params).is_some() {
+        return is_dovi_profile5(params)
+            && config.is_none_or(|c| matches!(c.range, VideoRange::Pq | VideoRange::Hlg));
+    }
+    config.is_none_or(|c| {
+        c.dovi.is_none()
+            && c.colour
+                .is_none_or(|c| (c.primaries == 2 && c.transfer == 2 && c.matrix == 2) || c.matrix == 15)
+    })
+}
+
+/// Whether a codec that was set up for the Dolby Vision record `opened_with` can also play `params`. After a late
+/// keyframe corrected the record, the format and the RPU conversion of that codec are wrong.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn codec_fits_dovi_record(opened_with: Option<&[u8]>, params: &CodecParameters) -> bool {
+    opened_with == container_dovi_record(params).as_deref()
+}
+
+/// Whether `keyframe` tells the Dolby Vision profile. One without a usable RPU, or without known headers,
+/// proves nothing: a later one can still name it.
+pub(crate) fn keyframe_names_dovi_profile(params: &CodecParameters, keyframe: &[u8]) -> bool {
+    video_config(params, keyframe).is_some()
+        && parse_hevc_rpu_profile(&extract_nals(keyframe, video_framing(params))).is_some()
+}
+
+/// Corrects the Dolby Vision record of `params` from the RPU of `keyframe`. Returns true when it changed.
+pub(crate) fn settle_dovi_record(params: &mut CodecParameters, keyframe: &[u8]) -> bool {
+    let Some(mut config) = video_config(params, keyframe) else {
+        return false;
+    };
+    let container = container_dovi_record(params);
+    apply_dovi(&mut config, container.as_deref(), keyframe, video_framing(params));
+    let Some(dovi) = config.dovi else {
+        return false;
+    };
+    let same = container
+        .as_deref()
+        .and_then(parse_dovi_record)
+        .is_some_and(|(profile, ..)| profile == dovi.profile);
+    if !same {
+        // The record names the source: a stored 8.1 would leave a Profile 7 RPU unconverted.
+        let record = if dovi.convert_p7_to_81 {
+            build_dovi_record(7, dovi.level, true, true, true, dovi.compat_id)
+        } else {
+            dovi.record
+        };
+        params.options.insert(
+            crate::engine::mkv_meta::OPT_CONTAINER_DOVI,
+            crate::engine::mkv_meta::hex_encode(&record),
+        );
+    }
+    !same
+}
+
+/// The headers of FATE's `mov/dovi-p5.mp4`: an `hvcC` with no parameter sets, unspecified colour,
+/// and a keyframe that carries its VPS, SPS, PPS and Profile 5 RPU.
+#[cfg(test)]
+pub(crate) mod dovi_p5_fixture {
+    use super::*;
+
+    const VPS: &str = "40010c01ffff022000000300900000030000030078959409";
+    const SPS: &str = "420101022000000300900000030000030078a003c0801107cad965654a4c2e6d6c2000000300200000030301";
+    const PPS: &str = "4401c073c189";
+    const RPU: &str = "7c01190809004061b6506f003ff801ffc00fffd000001000001b00000302000003036000004000006880000c7c1a448003f16c110c8000042fa95c0000030000200000030020000003010ae7fa8ffa8ffa8d0ae7fa8ffa8ffa8d0ae7fffc00000300000300000300019081f738054630080169b99980c028218008008005b6854100020200000300080500000300000300000300120c1f40006400000300007b68c48480";
+
+    fn bytes(hex: &str) -> Vec<u8> {
+        crate::engine::mkv_meta::hex_decode(hex).expect("fixture hex")
+    }
+
+    pub(crate) fn length_prefixed(nals: &[Vec<u8>]) -> Vec<u8> {
+        nals.iter()
+            .flat_map(|nal| (nal.len() as u32).to_be_bytes().into_iter().chain(nal.iter().copied()))
+            .collect()
+    }
+
+    pub(crate) fn hvcc() -> Vec<u8> {
+        bytes("01022000000090000000000078f000fcfdfafa00000f00")
+    }
+
+    pub(crate) fn keyframe() -> Vec<u8> {
+        length_prefixed(&[VPS, SPS, PPS, RPU].map(bytes))
+    }
+
+    pub(crate) fn keyframe_without_rpu() -> Vec<u8> {
+        length_prefixed(&[VPS, SPS, PPS].map(bytes))
+    }
 }
 
 fn find_fourcc_box<'a>(bytes: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
@@ -2514,6 +2617,97 @@ mod tests {
         assert_eq!(dovi.profile, 8);
         assert_eq!(dovi.compat_id, 1);
         assert!(!dovi.use_dvh1);
+    }
+
+    fn hevc_params(extradata: Vec<u8>, record: Option<[u8; 24]>) -> CodecParameters {
+        let mut params = CodecParameters::video(CodecId::new("h265"));
+        params.extradata = extradata;
+        if let Some(record) = record {
+            params.options.insert(
+                crate::engine::mkv_meta::OPT_CONTAINER_DOVI,
+                crate::engine::mkv_meta::hex_encode(&record),
+            );
+        }
+        params
+    }
+
+    fn stored_profile(params: &CodecParameters) -> Option<u8> {
+        container_dovi_record(params).and_then(|r| parse_dovi_record(&r)).map(|(profile, ..)| profile)
+    }
+
+    /// A keyframe with only an RPU: Profile 7 (it has a residual) or Profile 8.
+    fn rpu_keyframe(profile7: bool) -> Vec<u8> {
+        let mut bw = BitWriter::new();
+        bw.write_bits(2, 6); // rpu_type
+        bw.write_bits(if profile7 { 0 } else { 0x700 }, 11); // rpu_format
+        bw.write_bits(1, 4); // vdr_rpu_profile
+        bw.write_bits(0, 4); // vdr_rpu_level
+        bw.write_bits(1, 1); // vdr_seq_info_present
+        bw.write_bits(0, 1); // chroma_resampling
+        bw.write_bits(0, 2); // coef_data_type
+        bw.write_ue(0); // log2_denom
+        bw.write_bits(0, 2); // norm
+        bw.write_bits(0, 1); // bl_video_full_range
+        if profile7 {
+            bw.write_ue(0); // bl_bit_depth
+            bw.write_ue(0); // el_bit_depth
+            bw.write_ue(0); // vdr_bit_depth
+            bw.write_bits(0, 1); // spatial_resampling
+            bw.write_bits(0, 3); // reserved
+            bw.write_bits(0, 1); // el_spatial_resampling
+            bw.write_bits(0, 1); // disable_residual
+        }
+        let mut nal = vec![62 << 1, 0x01, 0x19];
+        nal.extend_from_slice(&bw.finish());
+        nal.push(0x80);
+        dovi_p5_fixture::length_prefixed(&[nal])
+    }
+
+    #[test]
+    fn profile5_without_a_record_is_known_from_its_keyframe() {
+        let mut params = hevc_params(dovi_p5_fixture::hvcc(), None);
+        assert!(!is_dovi_profile5(&params));
+        assert!(dovi_needs_keyframe(&params));
+        assert!(settle_dovi_record(&mut params, &dovi_p5_fixture::keyframe()));
+        assert!(is_dovi_profile5(&params));
+
+        // The same picture with no RPU is not Dolby Vision.
+        let mut plain = hevc_params(dovi_p5_fixture::hvcc(), None);
+        assert!(!settle_dovi_record(&mut plain, &dovi_p5_fixture::keyframe_without_rpu()));
+        assert!(!is_dovi_profile5(&plain));
+    }
+
+    #[test]
+    fn a_wrong_profile5_record_gives_way_to_the_picture() {
+        let record5 = build_dovi_record(5, 6, true, false, true, 0);
+        for (profile7, want) in [(false, 8), (true, 7)] {
+            let mut params = hevc_params(hevc_hdr10_fixture_hvcc(), Some(record5));
+            assert!(dovi_needs_keyframe(&params));
+            let opened_with = container_dovi_record(&params);
+            assert!(codec_fits_dovi_record(opened_with.as_deref(), &params), "the same film uses its codec again");
+            assert!(settle_dovi_record(&mut params, &rpu_keyframe(profile7)));
+            assert_eq!(stored_profile(&params), Some(want));
+            assert!(!codec_fits_dovi_record(opened_with.as_deref(), &params), "the profile was corrected");
+            assert!(!codec_fits_dovi_record(None, &params), "the codec opened without a record");
+
+            let mut config = video_config(&params, &[]).expect("HDR10 headers");
+            let record = container_dovi_record(&params);
+            apply_dovi(&mut config, record.as_deref(), &[], Framing::LengthPrefixed(4));
+            let dovi = config.dovi.expect("dovi config");
+            assert_eq!((dovi.profile, dovi.convert_p7_to_81), (8, profile7));
+        }
+    }
+
+    #[test]
+    fn known_streams_do_not_wait_for_a_keyframe() {
+        assert!(!dovi_needs_keyframe(&hevc_params(hevc_hdr10_fixture_hvcc(), None)), "HDR10");
+        for (profile, compat) in [(7, 6), (8, 1), (8, 4)] {
+            let record = build_dovi_record(profile, 6, true, profile == 7, true, compat);
+            let params = hevc_params(hevc_hdr10_fixture_hvcc(), Some(record));
+            assert!(!dovi_needs_keyframe(&params), "profile {profile}.{compat}");
+            assert!(!is_dovi_profile5(&params), "profile {profile}.{compat}");
+        }
+        assert!(!dovi_needs_keyframe(&CodecParameters::video(CodecId::new("h264"))));
     }
 }
 

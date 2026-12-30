@@ -1,5 +1,26 @@
 //! When a decoded hardware picture goes to the display.
 
+use crate::backend::{ProducerId, SinkError, VideoError};
+
+/// What a picture that the codec could not release means for the video. Another decoder can take over, but none
+/// shows Profile 5 in its right colours.
+pub(crate) fn failed_release(profile5: bool, why: String) -> VideoError {
+    if profile5 {
+        VideoError::Unsupported
+    } else {
+        VideoError::Sink(SinkError::Fallback(why))
+    }
+}
+
+/// Puts an error of the decoder where the engine reads it. A refusal stays: a fallback in its place could end the
+/// film without a word.
+pub(crate) fn record_error(slot: &mut Option<(ProducerId, VideoError)>, producer: ProducerId, err: VideoError) {
+    if matches!(slot, Some((of, VideoError::Unsupported)) if *of == producer) {
+        return;
+    }
+    *slot = Some((producer, err));
+}
+
 /// A picture this far behind the clock is not shown.
 const LATE_NS: i64 = 65_000_000;
 
@@ -28,6 +49,34 @@ pub(crate) fn release(target: i64, now: i64, lead: i64) -> Release {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fallback near the end of a film counts as its end. No other decoder shows Profile 5 right, so there the
+    /// picture would be missing without a word.
+    #[test]
+    fn a_failed_release_refuses_profile5_and_leaves_other_films_their_fallback() {
+        let other = failed_release(false, "release buffer".into());
+        assert!(matches!(other, VideoError::Sink(SinkError::Fallback(why)) if why == "release buffer"));
+        assert!(matches!(failed_release(true, "release buffer".into()), VideoError::Unsupported));
+    }
+
+    /// The buffer of a refused picture is released after the refusal, and that can fail too.
+    #[test]
+    fn a_later_error_does_not_hide_a_refusal() {
+        let fallback = || VideoError::Sink(SinkError::Fallback("release".into()));
+        let (film, next) = (ProducerId(1), ProducerId(2));
+        let mut slot = None;
+        record_error(&mut slot, film, fallback());
+        record_error(&mut slot, film, VideoError::Unsupported);
+        assert!(matches!(slot, Some((p, VideoError::Unsupported)) if p == film));
+        record_error(&mut slot, film, fallback());
+        assert!(matches!(slot, Some((p, VideoError::Unsupported)) if p == film), "{slot:?}");
+        record_error(&mut slot, next, fallback());
+        assert!(matches!(slot, Some((p, VideoError::Sink(_))) if p == next), "{slot:?}");
+        // A new request clears the slot.
+        slot = None;
+        record_error(&mut slot, film, fallback());
+        assert!(matches!(slot, Some((p, VideoError::Sink(_))) if p == film), "{slot:?}");
+    }
 
     #[test]
     fn only_a_picture_past_the_limit_is_late() {

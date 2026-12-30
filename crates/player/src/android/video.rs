@@ -4,6 +4,7 @@
 //! The frontend communicates through a bounded, short-lock mailbox.
 
 use super::backend::{BackendShared, BackendView};
+use super::dovi_p5_gl::P5Gpu;
 use super::surface::{SurfaceBinding, SurfaceBindingLease, SurfaceId};
 use super::vsync::{VsyncPacer, release_lead_ns};
 use crate::android_hdr::{SwApplied, SwColor, SwFrameShape, SwStandard, SwSurface, SwSurfaceState, HdrTransfer};
@@ -12,7 +13,7 @@ use crate::android_preview::{Intake, PreviewLane, QueuedPreview, SinkNow, SwPict
 use crate::android_video::access_unit::{InputPlan, PictureInput, RpuRule};
 use crate::android_video::dovi::{android_profile, profile_level_keys};
 use crate::android_video::rate::{FormatNumber, open_with_rate, rate_keys};
-use crate::android_video::release::{Release, release};
+use crate::android_video::release::{Release, failed_release, record_error, release};
 use crate::android_video::switches::{dolby_vision_off, trace_on};
 use crate::android_video::trace::Trace;
 use crate::backend::{
@@ -642,7 +643,7 @@ impl VideoMailbox {
     pub fn set_async_error(&self, producer: ProducerId, err: VideoError) {
         {
             let mut state = self.state.lock();
-            state.async_error = Some((producer, err));
+            record_error(&mut state.async_error, producer, err);
         }
         self.wake_frontend_outside();
     }
@@ -923,6 +924,10 @@ impl VideoSink for AndroidVideoSink {
         true
     }
 
+    fn needs_dovi_profile(&self) -> bool {
+        true
+    }
+
     fn poll_transition(
         &mut self,
         request: &VideoRequest,
@@ -1140,6 +1145,12 @@ enum CsdProgress {
     Done,
 }
 
+/// Profile 5 without a Dolby Vision decoder: the codec draws into `gpu`, which converts the colours.
+struct P5Output {
+    frames: crate::headers::dovi_p5::P5Frames,
+    gpu: P5Gpu,
+}
+
 struct CodecMeta {
     mime: String,
     width: u32,
@@ -1161,11 +1172,14 @@ struct CodecMeta {
     input: PictureInput,
     /// `debug.peartube.dv` was 0 when the codec opened.
     dv_off: bool,
+    /// The Dolby Vision record the codec was set up for.
+    dovi_record: Option<Vec<u8>>,
     /// The codec gave out an input buffer for a picture or end of stream
     /// since it started or was last flushed.
     needs_flush: bool,
     /// Set by `debug.peartube.video` when the codec opens.
     trace: Option<Trace>,
+    p5: Option<P5Output>,
 }
 
 impl CodecMeta {
@@ -1179,7 +1193,9 @@ impl CodecMeta {
             convert_p7_to_81: self.convert_p7_to_81,
             strip_hdr10_plus: self.mime == "video/dolby-vision",
             rpu: match self.mime.as_str() {
-                "video/hevc" | "video/dolby-vision" if self.dv_off => RpuRule::Remove,
+                "video/hevc" | "video/dolby-vision" if self.dv_off || self.p5.is_some() => {
+                    RpuRule::Remove
+                }
                 "video/hevc" | "video/dolby-vision" => RpuRule::EveryPicture,
                 _ => RpuRule::Ignore,
             },
@@ -1194,6 +1210,7 @@ impl CodecMeta {
     }
 }
 
+/// Fields drop in this order: the codec draws into `meta.p5`, and that draws into the window.
 struct CodecSession {
     codec: MediaCodec,
     meta: CodecMeta,
@@ -1445,6 +1462,21 @@ fn run_codec_session(
             };
         }
 
+        // A picture of a cancelled request must not reach the window. The next request drops it.
+        let (producer, surface, epoch) =
+            (meta.current_producer, meta.bound_surface_id, meta.codec_epoch);
+        let current = || {
+            req_opt.as_ref().is_some_and(|req| {
+                req.producer == producer
+                    && request_still_valid(backend, mailbox, req, surface, epoch)
+            })
+        };
+        if let Some(p5) = &mut meta.p5
+            && let Err(e) = p5.gpu.draw_ready(&current)
+        {
+            refuse_p5(meta, mailbox, &e);
+        }
+
         if let Some(req) = &req_opt {
             let current_rev = backend.video_output().revision;
             let is_stale_revision = req.output_revision != current_rev;
@@ -1485,6 +1517,10 @@ fn run_codec_session(
                                 Ok(()) => {
                                     meta.needs_flush = false;
                                     meta.input.restart();
+                                    if let Some(p5) = &mut meta.p5 {
+                                        p5.frames = Default::default();
+                                        p5.gpu.forget();
+                                    }
                                     if let Some(trace) = &mut meta.trace {
                                         trace.flush();
                                         video_log(&format!("new producer flushed={flushed}"));
@@ -1577,10 +1613,17 @@ fn run_codec_session(
                                 let pts_us = info.presentation_time_us().max(0) as u64;
                                 let pts = Duration::from_micros(pts_us);
                                 let eos = flags & BUFFER_FLAG_END_OF_STREAM != 0;
+                                let due = pts >= present_from && (!eos || size > 0);
+                                // A hidden picture is not ready: decoding goes on, also when paused.
+                                let hidden = due
+                                    && meta.p5.as_mut().is_some_and(|p5| p5.frames.hides(pts_us));
+                                if hidden {
+                                    refuse_lost_p5(meta, mailbox, false);
+                                }
 
                                 if eos {
                                     // Payload-bearing EOS: preserve final picture (C5).
-                                    if size > 0 && pts >= present_from {
+                                    if due && !hidden {
                                         mailbox.publish_picture_ready(meta.current_producer, pts);
                                         held_output = Some(HeldOutput {
                                             buffer: out_buf,
@@ -1591,13 +1634,9 @@ fn run_codec_session(
                                         });
                                     } else {
                                         if let Err(e) = codec.release_output_buffer(out_buf, false) {
-                                            mailbox.set_async_error(
-                                                meta.current_producer,
-                                                VideoError::Sink(SinkError::Fallback(format!(
-                                                    "release eos: {e:?}"
-                                                ))),
-                                            );
+                                            release_failed(mailbox, req_opt.as_ref(), meta.current_producer, format!("release eos: {e:?}"));
                                         }
+                                        finish_p5(meta, mailbox, backend, req_opt.as_ref());
                                         *accepted_in_flight = false;
                                         if mailbox.is_credit_free_and_empty()
                                             && held_output.is_none()
@@ -1605,15 +1644,13 @@ fn run_codec_session(
                                             mailbox.confirm_eos(meta.current_producer);
                                         }
                                     }
-                                } else if pts < present_from {
-                                    meta.trace_output(pts, "early", None);
+                                } else if !due || hidden {
+                                    meta.trace_output(pts, if hidden { "hidden" } else { "early" }, None);
+                                    if let Some(p5) = &mut meta.p5 {
+                                        p5.frames.take(pts_us);
+                                    }
                                     if let Err(e) = codec.release_output_buffer(out_buf, false) {
-                                        mailbox.set_async_error(
-                                            meta.current_producer,
-                                            VideoError::Sink(SinkError::Fallback(format!(
-                                                "release early: {e:?}"
-                                            ))),
-                                        );
+                                        release_failed(mailbox, req_opt.as_ref(), meta.current_producer, format!("release early: {e:?}"));
                                     }
                                 } else {
                                     mailbox.publish_picture_ready(meta.current_producer, pts);
@@ -1633,6 +1670,7 @@ fn run_codec_session(
                     Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => break,
                     Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {
                         meta.has_seen_output = true;
+                        log_output_colour(&codec.output_format());
                         continue;
                     }
                     Ok(DequeuedOutputBufferInfoResult::OutputBuffersChanged) => continue,
@@ -1679,13 +1717,8 @@ fn run_codec_session(
                     paused_hold.rendered(producer.0);
                     let held_buf = held_output.take().unwrap();
                     meta.trace_output(pts, "paused", None);
-                    if let Err(e) = codec.release_output_buffer_at_time(held_buf.buffer, now) {
-                        mailbox.set_async_error(
-                            producer,
-                            VideoError::Sink(SinkError::Fallback(format!(
-                                "release paused frame: {e:?}"
-                            ))),
-                        );
+                    if let Err(e) = show_at(codec, meta, held_buf.buffer, pts, now) {
+                        release_failed(mailbox, req_opt.as_ref(), producer, format!("release paused frame: {e}"));
                     }
                     break;
                 }
@@ -1716,15 +1749,14 @@ fn run_codec_session(
                         req.control.frame_dropped();
                     }
                     meta.trace_output(pts, "late", Some(target - now));
+                    if let Some(p5) = &mut meta.p5 {
+                        p5.frames.take(pts.as_micros() as u64);
+                    }
                     if let Err(e) = codec.release_output_buffer(held_buf.buffer, false) {
-                        mailbox.set_async_error(
-                            producer,
-                            VideoError::Sink(SinkError::Fallback(format!(
-                                "release buffer: {e:?}"
-                            ))),
-                        );
+                        release_failed(mailbox, req_opt.as_ref(), producer, format!("release buffer: {e:?}"));
                     }
                     if is_eos {
+                        finish_p5(meta, mailbox, backend, req_opt.as_ref());
                         *accepted_in_flight = false;
                         if mailbox.is_credit_free_and_empty() {
                             mailbox.confirm_eos(producer);
@@ -1734,16 +1766,14 @@ fn run_codec_session(
                     let held_buf = held_output.take().unwrap();
                     let present_ns = vsync_pacer.adjust(target, vsync);
                     meta.trace_output(pts, "show", Some(target - now));
-                    match codec.release_output_buffer_at_time(held_buf.buffer, present_ns) {
+                    match show_at(codec, meta, held_buf.buffer, pts, present_ns) {
                         Ok(()) => painted.record(meta.bound_surface_id.0),
-                        Err(e) => mailbox.set_async_error(
-                            producer,
-                            VideoError::Sink(SinkError::Fallback(format!(
-                                "release buffer at time: {e:?}"
-                            ))),
-                        ),
+                        Err(e) => {
+                            release_failed(mailbox, req_opt.as_ref(), producer, format!("release buffer at time: {e}"));
+                        }
                     }
                     if is_eos {
+                        finish_p5(meta, mailbox, backend, req_opt.as_ref());
                         *accepted_in_flight = false;
                         if mailbox.is_credit_free_and_empty() {
                             mailbox.confirm_eos(producer);
@@ -1856,7 +1886,9 @@ fn run_codec_session(
             }
         }
 
-        let wait_timeout = if mailbox.has_pending_input() {
+        let wait_timeout = if mailbox.has_pending_input()
+            || meta.p5.as_ref().is_some_and(|p5| p5.gpu.waiting())
+        {
             Duration::from_millis(1)
         } else if let Some(wait) = next_release_wait {
             wait
@@ -1866,6 +1898,71 @@ fn run_codec_session(
             Duration::from_millis(10)
         };
         mailbox.wait_owner(wait_timeout);
+    }
+}
+
+/// Releases a picture to be shown at `present_ns`.
+fn show_at(
+    codec: &MediaCodec,
+    meta: &mut CodecMeta,
+    buffer: OutputBuffer<'_>,
+    pts: Duration,
+    mut present_ns: i64,
+) -> Result<(), String> {
+    if let Some(p5) = &mut meta.p5 {
+        let Some(params) = p5.frames.take(pts.as_micros() as u64) else {
+            // Its colours are not known.
+            return codec
+                .release_output_buffer(buffer, false)
+                .map_err(|e| format!("{e:?}"));
+        };
+        present_ns = p5.gpu.expect(present_ns, params);
+    }
+    codec
+        .release_output_buffer_at_time(buffer, present_ns)
+        .map_err(|e| format!("{e:?}"))
+}
+
+/// Reports a picture that the codec could not release.
+fn release_failed(mailbox: &VideoMailbox, req: Option<&VideoRequest>, producer: ProducerId, why: String) {
+    let profile5 = req.is_some_and(|req| {
+        matches!(&req.target, VideoTarget::Compressed { params, .. } if crate::headers::codec::is_dovi_profile5(params))
+    });
+    if profile5 {
+        video_log(&format!("dv profile=5: {why}; refused"));
+    }
+    mailbox.set_async_error(producer, failed_release(profile5, why));
+}
+
+/// Refuses a Profile 5 video. Not a fallback: that waits for the next keyframe, and an old picture stays on screen
+/// until then.
+fn refuse_p5(meta: &CodecMeta, mailbox: &VideoMailbox, why: &str) {
+    video_log(&format!("dv profile=5: {why}; refused"));
+    mailbox.set_async_error(meta.current_producer, VideoError::Unsupported);
+}
+
+/// Refuses the video when the colours of its Profile 5 pictures are lost.
+fn refuse_lost_p5(meta: &CodecMeta, mailbox: &VideoMailbox, ended: bool) {
+    if meta.p5.as_ref().is_some_and(|p5| p5.frames.colour_lost(ended)) {
+        refuse_p5(meta, mailbox, "the stream's colour data cannot be used");
+    }
+}
+
+/// Puts the last Profile 5 pictures on screen before the end of the stream is reported.
+fn finish_p5(
+    meta: &mut CodecMeta,
+    mailbox: &VideoMailbox,
+    backend: &BackendView,
+    req: Option<&VideoRequest>,
+) {
+    refuse_lost_p5(meta, mailbox, true);
+    let (surface, epoch) = (meta.bound_surface_id, meta.codec_epoch);
+    let current =
+        || req.is_some_and(|req| request_still_valid(backend, mailbox, req, surface, epoch));
+    if let Some(p5) = &mut meta.p5
+        && let Err(e) = p5.gpu.finish(&current)
+    {
+        refuse_p5(meta, mailbox, &e);
     }
 }
 
@@ -1943,6 +2040,10 @@ fn queue_picture(
         flags |= BUFFER_FLAG_END_OF_STREAM;
     }
     let us = meta.input.stamp(pts);
+    let framing = meta.input_plan().framing;
+    if let Some(p5) = &mut meta.p5 {
+        p5.frames.queue(&packet.data, framing, us);
+    }
     let queued = codec.queue_input_buffer(in_buf, 0, data.len(), us, flags);
     if let Some(trace) = &mut meta.trace {
         let hevc = hdr_codec == Some("hevc");
@@ -1975,6 +2076,14 @@ fn session_can_reuse(
     let mime_matches = meta.mime == mime
         || (meta.mime == "video/dolby-vision" && mime == "video/hevc");
     if !mime_matches {
+        return false;
+    }
+    if meta.mime == "video/hevc"
+        && meta.p5.is_some() != crate::headers::codec::is_dovi_profile5(params)
+    {
+        return false;
+    }
+    if !crate::headers::codec::codec_fits_dovi_record(meta.dovi_record.as_deref(), params) {
         return false;
     }
     if meta.output_revision != current_revision {
@@ -2062,7 +2171,14 @@ fn try_rebind_codec_output_surface(
             frame_rate_mode == FrameRateMode::Seamless,
         );
     }
-    match session.codec.set_output_surface(&new_window) {
+    let moved = match &mut session.meta.p5 {
+        Some(p5) => p5.gpu.set_window(&new_window),
+        None => session
+            .codec
+            .set_output_surface(&new_window)
+            .map_err(|e| format!("{e:?}")),
+    };
+    match moved {
         Ok(()) => {
             drop(current_window.take());
             if let Some(old_lease) = active_lease.take() {
@@ -2078,7 +2194,7 @@ fn try_rebind_codec_output_surface(
         }
         Err(e) => {
             video_log(&format!(
-                "set_output_surface failed ({e:?}); falling back to codec reconfigure"
+                "set_output_surface failed ({e}); falling back to codec reconfigure"
             ));
             drop(new_window);
             new_lease.release_healthy();
@@ -2931,9 +3047,9 @@ fn configure_and_start_codec(
         }
         (format, has_hdr_static)
     };
-    let start = |codec: MediaCodec, format: &MediaFormat| -> Result<MediaCodec, VideoError> {
+    let start = |codec: MediaCodec, format: &MediaFormat, output: &NativeWindow| -> Result<MediaCodec, VideoError> {
         codec
-            .configure(format, Some(window), MediaCodecDirection::Decoder)
+            .configure(format, Some(output), MediaCodecDirection::Decoder)
             .map_err(|e| VideoError::Sink(SinkError::Fallback(format!("configure: {e:?}"))))?;
         check_current()?;
         codec
@@ -2969,7 +3085,7 @@ fn configure_and_start_codec(
                     for (key, value) in profile_level_keys(dv, max_level) {
                         dv_fmt.set_i32(key, value);
                     }
-                    Ok((start(dv_codec, &dv_fmt)?, has_hdr_static_info))
+                    Ok((start(dv_codec, &dv_fmt, window)?, has_hdr_static_info))
                 });
                 match opened {
                     Ok((dv_codec, has_hdr_static_info)) => {
@@ -2999,8 +3115,10 @@ fn configure_and_start_codec(
                                 nominal_fps,
                                 input: PictureInput::default(),
                                 dv_off,
+                                dovi_record: crate::headers::codec::container_dovi_record(params),
                                 needs_flush: false,
                                 trace: open_trace(),
+                                p5: None,
                             },
                         });
                     }
@@ -3012,6 +3130,31 @@ fn configure_and_start_codec(
             }
         }
     }
+
+    // Profile 5 has no HDR10 base picture: a plain HEVC decoder gives codes that the GPU must convert.
+    // A GPU that cannot, or that failed and asked for software, leaves no right picture.
+    let p5 = if crate::headers::codec::is_dovi_profile5(params) {
+        if force_software {
+            video_log("dv profile=5: no software path; refused");
+            return Err(VideoError::Unsupported);
+        }
+        let opened = P5Gpu::open(window, params.width.unwrap_or(0), params.height.unwrap_or(0))
+            .and_then(|gpu| Ok((gpu.codec_window()?, gpu)));
+        match opened {
+            Ok((codec_window, gpu)) => {
+                video_log("dv profile=5: video/hevc with GPU colour conversion");
+                backend.set_video_hdr(true);
+                Some((codec_window, P5Output { frames: Default::default(), gpu }))
+            }
+            Err(e) => {
+                video_log(&format!("dv profile=5: no GPU conversion ({e}); video/hevc refused"));
+                return Err(VideoError::Unsupported);
+            }
+        }
+    } else {
+        None
+    };
+    let output = p5.as_ref().map_or(window, |(codec_window, _)| codec_window);
 
     let (codec, has_hdr_static_info) = open_with_rate(|rate| {
         let codec = if force_software {
@@ -3032,7 +3175,7 @@ fn configure_and_start_codec(
         };
         check_current()?;
         let (format, has_hdr_static_info) = build_media_format(base_mime, None, rate);
-        Ok((start(codec, &format)?, has_hdr_static_info))
+        Ok((start(codec, &format, output)?, has_hdr_static_info))
     })?;
     Ok(CodecSession {
         codec,
@@ -3056,8 +3199,10 @@ fn configure_and_start_codec(
             nominal_fps,
             input: PictureInput::default(),
             dv_off,
+            dovi_record: crate::headers::codec::container_dovi_record(params),
             needs_flush: false,
             trace: open_trace(),
+            p5: p5.map(|(_, p5)| p5),
         },
     })
 }
@@ -3153,6 +3298,12 @@ fn extract_csd(mime: &str, extradata: &[u8]) -> (Vec<u8>, Vec<u8>, usize, bool) 
 /// The buffer trace of a codec that just opened, when the switch is on.
 fn open_trace() -> Option<Trace> {
     trace_on(&super::audio::system_property(c"debug.peartube.video")).then(Trace::default)
+}
+
+/// The colours that the decoder says it gives, as `MediaFormat` numbers. They can differ from the ones it was asked for.
+fn log_output_colour(format: &MediaFormat) {
+    let [standard, transfer, range] = ["color-standard", "color-transfer", "color-range"].map(|key| format.i32(key));
+    video_log(&format!("output format: color-standard={standard:?} color-transfer={transfer:?} color-range={range:?}"));
 }
 
 fn video_log(msg: &str) {
