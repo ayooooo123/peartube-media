@@ -40,6 +40,9 @@ pub(crate) fn give_back<D: Decoder, W, L: Lease>(
         // The decoder can draw through `window`, so it goes first.
         drop(decoder);
     }
+    if let (Some(blacken), Some(window)) = (blacken, window.as_ref()) {
+        blacken(window);
+    }
     drop(window.take());
     if let Some(lease) = lease.take() {
         if stopped {

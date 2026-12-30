@@ -454,6 +454,10 @@ impl VideoSink for VideoSinkWrapper {
         true
     }
 
+    fn refused(&mut self) {
+        self.inner.lock().refused();
+    }
+
     fn needs_dovi_profile(&self) -> bool {
         self.inner.lock().needs_dovi_profile()
     }

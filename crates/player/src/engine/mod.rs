@@ -207,6 +207,14 @@ impl PacketQueue {
         self.packets.push_back(packet);
     }
 
+    fn push_front(&mut self, packet: QueuedPacket) {
+        self.bytes += packet_charge(&packet.packet, &packet.metadata);
+        if let Some(ticks) = packet.packet.pts.or(packet.packet.dts) {
+            self.timestamps.push_front(ticks);
+        }
+        self.packets.push_front(packet);
+    }
+
     pub(crate) fn pop_front(&mut self) -> Option<QueuedPacket> {
         let packet = self.packets.pop_front()?;
         self.bytes -= packet_charge(&packet.packet, &packet.metadata);
@@ -274,6 +282,17 @@ impl Lane {
         q.push_back(packet);
         drop(q);
         self.cv.notify_one();
+    }
+
+    /// Gives back packets that were taken for seek `generation`, to be taken again in the same order. After a
+    /// newer seek they are of no use.
+    fn put_back(&self, generation: u64, packets: VecDeque<QueuedPacket>) {
+        let mut q = self.queue.lock();
+        if self.seek_gen.load(Ordering::SeqCst) == generation {
+            for packet in packets.into_iter().rev() {
+                q.push_front(packet);
+            }
+        }
     }
 
     fn push_eof(&self) {
@@ -2473,13 +2492,19 @@ fn audio_failed(shared: &SharedState, message: String) {
 /// Pi 4 TV refuses 7680x4320 HEVC, for example) and the build has no software
 /// decoder for its codec. The message names the codec and the frame size, so
 /// a viewer can tell "this TV can't play 8K" from a missing codec.
-fn video_decoder_failed(shared: &SharedState, params: &CodecParameters, error: oxideav_core::Error) {
+fn video_decoder_failed(
+    sink: &mut dyn VideoSink,
+    shared: &SharedState,
+    params: &CodecParameters,
+    error: oxideav_core::Error,
+) {
     if matches!(error, oxideav_core::Error::CodecNotFound(_)) {
         let size = match (params.width, params.height) {
             (Some(w), Some(h)) => format!(" at {w}x{h}"),
             _ => String::new(),
         };
         let message = if crate::headers::codec::is_dovi_profile5(params) {
+            sink.refused();
             format!("unsupported video: this device can't show Dolby Vision Profile 5{size} with the right colours")
         } else {
             let codec = params.codec_id.as_str();
@@ -2492,10 +2517,15 @@ fn video_decoder_failed(shared: &SharedState, params: &CodecParameters, error: o
 }
 
 /// The platform decoder refused the stream after its last packet: no packet is left for another decoder.
-fn refused_at_end(session: &VideoSession, shared: &SharedState, stream: &StreamInfo) -> PhaseStep {
+fn refused_at_end(
+    session: &VideoSession,
+    sink: &mut dyn VideoSink,
+    shared: &SharedState,
+    stream: &StreamInfo,
+) -> PhaseStep {
     match session.takeover_decoder(shared, stream) {
         Ok(_) => set_error(shared, "the video decoder refused the stream at its end".into()),
-        Err(e) => video_decoder_failed(shared, &session.params, e),
+        Err(e) => video_decoder_failed(sink, shared, &session.params, e),
     }
     PhaseStep::Return
 }
@@ -4321,9 +4351,11 @@ impl VideoSession {
         (observation, ready)
     }
 
-    /// Corrects the Dolby Vision profile from the first keyframe, before a decoder is chosen.
+    /// Corrects the Dolby Vision profile from the first keyframe, before a decoder is chosen. The search goes on
+    /// in the open decoder when this keyframe names no profile.
     fn settle_dovi_profile(&mut self, keyframe: &[u8]) {
         let mut params = (*self.params).clone();
+        self.dovi_open = !crate::headers::codec::keyframe_names_dovi_profile(&params, keyframe);
         if crate::headers::codec::settle_dovi_record(&mut params, keyframe) {
             self.decoded_params = params.clone();
             self.params = Arc::new(params);
@@ -4582,7 +4614,7 @@ impl VideoSession {
                 true
             }
             Err(e) => {
-                video_decoder_failed(shared, &self.params, e);
+                video_decoder_failed(sink, shared, &self.params, e);
                 true
             }
         }
@@ -4642,7 +4674,7 @@ impl VideoSession {
                 Some(true)
             }
             Err(e) => {
-                video_decoder_failed(shared, &self.params, e);
+                video_decoder_failed(sink, shared, &self.params, e);
                 None
             }
         }
@@ -5633,10 +5665,15 @@ fn run_video_thread(
             let report = |dry| shared.pipe_starved(Pipe::Video, dry);
             match lane.pop(generation, &demux_cv, wake, &mut starved, report) {
                 Pop::Packet(q) if q.packet.flags.keyframe || q.metadata.container_keyframe => {
-                    session.gop_cache.record(&q, stream.time_base);
                     session.settle_dovi_profile(&q.packet.data);
-                    session.replay_queue.clear();
-                    session.retained_packet = Some(q);
+                    let mut packets = std::mem::take(&mut session.replay_queue);
+                    // No decoder can start a Profile 5 film before its first keyframe. An ordinary film may
+                    // open with pictures that lack the flag.
+                    if crate::headers::codec::is_dovi_profile5(&session.params) {
+                        packets.clear();
+                    }
+                    packets.push_back(q);
+                    lane.put_back(generation, packets);
                 }
                 Pop::Packet(q) => {
                     // A seek or a lost surface empties the queue.
@@ -5781,7 +5818,7 @@ fn run_video_thread(
                             continue;
                         }
                         Err(e) => {
-                            video_decoder_failed(&shared, &session.params, e);
+                            video_decoder_failed(&mut *sink, &shared, &session.params, e);
                             return;
                         }
                     }
@@ -5800,7 +5837,7 @@ fn run_video_thread(
                             continue;
                         }
                         Err(e) => {
-                            video_decoder_failed(&shared, &session.params, e);
+                            video_decoder_failed(&mut *sink, &shared, &session.params, e);
                             return;
                         }
                     }
@@ -5989,7 +6026,7 @@ fn step_video_phase(
             {
                 if !session.target_compressed {
                     let error = oxideav_core::Error::CodecNotFound("Dolby Vision Profile 5".into());
-                    video_decoder_failed(shared, &session.params, error);
+                    video_decoder_failed(sink, shared, &session.params, error);
                     return PhaseStep::Return;
                 }
                 // The pictures after this one may already wait to be replayed.
@@ -6016,7 +6053,7 @@ fn step_video_phase(
                         return PhaseStep::Continue(VideoPhase::feeding());
                     }
                     Err(e) => {
-                        video_decoder_failed(shared, &session.params, e);
+                        video_decoder_failed(sink, shared, &session.params, e);
                         return PhaseStep::Return;
                     }
                 }
@@ -6180,7 +6217,7 @@ fn step_video_phase(
                                 return PhaseStep::Continue(VideoPhase::feeding());
                             }
                             Err(e) => {
-                                video_decoder_failed(shared, &session.params, e);
+                                video_decoder_failed(sink, shared, &session.params, e);
                                 return PhaseStep::Return;
                             }
                         }
@@ -6329,7 +6366,7 @@ fn step_video_phase(
                     }
                 }
                 Poll::Ready(Err(VideoError::Unsupported)) if session.target_compressed => {
-                    return refused_at_end(session, shared, stream);
+                    return refused_at_end(session, sink, shared, stream);
                 }
                 Poll::Ready(Err(e)) => {
                     set_error(shared, format!("video sink error during finish: {e}"));
@@ -6362,7 +6399,7 @@ fn step_video_phase(
                     }
                 }
                 FinishPoll::Err(_, VideoError::Unsupported) if session.target_compressed => {
-                    refused_at_end(session, shared, stream)
+                    refused_at_end(session, sink, shared, stream)
                 }
                 FinishPoll::Err(_, e) => {
                     set_error(shared, format!("video sink poll_finish failed: {e}"));

@@ -2,9 +2,14 @@
 
 use crate::backend::{SinkError, VideoError};
 
-/// What a picture that the codec could not release means for the video.
-pub(crate) fn failed_release(_profile5: bool, why: String) -> VideoError {
-    VideoError::Sink(SinkError::Fallback(why))
+/// What a picture that the codec could not release means for the video. Another decoder can take over, but none
+/// shows Profile 5 in its right colours.
+pub(crate) fn failed_release(profile5: bool, why: String) -> VideoError {
+    if profile5 {
+        VideoError::Unsupported
+    } else {
+        VideoError::Sink(SinkError::Fallback(why))
+    }
 }
 
 /// A picture this far behind the clock is not shown.

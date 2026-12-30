@@ -13,7 +13,7 @@ use crate::android_preview::{Intake, PreviewLane, QueuedPreview, SinkNow, SwPict
 use crate::android_video::access_unit::{InputPlan, PictureInput, RpuRule};
 use crate::android_video::dovi::{android_profile, profile_level_keys};
 use crate::android_video::rate::{FormatNumber, open_with_rate, rate_keys};
-use crate::android_video::release::{Release, release};
+use crate::android_video::release::{Release, failed_release, release};
 use crate::android_video::switches::{dolby_vision_off, trace_on};
 use crate::android_video::trace::Trace;
 use crate::backend::{
@@ -65,6 +65,18 @@ fn post_black_rgba(mut guard: ndk::native_window::NativeWindowBufferLockGuard<'_
                 d.write(b);
             }
         }
+    }
+}
+
+/// Covers the last picture on a window that no decoder uses any more.
+fn blacken_window(window: &NativeWindow) {
+    // The compositor scales the small buffer to the view.
+    let ready = window.set_buffers_geometry(16, 16, Some(HardwareBufferFormat::R8G8B8A8_UNORM)).is_ok()
+        && window.set_buffers_data_space(DataSpace::Srgb).is_ok();
+    match window.lock(None) {
+        Ok(guard) if ready => post_black_rgba(guard),
+        Ok(_) => video_log("refused video: the window took no black picture"),
+        Err(e) => video_log(&format!("refused video: no black picture: {e:?}")),
     }
 }
 
@@ -151,6 +163,8 @@ pub(crate) struct MailboxState {
     /// Invalidates accepted software input on any intervening reset.
     pub frame_epoch: u64,
     pub retire_requested: bool,
+    /// The video was refused for good: its last picture must leave the screen.
+    pub refused: bool,
     pub configured: bool,
     /// The preview of a seek, outside the input credit.
     pub preview: PreviewLane,
@@ -225,6 +239,7 @@ impl VideoMailbox {
                 codec_epoch: 0,
                 frame_epoch: 0,
                 retire_requested: false,
+                refused: false,
                 configured: false,
                 preview: PreviewLane::default(),
             }),
@@ -926,6 +941,10 @@ impl VideoSink for AndroidVideoSink {
 
     fn needs_dovi_profile(&self) -> bool {
         true
+    }
+
+    fn refused(&mut self) {
+        self.mailbox.state.lock().refused = true;
     }
 
     fn poll_transition(
@@ -1728,12 +1747,7 @@ fn run_codec_session(
                     let held_buf = held_output.take().unwrap();
                     meta.trace_output(pts, "paused", None);
                     if let Err(e) = show_at(codec, meta, held_buf.buffer, pts, now) {
-                        mailbox.set_async_error(
-                            producer,
-                            VideoError::Sink(SinkError::Fallback(format!(
-                                "release paused frame: {e}"
-                            ))),
-                        );
+                        release_failed(mailbox, req_opt.as_ref(), producer, format!("release paused frame: {e}"));
                     }
                     break;
                 }
@@ -1768,12 +1782,7 @@ fn run_codec_session(
                         p5.frames.take(pts.as_micros() as u64);
                     }
                     if let Err(e) = codec.release_output_buffer(held_buf.buffer, false) {
-                        mailbox.set_async_error(
-                            producer,
-                            VideoError::Sink(SinkError::Fallback(format!(
-                                "release buffer: {e:?}"
-                            ))),
-                        );
+                        release_failed(mailbox, req_opt.as_ref(), producer, format!("release buffer: {e:?}"));
                     }
                     if is_eos {
                         finish_p5(meta, mailbox, backend, req_opt.as_ref());
@@ -1788,12 +1797,9 @@ fn run_codec_session(
                     meta.trace_output(pts, "show", Some(target - now));
                     match show_at(codec, meta, held_buf.buffer, pts, present_ns) {
                         Ok(()) => painted.record(meta.bound_surface_id.0),
-                        Err(e) => mailbox.set_async_error(
-                            producer,
-                            VideoError::Sink(SinkError::Fallback(format!(
-                                "release buffer at time: {e}"
-                            ))),
-                        ),
+                        Err(e) => {
+                            release_failed(mailbox, req_opt.as_ref(), producer, format!("release buffer at time: {e}"));
+                        }
                     }
                     if is_eos {
                         finish_p5(meta, mailbox, backend, req_opt.as_ref());
@@ -1944,6 +1950,17 @@ fn show_at(
     codec
         .release_output_buffer_at_time(buffer, present_ns)
         .map_err(|e| format!("{e:?}"))
+}
+
+/// Reports a picture that the codec could not release.
+fn release_failed(mailbox: &VideoMailbox, req: Option<&VideoRequest>, producer: ProducerId, why: String) {
+    let profile5 = req.is_some_and(|req| {
+        matches!(&req.target, VideoTarget::Compressed { params, .. } if crate::headers::codec::is_dovi_profile5(params))
+    });
+    if profile5 {
+        video_log(&format!("dv profile=5: {why}; refused"));
+    }
+    mailbox.set_async_error(producer, failed_release(profile5, why));
 }
 
 /// Refuses a Profile 5 video. Not a fallback: that waits for the next keyframe, and an old picture stays on screen
@@ -2133,6 +2150,38 @@ fn teardown_codec_resources(
     Ok(())
 }
 
+/// The last teardown of an owner. A refused video leaves a black window, unless the surface is no longer the one
+/// on screen or another decoder has it.
+fn retire_output(
+    mailbox: &VideoMailbox,
+    backend: &BackendView,
+    session: Option<CodecSession>,
+    window: &mut Option<NativeWindow>,
+    lease: &mut Option<SurfaceBindingLease>,
+) -> Result<(), String> {
+    if !mailbox.state.lock().refused {
+        return teardown_codec_resources(session, window, lease);
+    }
+    // A decoder that could not open has given the surface back, with the picture of the one before it.
+    if lease.is_none()
+        && let Some(binding) = backend.video_surface_binding()
+        && let Ok(taken) = binding.try_acquire_lease()
+    {
+        match backend.import_window_for_lease(&taken) {
+            Ok(imported) => {
+                *window = Some(imported);
+                *lease = Some(taken);
+            }
+            Err(_) => taken.release_healthy(),
+        }
+    }
+    let on_screen = !backend.is_suspended()
+        && lease.as_ref().is_some_and(|lease| backend.current_surface_id() == Some(lease.binding_id()));
+    let blacken: Option<&dyn Fn(&NativeWindow)> = if on_screen { Some(&blacken_window) } else { None };
+    crate::android_video::teardown::give_back(session, window, lease, blacken);
+    Ok(())
+}
+
 /// Attempts an in-place `AMediaCodec_setOutputSurface` (Android API 23+) swap
 /// so an active hardware/platform decoder survives a PiP/window surface swap
 /// without codec teardown and reallocation.
@@ -2240,7 +2289,7 @@ fn run_video_owner(
 
     loop {
         if mailbox.state.lock().retire_requested {
-            teardown_codec_resources(active_codec.take(), &mut current_window, &mut active_lease)?;
+            retire_output(&mailbox, &backend, active_codec.take(), &mut current_window, &mut active_lease)?;
             drop(current_binding.take());
             return Ok(());
         }
@@ -2280,7 +2329,7 @@ fn run_video_owner(
                 &mut painted,
             ) {
                 SessionOutcome::Retire => {
-                    teardown_codec_resources(active_codec.take(), &mut current_window, &mut active_lease)?;
+                    retire_output(&mailbox, &backend, active_codec.take(), &mut current_window, &mut active_lease)?;
                     drop(current_binding.take());
                     return Ok(());
                 }
@@ -2335,7 +2384,7 @@ fn run_video_owner(
         };
 
         if retire_req {
-            teardown_codec_resources(None, &mut current_window, &mut active_lease)?;
+            retire_output(&mailbox, &backend, None, &mut current_window, &mut active_lease)?;
             drop(current_binding.take());
             return Ok(());
         }
