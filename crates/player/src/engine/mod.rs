@@ -607,6 +607,9 @@ struct SharedState {
     /// The video packets before a seek's target its shown pictures do not
     /// predict from (`plan_seek_skips`).
     seek_skips: Mutex<SeekSkips>,
+    /// The video parameters with the Dolby Vision record that a keyframe corrected. The container never learns it,
+    /// and a seek after the end starts a new video thread.
+    settled_video: Mutex<Option<Arc<CodecParameters>>>,
     /// The video pipeline decodes in software (`VideoSession::sw_decoder`),
     /// as of the latest packet it took: only then does `plan_seek_skips`
     /// read ahead.
@@ -834,6 +837,7 @@ impl Player {
             seek_target: Mutex::new(None),
             active_seek: Mutex::new(None),
             seek_skips: Mutex::default(),
+            settled_video: Mutex::default(),
             software_video: AtomicBool::new(false),
             video_wake: AtomicBool::new(false),
             background_audio: AtomicBool::new(false),
@@ -4279,7 +4283,8 @@ impl VideoSession {
     ) -> Self {
         let producer = next_producer_id();
         let control = PipelineVideoControl::new(shared, retired, producer);
-        let params = Arc::new(stream.params.clone());
+        let params = shared.settled_video.lock().clone().unwrap_or_else(|| Arc::new(stream.params.clone()));
+        let decoded_params = CodecParameters::clone(&params);
         let observation = Arc::new(AtomicBool::new(false));
         let obs = Arc::clone(&observation);
         let ctrl = Arc::clone(&control);
@@ -4326,7 +4331,7 @@ impl VideoSession {
             sw_decoder: None,
             fel_composer: None,
             frame_format: None,
-            decoded_params: stream.params.clone(),
+            decoded_params,
             output_watch: OutputParamsWatch::new(),
             need_keyframe: false,
             deferred_fallback: None,
@@ -4418,12 +4423,11 @@ impl VideoSession {
 
     /// Corrects the Dolby Vision profile from the first keyframe, before a decoder is chosen. The search goes on
     /// in the open decoder when this keyframe names no profile.
-    fn settle_dovi_profile(&mut self, keyframe: &[u8]) {
+    fn settle_dovi_profile(&mut self, shared: &SharedState, keyframe: &[u8]) {
         let mut params = (*self.params).clone();
         self.dovi_open = !crate::headers::codec::keyframe_names_dovi_profile(&params, keyframe);
         if crate::headers::codec::settle_dovi_record(&mut params, keyframe) {
-            self.decoded_params = params.clone();
-            self.params = Arc::new(params);
+            self.keep_settled(shared, params);
         }
         if let VideoTarget::Compressed { params, .. } = &mut self.request.target {
             *params = Arc::clone(&self.params);
@@ -4434,7 +4438,7 @@ impl VideoSession {
     /// Takes the profile from a keyframe that came after the decoder had opened. True when the film turns out
     /// to be Profile 5, or not to be: the open decoder then shows wrong colours. The search ends only at a
     /// keyframe that names a profile.
-    fn settle_late_dovi_profile(&mut self, keyframe: &[u8]) -> bool {
+    fn settle_late_dovi_profile(&mut self, shared: &SharedState, keyframe: &[u8]) -> bool {
         use crate::headers::codec::{is_dovi_profile5, keyframe_names_dovi_profile, settle_dovi_record};
         let mut params = (*self.params).clone();
         self.dovi_open = !keyframe_names_dovi_profile(&params, keyframe);
@@ -4443,9 +4447,14 @@ impl VideoSession {
         {
             return false;
         }
+        self.keep_settled(shared, params);
+        true
+    }
+
+    fn keep_settled(&mut self, shared: &SharedState, params: CodecParameters) {
         self.decoded_params = params.clone();
         self.params = Arc::new(params);
-        true
+        *shared.settled_video.lock() = Some(Arc::clone(&self.params));
     }
 
     /// The wait for the first keyframe was not the decoder's time.
@@ -5373,7 +5382,7 @@ fn run_video_thread(
     let mut starved = false;
     let mut dovi_unsettled = session.target_compressed
         && sink.needs_dovi_profile()
-        && crate::headers::codec::dovi_needs_keyframe(&stream.params);
+        && crate::headers::codec::dovi_needs_keyframe(&session.params);
     let mut early_bytes = 0;
     // The seek generation and when its wait ends. A decoder's deadline may pass before the first packet is read.
     let mut early_until = None;
@@ -5730,7 +5739,7 @@ fn run_video_thread(
             let report = |dry| shared.pipe_starved(Pipe::Video, dry);
             match lane.pop(generation, &demux_cv, wake, &mut starved, report) {
                 Pop::Packet(q) if q.packet.flags.keyframe || q.metadata.container_keyframe => {
-                    session.settle_dovi_profile(&q.packet.data);
+                    session.settle_dovi_profile(&shared, &q.packet.data);
                     let mut packets = std::mem::take(&mut session.replay_queue);
                     // No decoder can start a Profile 5 film before its first keyframe. An ordinary film may
                     // open with pictures that lack the flag.
@@ -6087,7 +6096,7 @@ fn step_video_phase(
             let random_access = packet.flags.keyframe || metadata.container_keyframe;
             if random_access
                 && session.dovi_open
-                && session.settle_late_dovi_profile(&packet.data)
+                && session.settle_late_dovi_profile(shared, &packet.data)
             {
                 if !session.target_compressed {
                     let error = oxideav_core::Error::CodecNotFound("Dolby Vision Profile 5".into());
@@ -7145,6 +7154,7 @@ mod smoothness_tests {
             seek_target: Mutex::new(None),
             active_seek: Mutex::new(None),
             seek_skips: Mutex::default(),
+            settled_video: Mutex::default(),
             software_video: AtomicBool::new(false),
             video_wake: AtomicBool::new(false),
             background_audio: AtomicBool::new(false),
@@ -7644,6 +7654,7 @@ mod passthrough_fallback_tests {
             seek_target: Mutex::new(None),
             active_seek: Mutex::new(None),
             seek_skips: Mutex::default(),
+            settled_video: Mutex::default(),
             software_video: AtomicBool::new(false),
             video_wake: AtomicBool::new(false),
             background_audio: AtomicBool::new(false),
@@ -8110,6 +8121,7 @@ mod passthrough_fallback_tests {
             seek_target: Mutex::new(None),
             active_seek: Mutex::new(None),
             seek_skips: Mutex::default(),
+            settled_video: Mutex::default(),
             software_video: AtomicBool::new(false),
             video_wake: AtomicBool::new(false),
             background_audio: AtomicBool::new(false),
@@ -8400,6 +8412,7 @@ mod passthrough_fallback_tests {
             seek_target: Mutex::new(None),
             active_seek: Mutex::new(None),
             seek_skips: Mutex::default(),
+            settled_video: Mutex::default(),
             software_video: AtomicBool::new(false),
             video_wake: AtomicBool::new(false),
             background_audio: AtomicBool::new(false),
@@ -8906,6 +8919,7 @@ mod platform_sw_fallback_tests {
             seek_target: Mutex::new(None),
             active_seek: Mutex::new(None),
             seek_skips: Mutex::default(),
+            settled_video: Mutex::default(),
             software_video: AtomicBool::new(false),
             video_wake: AtomicBool::new(false),
             background_audio: AtomicBool::new(false),
