@@ -9217,6 +9217,99 @@ mod platform_sw_fallback_tests {
         }
     }
 
+    /// The video outputs of one player, in the order it asks for them.
+    struct Outputs(Mutex<VecDeque<MockPlatformSink>>);
+
+    impl crate::backend::Backend for Outputs {
+        fn audio(&self) -> Box<dyn crate::backend::AudioSink> {
+            unreachable!()
+        }
+        fn video(&self, _clock: Arc<dyn crate::backend::Clock>) -> Box<dyn VideoSink> {
+            Box::new(self.0.lock().pop_front().expect("one video output too many"))
+        }
+        fn subtitles(&self) -> Box<dyn crate::backend::SubtitleSink> {
+            unreachable!()
+        }
+    }
+
+    /// Plays `first` to its end and seeks from there. True when that started the video again; it has then played
+    /// `again` to a second end.
+    fn seek_after_the_end(
+        stream: StreamInfo,
+        shared: &Arc<SharedState>,
+        first: Vec<QueuedPacket>,
+        again: Vec<QueuedPacket>,
+    ) -> bool {
+        struct NoDemuxer;
+        impl Demuxer for NoDemuxer {
+            fn format_name(&self) -> &str { "none" }
+            fn streams(&self) -> &[StreamInfo] { &[] }
+            fn next_packet(&mut self) -> oxideav_core::Result<Packet> { unreachable!() }
+        }
+        let play = |lane: &Lane, thread: &PipelineThread, packets: Vec<QueuedPacket>| {
+            for packet in packets {
+                lane.push(packet);
+            }
+            lane.push_eof();
+            let start = Instant::now();
+            while !thread.handle.is_finished() {
+                assert!(start.elapsed() < READY_TIMEOUT * 2, "the video did not come to its end");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (lane, cv, tb) = (Lane::new(), Arc::new(Condvar::new()), stream.time_base);
+        let streams = [stream.clone()];
+        let video = spawn_video(shared, stream, &lane, &cv, false);
+        play(&lane, &video, first);
+        let mut run = Run {
+            shared, demuxer: &mut NoDemuxer, streams: &streams,
+            options: &PlayerOptions::default(), video_lane: &lane,
+            audio_lane: &Lane::new(), sub_lane: &Lane::new(), demux_cv: &cv,
+            video_tb: tb, audio_tb: tb, sub_tb: tb, select_gen: 1,
+            current_video: Some(0), current_audio: None, playable_audio: &[], current_subtitle: None,
+            video_thread: Some(video), audio_thread: None, sub_thread: None,
+            replay: VecDeque::new(), subtitle_read_ahead: Vec::new(),
+            last_non_audio: None, refresh_until: None,
+        };
+        shared.request_seek(Duration::ZERO);
+        let generation = shared.seek_gen.load(Ordering::SeqCst);
+        let ended = run.video_thread.as_ref().unwrap().left_before(&lane, generation);
+        assert!(ended, "the video left without its end marker");
+        let restarted = restart_ended(&mut run, generation);
+        lane.clear_for_seek(generation);
+        shared.demux_seeked(generation);
+        if restarted {
+            play(&lane, run.video_thread.as_ref().unwrap(), again);
+        }
+        restarted
+    }
+
+    /// Only a keyframe of the first viewing names the profile. The one that the seek lands on names nothing.
+    #[test]
+    fn a_film_found_to_be_profile5_stays_profile5_in_a_seek_after_its_end() {
+        use crate::headers::codec::dovi_p5_fixture;
+        let (mut stream, mut shared) = make_video_stream_and_shared(true);
+        stream.params.extradata = dovi_p5_fixture::hvcc();
+        let sinks = [(); 2].map(|()| {
+            let mut sink = MockPlatformSink::new(FailurePoint::Healthy, false);
+            sink.needs_dovi_profile = true;
+            sink
+        });
+        let pushes = [0, 1].map(|i: usize| Arc::clone(&sinks[i].profile5_pushes));
+        Arc::get_mut(&mut shared).unwrap().backend = Arc::new(Outputs(Mutex::new(sinks.into())));
+        let mut named = make_keyframe_packet(0);
+        named.packet.data = dovi_p5_fixture::keyframe();
+        let mut unnamed = make_keyframe_packet(0);
+        unnamed.packet.data = dovi_p5_fixture::keyframe_without_rpu();
+        let mut after = make_keyframe_packet(40);
+        after.packet.flags.keyframe = false;
+
+        assert!(seek_after_the_end(stream, &shared, vec![named], vec![unnamed, after]), "the seek started no video");
+        assert_eq!(*pushes[0].lock(), [true], "the first viewing");
+        assert_eq!(*pushes[1].lock(), [true, true], "after the seek a plain decoder got the pictures");
+        assert_eq!(shared.state.lock().error, None);
+    }
+
     /// The pictures before the first flagged keyframe play in an ordinary film, with or without the wait for a
     /// keyframe. In a Profile 5 film no decoder can start at them.
     #[test]
