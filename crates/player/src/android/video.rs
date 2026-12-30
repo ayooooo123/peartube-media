@@ -78,12 +78,14 @@ fn blacken_window(window: &NativeWindow, software: bool) {
         video_log(&format!("refused video: no black picture: {e}"));
         return;
     }
-    let ready = window.set_buffers_geometry(16, 16, Some(HardwareBufferFormat::R8G8B8A8_UNORM)).is_ok()
-        && window.set_buffers_data_space(DataSpace::Srgb).is_ok();
-    match window.lock(None) {
-        Ok(guard) if ready => post_black_rgba(guard),
-        Ok(_) => video_log("refused video: the window took no black picture"),
-        Err(e) => video_log(&format!("refused video: no black picture: {e:?}")),
+    // A locked buffer is posted when its guard drops, so nothing is locked that cannot be painted.
+    let painted = window
+        .set_buffers_geometry(16, 16, Some(HardwareBufferFormat::R8G8B8A8_UNORM))
+        .and_then(|()| window.set_buffers_data_space(DataSpace::Srgb))
+        .map_err(|e| format!("{e:?}"))
+        .and_then(|()| window.lock(None).map(post_black_rgba).map_err(|e| format!("{e:?}")));
+    if let Err(e) = painted {
+        video_log(&format!("refused video: no black picture: {e}"));
     }
 }
 
@@ -1660,12 +1662,7 @@ fn run_codec_session(
                                         });
                                     } else {
                                         if let Err(e) = codec.release_output_buffer(out_buf, false) {
-                                            mailbox.set_async_error(
-                                                meta.current_producer,
-                                                VideoError::Sink(SinkError::Fallback(format!(
-                                                    "release eos: {e:?}"
-                                                ))),
-                                            );
+                                            release_failed(mailbox, req_opt.as_ref(), meta.current_producer, format!("release eos: {e:?}"));
                                         }
                                         finish_p5(meta, mailbox, backend, req_opt.as_ref());
                                         *accepted_in_flight = false;
@@ -1681,12 +1678,7 @@ fn run_codec_session(
                                         p5.frames.take(pts_us);
                                     }
                                     if let Err(e) = codec.release_output_buffer(out_buf, false) {
-                                        mailbox.set_async_error(
-                                            meta.current_producer,
-                                            VideoError::Sink(SinkError::Fallback(format!(
-                                                "release early: {e:?}"
-                                            ))),
-                                        );
+                                        release_failed(mailbox, req_opt.as_ref(), meta.current_producer, format!("release early: {e:?}"));
                                     }
                                 } else {
                                     mailbox.publish_picture_ready(meta.current_producer, pts);
@@ -2157,8 +2149,9 @@ fn teardown_codec_resources(
     Ok(())
 }
 
-/// The last teardown of an owner. A refused video leaves a black window, unless the surface is no longer the one
-/// on screen or another decoder has it.
+/// The last teardown of an owner. A refused video leaves a black window if this owner still holds the surface and
+/// it is the one on screen. A decoder that could not open has given the surface back already: taking it again could
+/// keep the next film's decoder from it.
 fn retire_output(
     mailbox: &VideoMailbox,
     backend: &BackendView,
@@ -2170,19 +2163,6 @@ fn retire_output(
         return teardown_codec_resources(session, window, lease);
     }
     let software = session.is_none() && window.is_some();
-    // A decoder that could not open has given the surface back, with the picture of the one before it.
-    if lease.is_none()
-        && let Some(binding) = backend.video_surface_binding()
-        && let Ok(taken) = binding.try_acquire_lease()
-    {
-        match backend.import_window_for_lease(&taken) {
-            Ok(imported) => {
-                *window = Some(imported);
-                *lease = Some(taken);
-            }
-            Err(_) => taken.release_healthy(),
-        }
-    }
     let on_screen = !backend.is_suspended()
         && lease.as_ref().is_some_and(|lease| backend.current_surface_id() == Some(lease.binding_id()));
     let blacken = |window: &NativeWindow| blacken_window(window, software);

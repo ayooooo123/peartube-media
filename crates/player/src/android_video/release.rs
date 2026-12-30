@@ -12,8 +12,12 @@ pub(crate) fn failed_release(profile5: bool, why: String) -> VideoError {
     }
 }
 
-/// Puts an error of the decoder where the engine reads it.
+/// Puts an error of the decoder where the engine reads it. A refusal stays: a fallback in its place could end the
+/// film without a word.
 pub(crate) fn record_error(slot: &mut Option<(ProducerId, VideoError)>, producer: ProducerId, err: VideoError) {
+    if matches!(slot, Some((of, VideoError::Unsupported)) if *of == producer) {
+        return;
+    }
     *slot = Some((producer, err));
 }
 

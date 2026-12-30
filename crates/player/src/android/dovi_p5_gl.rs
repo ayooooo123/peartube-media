@@ -10,7 +10,9 @@
 use super::audio::system_property;
 use crate::android_video::switches::gl_pq_shown_right;
 use crate::headers::dovi_p5::{P5Images, P5Params, P5Screen};
+use ndk::data_space::DataSpace;
 use ndk::hardware_buffer::HardwareBufferUsage;
+use ndk::hardware_buffer_format::HardwareBufferFormat;
 use ndk::media::image_reader::{AcquireResult, Image, ImageFormat, ImageReader};
 use ndk::native_window::NativeWindow;
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -407,7 +409,10 @@ impl Drop for P5Gpu {
 pub fn post_black(window: &NativeWindow) -> Result<(), String> {
     let none = std::ptr::null_mut();
     // The compositor scales the small buffer to the view.
-    window.set_buffers_geometry(16, 16, None).map_err(|e| format!("window size: {e:?}"))?;
+    window
+        .set_buffers_geometry(16, 16, Some(HardwareBufferFormat::R8G8B8A8_UNORM))
+        .map_err(|e| format!("window size: {e:?}"))?;
+    window.set_buffers_data_space(DataSpace::Srgb).map_err(|e| format!("window colours: {e:?}"))?;
     // SAFETY: plain EGL calls with terminated attribute lists. The caller holds `window`. The display stays
     // initialized: the app's UI draws on it too. The surface and the context are ours and end here.
     unsafe {
