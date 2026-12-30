@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::mpsc;
 
-use super::transport::{At, Hold};
+use super::transport::{At, Hold, NEXT_HOLD};
 use super::*;
 use crate::headless::{Capture, Headless};
 
@@ -19,6 +19,8 @@ enum Step {
     Sought,
     /// The video thread may leave.
     Released,
+    /// A hold ran out: the threads did not do what this test needs.
+    RanOut(&'static str),
 }
 
 /// Plays a film. The demux loop applies a seek to the start, reads the film
@@ -28,17 +30,22 @@ fn seek_while_the_video_leaves(path: &Path, options: PlayerOptions) -> Capture {
     let step = Arc::new((Mutex::new(Step::Playing), Condvar::new()));
     let backend = Headless::new();
     let (tx, rx) = mpsc::channel();
-    let player = Player::open(path.to_str().unwrap(), backend.clone(), Arc::new(codecs::context()), options,
-        move |event| { let _ = tx.send(event); });
     let steps = Arc::clone(&step);
-    player.shared.transport.lock().hold = Hold(Some(Arc::new(move |shared: &SharedState, at: At<'_>| {
+    NEXT_HOLD.set(Hold(Some(Arc::new(move |shared: &SharedState, at: At<'_>| {
         let (step, changed) = &*steps;
         let mut now = step.lock();
         match (at, *now) {
             (At::VideoLeaves, Step::Playing) => {
                 *now = Step::Leaving;
                 while *now != Step::Released {
-                    if changed.wait_for(&mut now, PATIENCE).timed_out() { return; }
+                    if changed.wait_for(&mut now, PATIENCE).timed_out() && *now != Step::Released {
+                        *now = Step::RanOut(if *now == Step::Leaving {
+                            "the subtitles did not leave before the video"
+                        } else {
+                            "the film was not read to its end again after the seek"
+                        });
+                        return;
+                    }
                 }
             }
             (At::Drained { subtitles_left: true, .. }, Step::Leaving) => {
@@ -51,13 +58,19 @@ fn seek_while_the_video_leaves(path: &Path, options: PlayerOptions) -> Capture {
                 changed.notify_all();
                 drop(now);
                 let deadline = Instant::now() + PATIENCE;
-                while !video_left() && Instant::now() < deadline {
+                while !video_left() {
+                    if Instant::now() >= deadline {
+                        *step.lock() = Step::RanOut("the released video thread did not leave");
+                        return;
+                    }
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
             _ => {}
         }
-    })));
+    }))));
+    let player = Player::open(path.to_str().unwrap(), backend.clone(), Arc::new(codecs::context()), options,
+        move |event| { let _ = tx.send(event); });
 
     let deadline = Instant::now() + 3 * PATIENCE;
     loop {
@@ -68,7 +81,8 @@ fn seek_while_the_video_leaves(path: &Path, options: PlayerOptions) -> Capture {
             Err(error) => panic!("no end: {error}: {:?}", player.state()),
         }
     }
-    assert_eq!(*step.0.lock(), Step::Released, "the threads did not leave in the order of this test");
+    let last = *step.0.lock();
+    assert_eq!(last, Step::Released, "a hold ran out or was never reached");
     drop(player);
     backend.capture()
 }
@@ -95,12 +109,12 @@ fn remove(path: &Path) {
 #[test]
 fn a_worker_that_leaves_with_an_old_end_does_not_end_the_seek() {
     let path = film("old-end", &["-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25:duration=1"]);
-    // Realtime: the hold is in place long before the film's one second is over.
-    let capture = seek_while_the_video_leaves(&path, PlayerOptions { realtime: true, ..PlayerOptions::default() });
+    let capture = seek_while_the_video_leaves(&path, PlayerOptions { realtime: false, ..PlayerOptions::default() });
     remove(&path);
     let pictures: usize = capture.video.iter().map(|v| v.pts.len()).sum();
-    // 25 in each viewing; a busy host may drop a late one or two.
-    assert!(pictures >= 40, "the seek played nothing: {pictures} pictures in two viewings");
+    // 25 in each viewing. More when the video thread that starts again shows
+    // some before the demux loop goes back to the target for it.
+    assert!(pictures >= 50, "the seek played nothing, or not all: {pictures} pictures in two viewings");
 }
 
 /// Without realtime the subtitles leave as soon as their lane has drained,
@@ -109,8 +123,9 @@ fn a_worker_that_leaves_with_an_old_end_does_not_end_the_seek() {
 fn subtitles_that_left_first_come_back_after_a_seek() {
     let text = std::env::temp_dir().join(format!("peartube-old-line-{}.srt", std::process::id()));
     std::fs::write(&text, "1\n00:00:00,200 --> 00:00:00,600\nA line\n").unwrap();
-    // Twenty seconds of pictures: the hold is in place before they are decoded.
-    let path = film("old-line", &["-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25:duration=20",
+    // Shorter than QUEUE_MAX_SECS: the lane of the held video thread takes
+    // the whole film, so the demux loop reaches the end after the seek.
+    let path = film("old-line", &["-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25:duration=4",
         "-i", text.to_str().unwrap(), "-map", "0:v", "-map", "1:s", "-c:s", "srt"]);
     let capture = seek_while_the_video_leaves(&path,
         PlayerOptions { realtime: false, subtitle: Some(1), ..PlayerOptions::default() });

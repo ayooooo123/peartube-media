@@ -45,7 +45,9 @@ impl Playback {
         Self { player: ManuallyDrop::new(player), backend, events }
     }
 
-    /// Plays to the end. A busy host may drop a late picture or two of the 25.
+    /// Plays to the end. This file is about closing: `seek_after_end` counts
+    /// the pictures. Playback in real time drops late ones on a busy host, so
+    /// most of the 25 are enough to show that the film did play.
     fn to_end(path: &Path) -> Self {
         let playback = Self::open(path);
         let deadline = Instant::now() + PATIENCE;

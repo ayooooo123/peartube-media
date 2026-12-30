@@ -146,7 +146,7 @@ impl Transport {
             #[cfg(test)]
             tail_waiter: None,
             #[cfg(test)]
-            hold: Hold::default(),
+            hold: NEXT_HOLD.take(),
             done: false,
             running: false,
             seek_gen: 0,
@@ -252,6 +252,13 @@ pub(super) enum At<'a> {
 #[cfg(test)]
 #[derive(Clone, Default)]
 pub(super) struct Hold(pub(super) Option<Arc<dyn Fn(&SharedState, At<'_>) + Send + Sync>>);
+
+#[cfg(test)]
+thread_local! {
+    /// The hold of the next player that this thread opens: in place before
+    /// the player's own threads start.
+    pub(super) static NEXT_HOLD: std::cell::RefCell<Hold> = const { std::cell::RefCell::new(Hold(None)) };
+}
 
 #[cfg(test)]
 impl std::fmt::Debug for Hold {
