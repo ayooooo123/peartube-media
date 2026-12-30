@@ -9324,6 +9324,29 @@ mod platform_sw_fallback_tests {
         assert_eq!(shared.state.lock().error, None);
     }
 
+    /// The refusal comes after the end marker, so the video thread looks like one that played to its end.
+    #[test]
+    fn a_refused_profile5_film_stays_refused_in_a_seek_after_its_end() {
+        use crate::headers::codec::dovi_p5_fixture;
+        let (mut stream, mut shared) = make_video_stream_and_shared(true);
+        stream.params.extradata = dovi_p5_fixture::hvcc();
+        let sinks = [FailurePoint::RefusedOnFinish, FailurePoint::Healthy].map(|point| {
+            let mut sink = MockPlatformSink::new(point, false);
+            sink.needs_dovi_profile = true;
+            sink
+        });
+        Arc::get_mut(&mut shared).unwrap().backend = Arc::new(Outputs(Mutex::new(sinks.into())));
+        let mut named = make_keyframe_packet(0);
+        named.packet.data = dovi_p5_fixture::keyframe();
+
+        let restarted = seek_after_the_end(stream, &shared, vec![named.clone()], vec![named]);
+        assert!(!restarted, "the seek started the refused video again");
+        let state = shared.state.lock();
+        assert_eq!(state.video, None);
+        let error = state.error.as_deref().unwrap_or_default();
+        assert!(error.contains("Dolby Vision Profile 5"), "{error}");
+    }
+
     /// The pictures before the first flagged keyframe play in an ordinary film, with or without the wait for a
     /// keyframe. In a Profile 5 film no decoder can start at them.
     #[test]
