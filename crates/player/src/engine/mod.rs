@@ -42,6 +42,8 @@ mod transport;
 use transport::{Due, Live, Pipe, Preroll, Transport};
 
 #[cfg(test)]
+mod seek_after_end_tests;
+#[cfg(test)]
 mod subtitle_tests;
 
 #[derive(Debug, thiserror::Error)]
@@ -243,6 +245,9 @@ pub(crate) struct Lane {
     /// `queue` locked. Without one, packets for the lane are dropped:
     /// queued, they would fill it and park the demuxer for good.
     consumed: AtomicBool,
+    /// The seek generation whose end marker the consumer took last, or
+    /// `NO_END`; changed only with `queue` locked.
+    pub(crate) ended_gen: AtomicU64,
     // VecDeque avoids O(N) memmove on 1200 Hz TrueHD packet pops.
 }
 
@@ -256,6 +261,8 @@ enum Pop {
     Wake,
 }
 
+const NO_END: u64 = u64::MAX;
+
 impl Lane {
     fn new() -> Arc<Lane> {
         Arc::new(Lane {
@@ -263,6 +270,7 @@ impl Lane {
             cv: Condvar::new(),
             seek_gen: AtomicU64::new(0),
             consumed: AtomicBool::new(false),
+            ended_gen: AtomicU64::new(NO_END),
         })
     }
 
@@ -358,6 +366,7 @@ impl Lane {
             match q.front() {
                 Some(p) if current && p.packet.stream_index == u32::MAX => {
                     q.pop_front();
+                    self.ended_gen.store(generation, Ordering::SeqCst);
                     break Pop::Eof;
                 }
                 Some(_) if current => break Pop::Packet(q.pop_front().unwrap()),
@@ -403,6 +412,7 @@ impl Consumer {
     fn new(lane: &Arc<Lane>, demux_cv: &Arc<Condvar>) -> Consumer {
         let q = lane.queue.lock();
         lane.consumed.store(true, Ordering::SeqCst);
+        lane.ended_gen.store(NO_END, Ordering::SeqCst);
         drop(q);
         Consumer {
             lane: Arc::clone(lane),
@@ -455,6 +465,11 @@ impl PipelineThread {
 
     fn join(self) {
         let _ = self.handle.join();
+    }
+
+    /// The thread played `lane` to its end and left before seek `generation`.
+    fn left_before(&self, lane: &Lane, generation: u64) -> bool {
+        self.handle.is_finished() && ![NO_END, generation].contains(&lane.ended_gen.load(Ordering::SeqCst))
     }
 }
 
@@ -867,6 +882,9 @@ impl Player {
         notify_changed(&self.shared);
     }
 
+    /// Also after `Event::Ended`: the playback goes on from `to`, paused if
+    /// the user paused it, and reports `Ended` again at its next end. A
+    /// playback that failed stays failed.
     pub fn seek(&self, to: Duration) {
         self.shared.request_seek(to);
     }
@@ -1011,15 +1029,64 @@ fn set_error(shared: &SharedState, err: String) {
     shared.condvar.notify_all();
 }
 
-fn set_ended(shared: &SharedState) {
-    {
-        let mut st = shared.state.lock();
-        st.ended = true;
-        st.playing = false;
+/// Everything has played. Reports the end and waits there for a seek. False
+/// when the player is dropped or has failed: nothing plays any more.
+fn end_playback(run: &mut Run<'_>) -> bool {
+    let shared = run.shared;
+    // Subtitles never hold the end of a playback with video or audio: a
+    // state still up when those have played (its end can be minutes or
+    // hours out) comes down with them. Alone, subtitles play to their last
+    // end; without realtime nothing waits on the clock and the playback
+    // ends once their lane has drained.
+    if let Some(subtitles) = run.sub_thread.take() {
+        subtitles.retire(shared, run.sub_lane);
     }
-    shared.finish();
-    (shared.on_event)(Event::Ended);
-    shared.condvar.notify_all();
+    // The idle audio output stops with the clock.
+    if let Some(sink) = shared.audio_sink.lock().as_mut() {
+        sink.pause();
+    }
+    // A stream that lost its decoder leaves an error in `State` while the
+    // rest plays on; the playback still ends. Only a failure (`set_error`),
+    // a drop or a newer seek keeps it from ending.
+    if !shared.stopped.load(Ordering::SeqCst) && shared.end() {
+        (shared.on_event)(Event::Ended);
+        shared.condvar.notify_all();
+        shared.wait_after_end();
+    }
+    !shared.stopped.load(Ordering::SeqCst) && !shared.failed.load(Ordering::SeqCst)
+}
+
+/// Starts the pipelines again that played to an end and left before seek
+/// `generation`. A track whose decoder failed stays off.
+fn restart_ended(run: &mut Run<'_>, generation: u64) -> bool {
+    let shared = run.shared;
+    let realtime = run.options.realtime;
+    let mut restarted = false;
+    if run.video_thread.as_ref().is_some_and(|t| t.left_before(run.video_lane, generation)) {
+        let playing = shared.state.lock().video;
+        if let Some(stream) = find_stream(run.streams, playing) {
+            run.video_thread = Some(spawn_video(shared, stream, run.video_lane, run.demux_cv, realtime));
+            restarted = true;
+        }
+    }
+    if run.audio_thread.as_ref().is_some_and(|t| t.left_before(run.audio_lane, generation)) {
+        let playing = shared.state.lock().audio;
+        if let Some(stream) = find_stream(run.streams, playing) {
+            run.audio_thread = Some(spawn_audio(shared, stream, run.audio_lane, run.demux_cv, realtime, None));
+            restarted = true;
+        }
+    }
+    // `end_playback` takes the subtitle thread away.
+    if run.sub_thread.as_ref().is_none_or(|t| t.left_before(run.sub_lane, generation)) {
+        let stream = find_stream(run.streams, run.current_subtitle)
+            .filter(|s| s.params.media_type == MediaType::Subtitle);
+        if let Some(stream) = stream {
+            run.sub_thread = Some(spawn_subtitles(shared, stream, run.sub_lane, run.demux_cv, realtime,
+                &run.options.fonts, run.demuxer.attachments(), false));
+            restarted = true;
+        }
+    }
+    restarted
 }
 
 fn run_player_pipeline(
@@ -1428,32 +1495,15 @@ fn run_player_pipeline(
     shared.pipelines_started();
     run_demux_loop(&mut run);
 
-    // Subtitles never hold the end of a playback with video or audio: a
-    // state still up when those have played (its end can be minutes or
-    // hours out) comes down with them. Alone, subtitles play to their last
-    // end; without realtime nothing waits on the clock and the pipeline
-    // ends once its lane has drained.
-    let paced = run.video_thread.is_some() || run.audio_thread.is_some();
+    // The player was dropped or has failed.
     for thread in [run.video_thread.take(), run.audio_thread.take()].into_iter().flatten() {
         thread.join();
     }
     if let Some(subtitles) = run.sub_thread.take() {
-        if paced && realtime {
-            subtitles.retire(&shared, &sub_lane);
-        } else {
-            subtitles.join();
-        }
+        subtitles.retire(&shared, &sub_lane);
     }
-    // Everything has played: the idle audio output stops with the clock.
     if let Some(sink) = shared.audio_sink.lock().as_mut() {
         sink.pause();
-    }
-
-    // A stream that lost its decoder leaves an error in `State` while the
-    // rest plays on; the playback still ends. Only a failure (`set_error`)
-    // or a drop ends it otherwise.
-    if !shared.stopped.load(Ordering::SeqCst) && !shared.finished() {
-        set_ended(&shared);
     }
 }
 
@@ -1540,7 +1590,11 @@ fn spawn_video(
         }
         #[cfg(target_os = "ios")]
         crate::clock::request_qos(false);
+        #[cfg(test)]
+        let held = Arc::clone(&shared);
         run_video_thread(stream, sink, lane, demux_cv, shared, realtime, retired);
+        #[cfg(test)]
+        held.hold(transport::At::VideoLeaves);
     })
 }
 
@@ -1855,8 +1909,14 @@ fn run_demux_loop(run: &mut Run<'_>) {
         };
         if let Some(target) = pending {
             let applied = (*shared.active_seek.lock()).map(|sk| sk.generation) == Some(latest);
+            let restarted = restart_ended(run, latest);
             if !applied {
                 do_seek(run, target, latest, &mut eof);
+            } else if restarted {
+                // The pipeline was leaving while this seek was applied and
+                // lost its packets: every pipeline starts over at the target.
+                shared.request_audio_recovery_seek(target.target, latest);
+                continue;
             }
         }
 
@@ -1878,18 +1938,34 @@ fn run_demux_loop(run: &mut Run<'_>) {
 
         if eof {
             // Wait until the pipelines drained their lanes, end markers
-            // included, so a trailing packet is never cut off, then leave. A
+            // included, so a trailing packet is never cut off, then end. A
             // lane without a consumer is always empty (see `Consumer`).
-            // Leaving ends `run_player_pipeline`, which joins the pipelines
-            // and sets Ended. A seek or a selection switch clears lanes and
-            // reopens `eof` at the top of this loop. In realtime, subtitles
-            // beside video or audio do not hold the end: their last state
-            // comes down when those have played (`run_player_pipeline`).
+            // A seek or a selection switch, also after the end, clears lanes
+            // and reopens `eof` at the top of this loop. In realtime,
+            // subtitles beside video or audio do not hold the end: their
+            // last state comes down when those have played (`end_playback`).
+            #[cfg(test)]
+            shared.hold(transport::At::Drained {
+                video_left: &|| run.video_thread.as_ref().is_none_or(|t| t.handle.is_finished()),
+                subtitles_left: run.sub_thread.as_ref().is_none_or(|t| t.handle.is_finished()),
+            });
             let paced = run.options.realtime && (run.video_thread.is_some() || run.audio_thread.is_some());
             let subtitles = run.sub_thread.as_ref().filter(|_| !paced);
             let drained = [run.video_thread.as_ref(), run.audio_thread.as_ref(), subtitles]
                 .into_iter().flatten().all(|thread| thread.handle.is_finished());
             if drained {
+                // A pipeline may have left since the check at the top of this
+                // loop, with the end of an earlier seek: it has not played
+                // this one.
+                if let Some(target) = pending
+                    && restart_ended(run, latest)
+                {
+                    shared.request_audio_recovery_seek(target.target, latest);
+                    continue;
+                }
+                if end_playback(run) {
+                    continue;
+                }
                 return;
             }
             // Consumers notify `demux_cv` on every packet they take.
